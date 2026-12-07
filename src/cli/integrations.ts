@@ -5,6 +5,7 @@ import {
   printData,
   rejectArgs,
   runCliAction,
+  runtimeBaseUrl,
   runtimeRequest,
   summaryLines,
   takeBooleanOption,
@@ -12,15 +13,24 @@ import {
   takeOption,
   type RuntimeApiDeps,
 } from "./runtime-api";
+import { clientIntegrationPath, validateAsideProfile } from "./integration-input";
+import { asideProfileRecoveryLines } from "./aside-profile-recovery";
+import { CLAUDE_CLASSIFIER_EFFORTS, isClaudeClassifierEffort } from "../claude/classifier-routing";
+import type { IntegrationClientId } from "../integrations/registry";
+import type { RouteToDeps } from "./route-to";
 
 const CLAUDE_USAGE = `Usage:
   ocx claude config [status] [--json]
   ocx claude config set [--enabled <on|off>] [--auth-mode <auto|proxy|subscription>]
       [--system-env <on|off>] [--fast-mode <on|off>] [--auto-context <on|off>]
-      [--compact-window <tokens|default>] [--inject-agents <on|off>]
-      [--small-fast-model <id|->] [--model-map <from=to,from=to|->]
+      [--compact-window <tokens|default>] [--context-accounting <1m|200k>] [--inject-agents <on|off>]
+      [--native-passthrough <on|off>] [--small-fast-model <id|->] [--model-map <from=to,from=to|->]
+      [--classifier-model <id|->] [--classifier-fallbacks <id,id|->] [--classifier-stage1 <id|native|->]
+      [--classifier-effort <none|minimal|low|medium|high|xhigh|max|->]
+      [--classifier-stage1-effort <none|minimal|low|medium|high|xhigh|max|->]
       [--blocked-skills <name,name|->] [--web-model <id|->] [--web-backend <openai|anthropic|xai|gemini|exa|->]
-      [--vision-model <id|->] [--vision-backend <openai|anthropic|->] [--json]`;
+      [--vision-model <id|->] [--vision-backend <openai|anthropic|->] [--json]
+  ocx claude config set --first-party <on|off> [--json]`;
 
 const GROK_USAGE = `Usage:
   ocx grok [status] [--json]
@@ -33,21 +43,14 @@ const CLIENT_USAGE = `Usage:
   ocx integration client <enable|disable> --client <id> [--profile <id>] [--overwrite-conflict] [--json]
   ocx integration client history [--client <id>] [--profile <id>] [--json]
   ocx integration client restore --op <opId> [--client aside --profile <id>] [--confirm-drift] [--json]
+  ocx integration client preview --client <id> --operation <apply|overwrite|disable> [--profile <id>] [--json]
+  ocx integration client restore --op <opId> --preview [--client aside --profile <id>] [--confirm-drift] [--json]
+  ocx integration client history remove --op <opId> --yes [--client aside] [--profile <id>] [--json]
+  ocx integration client sync --client aside [--json]
+  enable/disable/restore accept --plan-fingerprint <token>; bound Aside operations require one profile.
+  Droid enable/preview accept repeatable --reasoning-default <model=effort> or --clear-reasoning-defaults.
+  Hermes/Command Code enable and apply/overwrite preview accept --model-names <alias|routed>.
   --profile selects one Aside account-backed profile; omitted Aside toggles affect all profiles.`;
-
-function validateAsideProfile(profile: string | undefined, client: string | undefined): void {
-  if (profile === undefined) return;
-  if (client !== "aside") throw new CliUsageError("--profile requires --client aside", CLIENT_USAGE);
-  if (!/^(0|[1-9][0-9]*)$/.test(profile) || !Number.isSafeInteger(Number(profile))) {
-    throw new CliUsageError("--profile must be a nonnegative integer account ID", CLIENT_USAGE);
-  }
-
-}
-
-function clientIntegrationPath(client: string, profile?: string): string {
-  const base = `/api/client-integrations/${encodeURIComponent(client)}`;
-  return client === "aside" ? `${base}/profiles${profile === undefined ? "" : `/${encodeURIComponent(profile)}`}` : base;
-}
 
 function parseMap(raw: string): Record<string, string> {
   if (raw === "-") return {};
@@ -74,14 +77,22 @@ export async function handleClaudeConfigCommand(argv: string[], deps: RuntimeApi
     if (action !== "set") throw new CliUsageError(`unknown Claude config command ${action}`, CLAUDE_USAGE);
     const body: Record<string, unknown> = {};
     const enabled = takeBooleanOption(args, "--enabled");
+    const firstParty = takeBooleanOption(args, "--first-party");
     const authMode = takeOption(args, "--auth-mode");
     const systemEnv = takeBooleanOption(args, "--system-env");
     const fastMode = takeBooleanOption(args, "--fast-mode");
     const autoContext = takeBooleanOption(args, "--auto-context");
     const compact = takeOption(args, "--compact-window");
+    const accounting = takeOption(args, "--context-accounting");
     const injectAgents = takeBooleanOption(args, "--inject-agents");
+    const nativePassthrough = takeBooleanOption(args, "--native-passthrough");
     const smallFastModel = takeOption(args, "--small-fast-model");
     const modelMap = takeOption(args, "--model-map");
+    const classifierModel = takeOption(args, "--classifier-model");
+    const classifierFallbacks = takeOption(args, "--classifier-fallbacks");
+    const classifierStage1 = takeOption(args, "--classifier-stage1");
+    const classifierEffort = takeOption(args, "--classifier-effort");
+    const classifierStage1Effort = takeOption(args, "--classifier-stage1-effort");
     const blockedSkills = takeOption(args, "--blocked-skills");
     const webModel = takeOption(args, "--web-model");
     const webBackend = takeOption(args, "--web-backend");
@@ -101,9 +112,38 @@ export async function handleClaudeConfigCommand(argv: string[], deps: RuntimeApi
         body.autoCompactWindow = value;
       }
     }
+    if (accounting !== undefined) {
+      const value = accounting.toLowerCase();
+      if (value !== "1m" && value !== "200k") throw new CliUsageError("--context-accounting must be 1m or 200k", CLAUDE_USAGE);
+      body.contextAccounting = value;
+    }
     if (injectAgents !== undefined) body.injectAgents = injectAgents;
+    if (nativePassthrough !== undefined) body.nativePassthrough = nativePassthrough;
     if (smallFastModel !== undefined) body.smallFastModel = smallFastModel === "-" ? "" : smallFastModel;
     if (modelMap !== undefined) body.modelMap = parseMap(modelMap);
+    if (classifierModel !== undefined) body.classifierModel = classifierModel === "-" ? "" : classifierModel;
+    if (classifierFallbacks !== undefined) body.classifierFallbacks = classifierFallbacks === "-" ? null : csv(classifierFallbacks);
+    if (classifierStage1 !== undefined) body.classifierStage1 = classifierStage1 === "-" ? null : classifierStage1;
+    if (classifierEffort !== undefined) {
+      if (classifierEffort === "-") body.classifierEffort = null;
+      else {
+        const value = classifierEffort.trim().toLowerCase();
+        if (!isClaudeClassifierEffort(value)) {
+          throw new CliUsageError(`--classifier-effort must be one of ${CLAUDE_CLASSIFIER_EFFORTS.join(", ")} or -`, CLAUDE_USAGE);
+        }
+        body.classifierEffort = value;
+      }
+    }
+    if (classifierStage1Effort !== undefined) {
+      if (classifierStage1Effort === "-") body.classifierStage1Effort = null;
+      else {
+        const value = classifierStage1Effort.trim().toLowerCase();
+        if (!isClaudeClassifierEffort(value)) {
+          throw new CliUsageError(`--classifier-stage1-effort must be one of ${CLAUDE_CLASSIFIER_EFFORTS.join(", ")} or -`, CLAUDE_USAGE);
+        }
+        body.classifierStage1Effort = value;
+      }
+    }
     if (blockedSkills !== undefined) body.blockedSkills = blockedSkills === "-" ? null : csv(blockedSkills);
     const sidecar = (model: string | undefined, backend: string | undefined): Record<string, unknown> | undefined => {
       if (model === undefined && backend === undefined) return undefined;
@@ -116,9 +156,39 @@ export async function handleClaudeConfigCommand(argv: string[], deps: RuntimeApi
     const vision = sidecar(visionModel, visionBackend);
     if (web) body.webSearchSidecar = web;
     if (vision) body.visionSidecar = vision;
+    if (firstParty !== undefined) {
+      if (Object.keys(body).length > 0) {
+        throw new CliUsageError("--first-party must be set on its own (it writes Claude Code's settings file immediately)", CLAUDE_USAGE);
+      }
+      body.cliFirstParty = firstParty;
+    }
     if (Object.keys(body).length === 0) throw new CliUsageError("at least one Claude setting is required", CLAUDE_USAGE);
-    const result = await runtimeRequest("/api/claude-code", { method: "PUT", body: JSON.stringify(body) }, deps);
-    printData(result, wantsJson, ["Claude Code settings updated."]);
+    let writeDeps = deps;
+    if (nativePassthrough !== undefined) {
+      writeDeps = { ...deps, baseUrl: await runtimeBaseUrl(deps) };
+      const current = await runtimeRequest<{ nativePassthrough?: unknown }>(
+        "/api/claude-code", { redirect: "error" }, writeDeps,
+      );
+      if (typeof current?.nativePassthrough !== "boolean") {
+        throw new Error("The running proxy does not report support for --native-passthrough. Upgrade the proxy and retry. No settings were sent.");
+      }
+    }
+    const result = await runtimeRequest<{ nativePassthrough?: unknown; warnings?: unknown }>(
+      "/api/claude-code",
+      { method: "PUT", body: JSON.stringify(body), redirect: nativePassthrough === undefined ? undefined : "error" },
+      writeDeps,
+    );
+    if (nativePassthrough !== undefined && result?.nativePassthrough !== nativePassthrough) {
+      throw new Error("The running proxy did not confirm --native-passthrough. Check the setting with `ocx claude config status`.");
+    }
+    const { warnings } = result;
+    const retained = Array.isArray(warnings) && warnings.includes("shared_proxy_retained");
+    printData(result, wantsJson, [
+      "Claude Code settings updated.",
+      // The route kept the shared proxy env because Claude Desktop may still rely on it. Say so,
+      // or an operator who turned first-party off believes the local interception is gone.
+      ...(retained ? ["Warning: Claude Desktop still uses the shared proxy settings. Run `ocx claude desktop apply --gateway` to release them."] : []),
+    ]);
   });
 }
 
@@ -185,7 +255,10 @@ function raycastBlock(result: unknown): RaycastStatusBlock | null {
  */
 function singleClientStatusLines(result: unknown): string[] {
   const raycast = raycastBlock(result);
-  if (!raycast) return summaryLines(result);
+  if (!raycast) {
+    const aside = (result as { clientId?: unknown } | null)?.clientId === "aside";
+    return [...summaryLines(result), ...(aside ? asideProfileRecoveryLines([result]) : [])];
+  }
   const rest = Object.fromEntries(Object.entries(result as Record<string, unknown>).filter(([key]) => key !== "raycast"));
   const lines = [...summaryLines(rest), `plan: ${raycast.plan}`];
   if (!raycast.aiDirPresent) {
@@ -207,7 +280,45 @@ function singleClientStatusLines(result: unknown): string[] {
 export async function handleClientIntegrationCommand(
   argv: string[],
   deps: RuntimeApiDeps = {},
+  expectedClientId?: IntegrationClientId,
 ): Promise<number> {
+  if (expectedClientId !== undefined && argv.some(arg => ["--client", "--profile"].some(flag => arg === flag || arg.startsWith(`${flag}=`)))) {
+    return runCliAction(async () => { throw new CliUsageError("client-specific restore does not accept --client or --profile", CLIENT_USAGE); });
+  }
+  if ((argv[0] === "history" || argv[0] === "journal") && argv[1] === "remove") {
+    const { handleIntegrationJournalRemove } = await import("./integration-journal");
+    return handleIntegrationJournalRemove(argv.slice(2), deps);
+  }
+  if (argv[0] === "sync") {
+    const { handleIntegrationAsideSync } = await import("./integration-aside-sync");
+    return handleIntegrationAsideSync(argv.slice(1), deps);
+  }
+  // Enable and disable are the Home's own decision, like the dashboard toggle: the server records
+  // it so ocx sync keeps it, and linked Children keep their defaults (ocx route to <client> on|off
+  // changes those). On a Child the Home decides, so a plain toggle goes to route-to, which refuses
+  // and prints the Home command.
+  const toggle = ["enable", "disable"].includes(argv[0] ?? "");
+  if (toggle && !argv.some(arg => ["--profile", "--preview", "--plan-fingerprint", "--reasoning-default", "--clear-reasoning-defaults"]
+    .some(flag => arg === flag || arg.startsWith(`${flag}=`)))) {
+    const { readLinkChildContext } = await import("./link-child");
+    if (((deps as RouteToDeps).readChildContext ?? readLinkChildContext)()) {
+      return runCliAction(async () => {
+        const { integrationOption } = await import("./integration-input");
+        const { routeToAction } = await import("./route-to");
+        const args = argv.slice(1);
+        const client = integrationOption(args, "--client");
+        if (!client) throw new CliUsageError("--client <id> is required", CLIENT_USAGE);
+        await routeToAction([client, argv[0] === "enable" ? "on" : "off", ...args], deps);
+      });
+    }
+  }
+  if (argv[0] === "preview" || argv.some(arg => ["--preview", "--plan-fingerprint", "--reasoning-default", "--clear-reasoning-defaults", "--model-names"]
+    .some(flag => arg === flag || arg.startsWith(`${flag}=`)))) {
+    const { handleIntegrationPreviewCommand } = await import("./integration-preview");
+    const code = await handleIntegrationPreviewCommand(argv, deps, expectedClientId);
+    if (code === 0 && toggle) console.error(HOME_ONLY_NOTE);
+    return code;
+  }
   return runCliAction(async () => {
     const args = [...argv];
     const action = (args.shift() ?? "status").toLowerCase();
@@ -216,27 +327,36 @@ export async function handleClientIntegrationCommand(
 
     if (action === "status" || action === "show" || action === "list") {
       const client = takeOption(args, "--client");
-      validateAsideProfile(profile, client);
+      validateAsideProfile(profile, client, CLIENT_USAGE);
       rejectArgs(args, CLIENT_USAGE);
       const path = client
         ? clientIntegrationPath(client, profile)
         : "/api/client-integrations";
-      const result = await runtimeRequest(path, {}, deps);
+      const result = await runtimeRequest(path, {}, deps, { readTimeoutMs: 10_000 });
       const rows = (result as { clients?: Array<Record<string, unknown>> }).clients;
       const profiles = (result as { profiles?: Array<Record<string, unknown>> }).profiles;
       printData(result, wantsJson, profiles
         ? profiles.length > 0
-          ? profiles.map(row => `${String(row.profileId)}  ${String(row.name ?? "Aside")}: ${row.enabled ? "on" : "off"} (${String(row.state)})${row.current ? " [current]" : ""}`)
+          ? [
+            ...profiles.map(row => `${String(row.profileId)}  ${String(row.name ?? "Aside")}: ${row.enabled ? "on" : "off"} (${String(row.state)})${row.current ? " [current]" : ""}`),
+            ...asideProfileRecoveryLines(profiles),
+          ]
           : [String((result as { error?: string }).error ?? "No Aside profiles found.")]
         : rows
-        ? rows.map(row => `${String(row.clientId)}: ${String(row.state)}${row.installed ? "" : " (not installed)"}`)
+        /*
+         * `supersededBy` is named here and not only in the single-client view
+         * because this list is where a user looks to see that everything is
+         * connected, and "current" alone is exactly the reassurance that hid a
+         * client reading a file opencodex does not write.
+         */
+        ? rows.map(row => `${String(row.clientId)}: ${String(row.state)}${row.installed ? "" : " (not installed)"}${row.supersededBy ? " (client reads another file)" : ""}`)
         : singleClientStatusLines(result));
       return;
     }
 
     if (action === "history" || action === "journal") {
       const client = takeOption(args, "--client");
-      validateAsideProfile(profile, client);
+      validateAsideProfile(profile, client, CLIENT_USAGE);
       rejectArgs(args, CLIENT_USAGE);
       const path = client === "aside" ? `${clientIntegrationPath(client, profile)}/journal`
         : `/api/client-integrations/journal${client ? `?client=${encodeURIComponent(client)}` : ""}`;
@@ -258,13 +378,16 @@ export async function handleClientIntegrationCommand(
       const opId = takeOption(args, "--op") ?? takeOption(args, "--op-id");
       const confirmDrift = takeFlag(args, "--confirm-drift");
       const client = takeOption(args, "--client");
-      validateAsideProfile(profile, client);
+      validateAsideProfile(profile, client, CLIENT_USAGE);
       if (client !== undefined && profile === undefined) throw new CliUsageError("restore --client requires --profile", CLIENT_USAGE);
       rejectArgs(args, CLIENT_USAGE);
       if (!opId) throw new CliUsageError("--op <opId> is required", CLIENT_USAGE);
-      const result = await runtimeRequest(profile === undefined ? "/api/client-integrations/restore" : `${clientIntegrationPath("aside", profile)}/restore`, {
+      const restorePath = expectedClientId !== undefined ? `${clientIntegrationPath(expectedClientId)}/restore`
+        : profile === undefined ? "/api/client-integrations/restore" : `${clientIntegrationPath("aside", profile)}/restore`;
+      const result = await runtimeRequest(restorePath, {
         method: "POST",
-        body: JSON.stringify({ opId, confirmDrift }),
+        ...(expectedClientId === undefined ? {} : { redirect: "error" as const }),
+        body: JSON.stringify({ opId, confirmDrift, ...(expectedClientId === undefined ? {} : { expectedClientId }) }),
       }, deps);
       printData(result, wantsJson, [String((result as Record<string, unknown>).message ?? "Restored.")]);
       return;
@@ -274,7 +397,7 @@ export async function handleClientIntegrationCommand(
       throw new CliUsageError(`unknown client integration command ${action}`, CLIENT_USAGE);
     }
     const client = takeOption(args, "--client");
-    validateAsideProfile(profile, client);
+    validateAsideProfile(profile, client, CLIENT_USAGE);
     /*
      * The conflict escape hatch, spelled the way `restore --confirm-drift` is: the
      * refusal is the default and the waiver has to be typed.
@@ -308,8 +431,11 @@ export async function handleClientIntegrationCommand(
       ? batch.results.map(row => `aside:${String(row.profileId)}  ${String(row.message ?? (row.ok ? "updated" : "refused"))}${row.residual === true ? " Recovery did not finish." : ""}${typeof row.snapshotPath === "string" ? ` Backup: ${row.snapshotPath}` : ""}`)
       : [String(batch.message ?? `${client} ${action}d.`)]);
     if (batch.ok === false) throw new RuntimeApiError(batch.message ?? "Some Aside profiles could not be updated", 207, result);
+    console.error(HOME_ONLY_NOTE);
   });
 }
+
+const HOME_ONLY_NOTE = "This changed this machine only; linked Children keep their route defaults (ocx route to <client> on|off changes those).";
 
 export const INTEGRATION_USAGE = { claude: CLAUDE_USAGE, grok: GROK_USAGE, client: CLIENT_USAGE };
 
@@ -344,6 +470,40 @@ export async function handleZcodeCommand(argv: string[], deps: RuntimeApiDeps = 
   const code = await handleClientIntegrationCommand(forwarded, deps);
   if (code === 0 && (action === "enable" || action === "disable")) {
     console.error("Restart ZCode to pick up the provider change.");
+  }
+  return code;
+}
+
+export async function handleClaudeInterceptCommand(argv: string[], deps: RuntimeApiDeps = {}): Promise<number> {
+  return runCliAction(async () => {
+    const args = [...argv];
+    const action = args.shift();
+    const wantsJson = takeFlag(args, "--json");
+    const usage = "Usage: ocx claude intercept start [--json]";
+    rejectArgs(args, usage);
+    if (action !== "start") throw new CliUsageError("Expected start", usage);
+    const result = await runtimeRequest("/api/claude-intercept/start", { method: "POST" }, deps);
+    printData(result, wantsJson, summaryLines(result));
+  });
+}
+
+const COMMANDCODE_USAGE = "Usage: ocx commandcode [status|show|list|enable|disable|history|journal|restore] [--json]";
+
+export async function handleCommandcodeCommand(argv: string[], deps: RuntimeApiDeps = {}): Promise<number> {
+  const args = [...argv];
+  const verbIndex = args.findIndex(arg => !arg.startsWith("-"));
+  const action = (verbIndex === -1 ? "status" : args[verbIndex]).toLowerCase();
+  const known = ["status", "show", "list", "enable", "disable", "history", "journal", "restore"];
+  if (!known.includes(action)) {
+    console.error(`unknown commandcode command ${action}`);
+    console.error(COMMANDCODE_USAGE);
+    return 2;
+  }
+  const rest = verbIndex === -1 ? args : [...args.slice(0, verbIndex), ...args.slice(verbIndex + 1)];
+  const forwarded = action === "restore" ? [action, ...rest] : [action, ...rest, "--client", "commandcode"];
+  const code = await handleClientIntegrationCommand(forwarded, deps, action === "restore" ? "commandcode" : undefined);
+  if (code === 0 && (action === "enable" || action === "disable")) {
+    console.error("Command Code reads providers on startup.");
   }
   return code;
 }

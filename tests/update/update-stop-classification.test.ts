@@ -1,11 +1,61 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { spawn } from "node:child_process";
+import * as childProcess from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { STOP_HISTORY_DEFERRED_EXIT_CODE, STOP_HISTORY_INCOMPLETE_EXIT_CODE } from "../../src/update/stop-contract.mjs";
-import { probeProxyLiveness } from "../../src/update/proxy-liveness-probe.mjs";
+import { probeProxyEndpoint, probeProxyLiveness } from "../../src/update/proxy-liveness-probe.mjs";
 import { decidePostStopUpdate } from "../../src/update/stop-decision.mjs";
+import { DASHBOARD_STOP_ARG, dashboardStopFailureMessage, dashboardStopMarker, readDashboardStopReason, takeDashboardStopToken } from "../../src/update/update-failure-guidance.mjs";
 import { repoRoot as resolveRepoRoot } from "../helpers/repo-root";
+
+describe("Windows dashboard pre-update stop reporting", () => {
+  const token = "a".repeat(32);
+  const report = { schema: "ocx-stop/1", exitCode: 1, ok: false, outcome: "failed", serviceStopReason: "evidence-unreadable" };
+  const failure = { status: 1, signal: null, stdout: JSON.stringify(report) };
+
+  test("only the worker launcher consumes the private argument", () => {
+    const argv = ["node", "launcher", "update", "--tag", "latest", "--update-worker-home", "same", "--update-worker-result"];
+    const requested = [...argv, DASHBOARD_STOP_ARG + token];
+    expect(takeDashboardStopToken([...requested], "linux")).toBeNull();
+    expect(takeDashboardStopToken([...argv.slice(0, -1), DASHBOARD_STOP_ARG + token], "win32")).toBeNull();
+    expect(takeDashboardStopToken([...argv, DASHBOARD_STOP_ARG + "invalid"], "win32")).toBeNull();
+    expect(takeDashboardStopToken(requested, "win32")).toBe(token);
+    expect(requested).toEqual(argv);
+  });
+
+  test("extracts only the four declared reasons from the failed stop", () => {
+    for (const reason of ["access-denied", "evidence-unreadable", "unbound-wrapper", "unverified-budget"]) {
+      const stdout = JSON.stringify({ ...report, serviceStopReason: reason, message: "private-message", detail: "private-detail" });
+      const marker = dashboardStopMarker(token, { ...failure, stdout });
+      expect(marker).not.toBeNull();
+      expect(marker).not.toContain("private");
+      expect(readDashboardStopReason(token, { ...failure, stdout: "launcher preamble\n" + marker + "\r\n" })).toBe(reason);
+      expect(dashboardStopFailureMessage(reason)).toContain("before package replacement");
+      expect(dashboardStopFailureMessage(reason)?.includes("--deadline-ms")).toBe(reason === "unverified-budget");
+    }
+    expect(dashboardStopFailureMessage("private-message")).toBeNull();
+    for (const extra of [{ schema: "other" }, { ok: true }, { outcome: "stopped" }, { exitCode: 0 },
+      { serviceStopReason: "timeout" }, { serviceStopReason: ["access-denied"] }, { message: "x".repeat(8192) }]) {
+      expect(dashboardStopMarker(token, { ...failure, stdout: JSON.stringify({ ...report, ...extra }) })).toBeNull();
+    }
+    expect(dashboardStopMarker(token, { ...failure, stdout: "vendor output\n" + failure.stdout })).toBeNull();
+  });
+
+  test("a vendor line, another attempt, and abnormal exits keep the generic failure", () => {
+    const marker = dashboardStopMarker(token, failure)!;
+    for (const stdout of [failure.stdout, marker.replace(token, "b".repeat(32)), "vendor: " + marker,
+      marker + "\nmore output", marker.replace("evidence-unreadable", "unknown")]) {
+      expect(readDashboardStopReason(token, { ...failure, stdout })).toBeNull();
+    }
+    for (const exit of [{ status: 0 }, { status: 79 }, { status: 80 }, { status: 81 }, { status: 2 },
+      { status: null, signal: "SIGTERM" }, { signal: "SIGTERM" }, { error: new Error("spawn failure") }]) {
+      expect(dashboardStopMarker(token, { ...failure, ...exit })).toBeNull();
+      expect(readDashboardStopReason(token, { ...failure, stdout: marker, ...exit })).toBeNull();
+    }
+    expect(readDashboardStopReason(null, { ...failure, stdout: marker })).toBeNull();
+  });
+});
 
 const repoRoot = resolveRepoRoot();
 const read = (rel: string): string => readFileSync(join(repoRoot, rel), "utf8");
@@ -34,7 +84,7 @@ describe("stop failure classification (#3008)", () => {
 
     const cliCodes = [...read("src/cli/index.ts").matchAll(/process\.exit(?:Code)?\s*(?:=|\()\s*(\d+)/g)]
       .map(match => Number(match[1]));
-    const dispatchCodes = [...read("src/cli/dispatch.ts").matchAll(/return (\d+);/g)]
+    const dispatchCodes = ["src/cli/dispatch.ts", "src/cli/sync-command.ts"].flatMap(path => [...read(path).matchAll(/return (\d+);/g)])
       .map(match => Number(match[1]));
     expect(cliCodes).not.toContain(STOP_HISTORY_INCOMPLETE_EXIT_CODE);
     expect(dispatchCodes).not.toContain(STOP_HISTORY_INCOMPLETE_EXIT_CODE);
@@ -122,6 +172,7 @@ describe("stop failure classification (#3008)", () => {
       });
       try {
         expect(probeProxyLiveness(port)).toBe(expected);
+        expect(probeProxyEndpoint(port)).toBe(expected === "dead" ? "foreign" : expected);
       } finally {
         listener.kill();
         await new Promise<void>(resolve => listener.once("exit", () => resolve()));
@@ -209,6 +260,107 @@ describe("stop failure classification (#3008)", () => {
     }
   });
 
+  test.each([false, true])("a silent dial uses a real bind fallback (port held=%s)", held => {
+    // Inject only the HTTP timeout to avoid depending on platform-specific accepted-socket
+    // port reuse. The child reserves its own port,
+    // then runs the unchanged production script against real released/held listeners.
+    const realSpawn = childProcess.spawnSync;
+    let events: Array<{ event: string; host?: string; port?: number; exclusive?: boolean }> = [];
+    const run = spyOn(childProcess, "spawnSync").mockImplementation(((file: string, args: readonly string[], options: childProcess.SpawnSyncOptionsWithStringEncoding) => {
+      const bootstrap = [
+        "const net = require('node:net'), http = require('node:http');",
+        "const { EventEmitter } = require('node:events');",
+        "const emit = data => process.stderr.write(JSON.stringify(data) + '\\n');",
+        "const reservation = net.createServer();",
+        "reservation.listen(0, '127.0.0.1', () => {",
+        "  const port = reservation.address().port; process.argv[2] = String(port);",
+        "  const start = () => {",
+        "    const createServer = net.createServer;",
+        "    net.createServer = (...args) => {",
+        "      const server = createServer(...args), listen = server.listen;",
+        "      server.listen = function(options, callback) {",
+        "        emit({ event: 'bind', ...options });",
+        "        return listen.call(this, options, callback);",
+        "      };",
+        "      server.once('listening', () => emit({ event: 'bound' }));",
+        "      server.once('error', () => { emit({ event: 'bind-error' }); reservation.close(); });",
+        "      return server;",
+        "    };",
+        "    http.get = options => {",
+        "      emit({ event: 'dial', host: options.host, port: options.port });",
+        "      const request = new EventEmitter(); request.destroy = () => {};",
+        "      queueMicrotask(() => { emit({ event: 'timeout' }); request.emit('timeout'); });",
+        "      return request;",
+        "    };",
+        `    eval(${JSON.stringify(args[1])});`,
+        "  };",
+        held ? "  start();" : "  reservation.close(start);",
+        "});",
+      ].join("\n");
+      const result = realSpawn(file, [args[0]!, bootstrap, ...args.slice(2)], options);
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      events = String(result.stderr).trim().split("\n").map(line => JSON.parse(line));
+      return result;
+    }) as typeof childProcess.spawnSync);
+    try {
+      expect(probeProxyLiveness(12345, "127.0.0.1", 400)).toBe(held ? "unknown" : "dead");
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(events.map(item => item.event)).toEqual(["dial", "timeout", "bind", held ? "bind-error" : "bound"]);
+      expect(events[0]!.port).toBeGreaterThan(0);
+      expect(events[0]!.host).toBe("127.0.0.1");
+      expect(events[2]).toEqual({ event: "bind", host: "127.0.0.1", port: events[0]!.port, exclusive: true });
+    } finally {
+      run.mockRestore();
+    }
+  });
+
+  test("a hostname never gets the bind fallback, because the dial and the bind may resolve differently", async () => {
+    // Keep a real connection silent, but address it by name: timeout must stay unknown
+    // without attempting a bind, regardless of whether the accepted socket permits reuse.
+    // A name can resolve differently for dial and bind. The fixture listens
+    // dual-stack (`::`, falling back to `0.0.0.0` where IPv6 is unavailable) so the dial
+    // is silent whichever address `localhost` resolves to first, instead of being refused
+    // on `::1` and returning `dead` before the hostname rule is reached.
+    const listener = spawn(process.execPath, ["-e", [
+      "const net = require('node:net');",
+      "const server = net.createServer(socket => { server.close(); socket.on('error', () => {}); });",
+      "const report = () => process.stdout.write(String(server.address().port));",
+      "server.once('error', () => { server.removeAllListeners('error'); server.listen(0, '0.0.0.0', report); });",
+      "server.listen({ port: 0, host: '::', ipv6Only: false }, report);",
+    ].join("\n")], { stdio: ["ignore", "pipe", "ignore"] });
+    const port = await new Promise<number>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("listener did not report a port")), 10_000);
+      listener.stdout.once("data", chunk => { clearTimeout(timer); resolve(Number(String(chunk))); });
+      listener.once("error", error => { clearTimeout(timer); reject(error); });
+    });
+    try {
+      expect(probeProxyLiveness(port, "localhost", 400)).toBe("unknown");
+    } finally {
+      listener.kill();
+      await new Promise<void>(resolve => listener.once("exit", () => resolve()));
+    }
+  });
+
+  test("a reset dial to a held local port stays unknown", async () => {
+    const listener = spawn(process.execPath, ["-e", [
+      "const net = require('node:net');",
+      "const server = net.createServer(socket => socket.destroy());",
+      "server.listen(0, '127.0.0.1', () => process.stdout.write(String(server.address().port)));",
+    ].join("\n")], { stdio: ["ignore", "pipe", "ignore"] });
+    const port = await new Promise<number>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("listener did not report a port")), 10_000);
+      listener.stdout.once("data", chunk => { clearTimeout(timer); resolve(Number(String(chunk))); });
+      listener.once("error", error => { clearTimeout(timer); reject(error); });
+    });
+    try {
+      expect(probeProxyLiveness(port, "127.0.0.1", 400)).toBe("unknown");
+    } finally {
+      listener.kill();
+      await new Promise<void>(resolve => listener.once("exit", () => resolve()));
+    }
+  });
+
   test("the shared decision covers the whole post-stop matrix", () => {
     // This is THE predicate both updaters call, not a copy of it: src/update/index.ts and
     // bin/ocx.mjs each import decidePostStopUpdate. Testing a local reimplementation would
@@ -280,7 +432,8 @@ describe("stop failure classification (#3008)", () => {
       .toEqual({ proceed: false, reason: "proxy-unknown" });
 
     // And no neighbouring status inherits the exemption.
-    for (const status of [1, 2, 4, 64, 78, 81, 130, null]) {
+    // 81 is the update handover code (#7423), pinned in update-teardown-handover.test.ts.
+    for (const status of [1, 2, 4, 64, 78, 82, 130, null]) {
       expect(decidePostStopUpdate({ status, teardownOutstanding: true, ...dead }))
         .toEqual({ proceed: false, reason: "stop-failed" });
     }
@@ -316,13 +469,17 @@ describe("stop failure classification (#3008)", () => {
     expect(cli).toMatch(/if \(stopFailed\) process\.exitCode = 1;\s*\n\s*else if \(historyOnlyFailure\) process\.exitCode = STOP_HISTORY_INCOMPLETE_EXIT_CODE;/);
     // The code is set rather than exited inline so the dispatcher still receives the
     // return value and decides what happens next. The deferred code (#4718) sits between
-    // them and obeys the same rule, so the function still ends by returning.
-    expect(cli).toMatch(/process\.exitCode = STOP_HISTORY_INCOMPLETE_EXIT_CODE;[\s\S]*?\n\s*return !stopFailed;\n\}/);
+    // them and obeys the same rule, so the function still ends by returning. The return
+    // is a structured outcome since the stop summary landed: ok preserves the old
+    // boolean exactly, and the summary derives from the same signals.
+    expect(cli).toMatch(/process\.exitCode = STOP_HISTORY_INCOMPLETE_EXIT_CODE;[\s\S]*?\n\s*return \{ ok: !stopFailed, summary \};\n\}/);
     // The deferred code never outranks an ordinary failure, and it is only reachable when
     // this run can still prove the obligations left behind are the ones it chose to keep.
     expect(cli).toMatch(/else if \(historyDeferredNonces\) \{/);
     expect(cli).toMatch(/pendingTeardownsAreExactly\(historyDeferredNonces\)\s*\n?\s*\? STOP_HISTORY_DEFERRED_EXIT_CODE\s*\n?\s*: 1;/);
-    // Config and catalog failures are real teardown failures: a client reads those.
-    expect(cli).toMatch(/artifacts\.config\.state === "failed" \|\| artifacts\.catalog\.state === "failed"/);
+    // Config and catalog failures are real teardown failures: a client reads those. The
+    // classification lives in the restore helper handleStop calls.
+    expect(cli).toContain("restoreSharedClientStateAfterStop(");
+    expect(read("src/cli/stop-restore.ts")).toMatch(/artifacts\.config\.state === "failed" \|\| artifacts\.catalog\.state === "failed"/);
   });
 });

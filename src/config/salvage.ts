@@ -3,14 +3,16 @@ import { join } from "node:path";
 import * as z from "zod/v4";
 import { CODEX_ACCOUNT_NAMESPACE_COMBO_ALIAS_COLLISION_ERROR } from "../codex/account-namespace-match";
 import { redactSecretString } from "../lib/redact";
+import { isPassiveRead } from "../lib/passive-read";
 import { hasWarnedConfigFallback, markWarnedConfigFallback } from "./warn-memo";
+import { recordConfigLoadFallback } from "./rebase-provenance";
 import { configSchema } from "./schema/config-schema";
 import type { OcxConfig } from "../types";
 
 export function warnConfigRepaired(configPath: string, error: z.ZodError): void {
   if (hasWarnedConfigFallback(configPath)) return;
   markWarnedConfigFallback(configPath);
-  const fields = error.issues.map(i => i.path.join(".") || "config").join(", ");
+  const fields = error.issues.map(i => redactIssuePath(i.path) || "config").join(", ");
   console.error(`opencodex config at ${configPath}: repaired missing field(s) [${fields}] with defaults. Your providers and accounts are preserved.`);
 }
 
@@ -30,6 +32,9 @@ const SALVAGEABLE_CONFIG_SECTIONS = ["routingProfiles", "combos"] as const;
 /** Optional nested fields that can be dropped whole without changing the rest of the document. */
 const SALVAGEABLE_OPTIONAL_FIELDS: ReadonlyArray<readonly [string, string]> = [
   ["claudeCode", "desktopProfile"],
+  ["claudeCode", "desktopModelVisibility"],
+  ["claudeCode", "appendOnlyToolLoadingModels"],
+  ["claudeCode", "chatToolDispatchModels"],
 ];
 
 function isSalvageableConfigPath(section: string, id: string): boolean {
@@ -220,19 +225,21 @@ export function warnDroppedConfigSections(configPath: string, dropped: string[],
 }
 
 export function warnAndBackupInvalidConfig(configPath: string, error: unknown): void {
+  recordConfigLoadFallback(configPath);
   if (hasWarnedConfigFallback(configPath)) return;
   markWarnedConfigFallback(configPath);
 
   const backupPath = backupInvalidConfig(configPath);
   const reason = error instanceof z.ZodError
-    ? error.issues.map(issue => `${issue.path.join(".") || "config"}: ${issue.message}`).join("; ")
+    ? error.issues.map(issue => `${redactIssuePath(issue.path) || "config"}: ${redactSecretString(issue.message)}`).join("; ")
     : error instanceof Error ? error.message : String(error);
   const backupNote = backupPath ? ` A backup was written to ${backupPath}.` : "";
   console.error(`Could not load opencodex config at ${configPath}: ${reason}. Using default config.${backupNote}`);
 }
 
 export function backupInvalidConfig(configPath: string): string | null {
-  if (!existsSync(configPath)) return null;
+  // A passive read leaves a malformed file for the Home's own load to back up (#6959).
+  if (!existsSync(configPath) || isPassiveRead()) return null;
   const backupPath = `${configPath}.invalid-${new Date().toISOString().replace(/[:.]/g, "-")}`;
   try {
     copyFileSync(configPath, backupPath);

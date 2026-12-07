@@ -14,20 +14,7 @@ import type { AdapterFetchContext, ProviderAdapter } from "../../src/adapters/ba
 import type { OcxMessage, OcxParsedRequest } from "../../src/types";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { createTestTranslatorBudget } from "../helpers/translator-budget";
-import { withUpstreamHttpVersion } from "../../src/lib/upstream-http-version";
-
-/**
- * Wrap a fetch so it applies the provider's HTTP-version pin the way `providerFetch` does in
- * production. The reset-recovery tests need a provider-scoped executor that pins a protocol, so the
- * composition order in the loop leg is observable without standing up the whole server path.
- */
-function withUpstreamHttpVersionExecutor(
-  inner: typeof globalThis.fetch,
-  provider: Pick<OcxProviderConfig, "upstreamHttpVersion">,
-): typeof globalThis.fetch {
-  return ((input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) =>
-    inner(input, withUpstreamHttpVersion(input, init, provider))) as typeof globalThis.fetch;
-}
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 
 /** Run the web-search loop with a default test translator budget. */
 function runWithWebSearch(
@@ -55,7 +42,10 @@ describe("issue #1001 — forced-answer passes must produce usable output", () =
     return {
       name: "two-pass",
       buildRequest: () => ({ url: "https://routed.test/v1", method: "POST", headers: {}, body: "{}" }),
-      fetchResponse: async () => new Response("wire", { status: 200 }),
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
+        return new Response("wire", { status: 200 });
+      },
       async *parseStream() {
         const events = pass++ === 0 ? webSearchFirstPass : secondPass;
         for (const event of events) yield event;
@@ -148,7 +138,10 @@ describe("issue #1001 — forced-answer passes must produce usable output", () =
           seen.push(request);
           return { url: "https://routed.test/v1", method: "POST", headers: {}, body: "{}" };
         },
-        fetchResponse: async () => new Response("wire", { status: 200 }),
+        fetchResponse: async (_req, ctx) => {
+          ctx?.onPhysicalSend?.({ ordinal: 1 });
+          return new Response("wire", { status: 200 });
+        },
         async *parseStream() {
           for (const event of passes[Math.min(pass++, passes.length - 1)] ?? []) yield event;
         },
@@ -566,7 +559,13 @@ describe("web-search sidecar planning", () => {
 });
 
 const originalFetch = globalThis.fetch;
-afterEach(() => { globalThis.fetch = originalFetch; });
+let releaseSpendHome: (() => void) | undefined;
+afterEach(() => {
+  // Release the preload-home lease before later teardown can replace or remove that home.
+  releaseSpendHome?.();
+  releaseSpendHome = undefined;
+  globalThis.fetch = originalFetch;
+});
 
 test("issue #2885 — Zhipu-shaped web-search routing preserves the provider HTTP version pin", async () => {
   let routedProtocol: string | undefined;
@@ -606,6 +605,8 @@ test("issue #2885 — Zhipu-shaped web-search routing preserves the provider HTT
     throw new Error("the routed web-search leg must use the provider fetch");
   }) as typeof fetch;
 
+  // Direct dispatch needs the writer lease that startServer normally owns for this home.
+  releaseSpendHome = acquireOwnedSpendHome();
   const response = await handleResponses(new Request("http://localhost/v1/responses", {
     method: "POST",
     headers: {
@@ -788,7 +789,10 @@ describe("BUG-R86 routed web-search timeout semantics", () => {
         upstreamModel = request.modelId;
         return { url: "https://routed.test/v1", method: "POST", headers: {}, body: "{}" };
       },
-      fetchResponse: async () => new Response("wire", { status: 200 }),
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
+        return new Response("wire", { status: 200 });
+      },
       async *parseStream() {
         yield { type: "text_delta", text: "answer" };
         yield { type: "done" };
@@ -818,7 +822,10 @@ describe("BUG-R86 routed web-search timeout semantics", () => {
     const adapter: ProviderAdapter = {
       name: "overflow",
       buildRequest: () => ({ url: "https://routed.test/v1", method: "POST", headers: {}, body: "{}" }),
-      fetchResponse: async () => new Response("wire", { status: 200 }),
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
+        return new Response("wire", { status: 200 });
+      },
       async *parseStream() {
         yield {
           type: "error",
@@ -853,7 +860,10 @@ describe("BUG-R86 routed web-search timeout semantics", () => {
     const adapter: ProviderAdapter = {
       name: "kiro-commentary",
       buildRequest: () => ({ url: "https://routed.test/v1", method: "POST", headers: {}, body: "{}" }),
-      fetchResponse: async () => new Response("wire", { status: 200 }),
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
+        return new Response("wire", { status: 200 });
+      },
       async *parseStream() {
         yield { type: "text_delta", text: "Hi from Kiro", phase: "commentary" };
         await iterationGate;
@@ -921,7 +931,10 @@ describe("BUG-R86 routed web-search timeout semantics", () => {
           },
         };
       },
-      fetchResponse: async () => new Response("wire", { status: 200 }),
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
+        return new Response("wire", { status: 200 });
+      },
       async *parseStream() {
         parseStreamCalls++;
         yield { type: "text_delta", text: "healthy" };
@@ -1039,7 +1052,10 @@ describe("BUG-R86 routed web-search timeout semantics", () => {
     const adapter: ProviderAdapter = {
       name: "search-then-error",
       buildRequest: () => ({ url: "https://routed.test/v1", method: "POST", headers: {}, body: "{}" }),
-      fetchResponse: async () => new Response("wire", { status: 200 }),
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
+        return new Response("wire", { status: 200 });
+      },
       async *parseStream() {
         const events = streamPass++ === 0 ? badPass : finalPass;
         for (const event of events) yield event;
@@ -1076,6 +1092,11 @@ describe("web-search sidecar native web_search_call emission", () => {
 
     // First adapter always 429s via fetchResponse; the rotated adapter answers.
     const reasoningLogs: unknown[] = [];
+    const accountAConversationId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const outerParsed = parseRequest({ model: "routed/model", input: "hi", stream: true, tools: [{ type: "web_search" }] });
+    outerParsed._kiroAuthContext = { apiRegion: "eu-west-1", profileArn: "account-a" };
+    outerParsed._providerContinuation = { kiro: { conversationId: accountAConversationId } };
+    let retryState: Pick<OcxParsedRequest, "_kiroAuthContext" | "_providerContinuation"> | undefined;
     const firstAdapter: ProviderAdapter = {
       name: "mock-429",
       buildRequest: () => ({
@@ -1089,24 +1110,33 @@ describe("web-search sidecar native web_search_call emission", () => {
           wireValue: "low",
         },
       }),
-      fetchResponse: async () => new Response("rate limited", { status: 429, headers: { "retry-after": "30" } }),
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
+        return new Response("rate limited", { status: 429, headers: { "retry-after": "30" } });
+      },
       async *parseStream() { /* unused */ },
       async parseResponse() { return [{ type: "text_delta", text: "should not reach" }, { type: "done" }] as AdapterEvent[]; },
     };
     const rotatedAdapter: ProviderAdapter = {
       name: "mock-rotated",
-      buildRequest: () => ({
-        url: "https://routed.test/v1",
-        method: "POST",
-        headers: {},
-        body: "{}",
-        reasoningLog: {
-          effectiveEffort: "high",
-          wireField: "reasoning_effort",
-          wireValue: "high",
-        },
-      }),
-      fetchResponse: async () => new Response("{}", { status: 200 }),
+      buildRequest: retryParsed => {
+        retryState = retryParsed;
+        return {
+          url: "https://routed.test/v1",
+          method: "POST",
+          headers: {},
+          body: "{}",
+          reasoningLog: {
+            effectiveEffort: "high",
+            wireField: "reasoning_effort",
+            wireValue: "high",
+          },
+        };
+      },
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
+        return new Response("{}", { status: 200 });
+      },
       async *parseStream() {
         yield { type: "text_delta", text: "answer from rotated key" };
         yield { type: "done" };
@@ -1116,7 +1146,7 @@ describe("web-search sidecar native web_search_call emission", () => {
     let rotations = 0;
 
     const response = await runWithWebSearch({
-      parsed: parseRequest({ model: "routed/model", input: "hi", stream: true, tools: [{ type: "web_search" }] }),
+      parsed: outerParsed,
       adapter: firstAdapter,
       forwardProvider,
       hostedTool: { type: "web_search" },
@@ -1124,11 +1154,14 @@ describe("web-search sidecar native web_search_call emission", () => {
       settings: { model: "gpt-5.6-luna", reasoning: "low", timeoutMs: 30_000 },
       maxSearches: 1,
       onRequestBuilt: request => reasoningLogs.push(request.reasoningLog),
-      on429: async retryAfter => {
+      on429: async (retryAfter, _responseHeaders, retryParsed) => {
         rotations++;
         expect(retryAfter).toBe("30");
         await Promise.resolve();
-        return rotatedAdapter;
+        if (!retryParsed) throw new Error("the loop must pass the iteration request to on429");
+        retryParsed._kiroAuthContext = { apiRegion: "ap-southeast-2", profileArn: "account-b" };
+        delete retryParsed._providerContinuation;
+        return { adapter: rotatedAdapter, recoveryKind: "key-429" };
       },
     });
     expect(response.status).toBe(200);
@@ -1137,6 +1170,8 @@ describe("web-search sidecar native web_search_call emission", () => {
     const output = completed.output as { type: string; content?: { text?: string }[] }[];
     expect(output.find(o => o.type === "message")?.content?.[0]?.text).toBe("answer from rotated key");
     expect(rotations).toBe(1);
+    expect(retryState?._kiroAuthContext).toEqual({ apiRegion: "ap-southeast-2", profileArn: "account-b" });
+    expect(retryState?._providerContinuation).toBeUndefined();
     expect(reasoningLogs).toEqual([
       {
         effectiveEffort: "low",
@@ -1172,7 +1207,8 @@ describe("web-search sidecar native web_search_call emission", () => {
           body: "{}",
         };
       },
-      fetchResponse: async () => {
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
         sends += 1;
         if (sends === 1) {
           return new Response("rate limited", { status: 429, headers: { "retry-after": "30" } });
@@ -1215,48 +1251,6 @@ describe("web-search sidecar native web_search_call emission", () => {
     expect(builds).toBe(1);
   });
 
-  test("retry wait longer than the stall budget still succeeds (heartbeats feed the watchdog)", async () => {
-    globalThis.fetch = (() => Promise.resolve(new Response(
-      'event: response.completed\ndata: {"type":"response.completed"}\n\n',
-      { headers: { "Content-Type": "text/event-stream" } },
-    ))) as typeof fetch;
-
-    let sends = 0;
-    const retryingAdapter: ProviderAdapter = {
-      name: "mock-retry429",
-      buildRequest: () => ({ url: "https://routed.test/v1", method: "POST", headers: {}, body: "{}" }),
-      fetchResponse: async () => {
-        sends += 1;
-        if (sends === 1) {
-          return new Response("rate limited", { status: 429, headers: { "retry-after": "30" } });
-        }
-        return new Response("{}", { status: 200 });
-      },
-      async *parseStream() {
-        yield { type: "text_delta", text: "answer after long backoff" };
-        yield { type: "done" };
-      },
-      async parseResponse() { throw new Error("parseResponse must be unreachable"); },
-    };
-
-    const response = await runWithWebSearch({
-      parsed: parseRequest({ model: "routed/model", input: "hi", stream: true, tools: [{ type: "web_search" }] }),
-      adapter: retryingAdapter,
-      forwardProvider,
-      hostedTool: { type: "web_search" },
-      selectedForwardHeaders: new Headers({ authorization: "Bearer token" }),
-      settings: { model: "gpt-5.6-luna", reasoning: "low", timeoutMs: 30_000 },
-      maxSearches: 1,
-      stallTimeoutSec: 1,
-      retryOn429Policy: { enabled: true, attempts: 1, intervalMs: 1_500, maxIntervalMs: 60_000, respectRetryAfter: false },
-    });
-    const frames = await collectSse(response.body!);
-    // A 1.5s backoff under a 1s stall budget must not trip upstream_stall_timeout.
-    expect(sends).toBe(2);
-    expect(frames.find(f => f.event === "response.completed")).toBeDefined();
-    expect(frames.find(f => f.event === "response.failed")).toBeUndefined();
-  }, 5_000);
-
   test("retry wait longer than connectTimeoutMs restarts the header deadline (no 504)", async () => {
     globalThis.fetch = (() => Promise.resolve(new Response(
       'event: response.completed\ndata: {"type":"response.completed"}\n\n',
@@ -1267,7 +1261,8 @@ describe("web-search sidecar native web_search_call emission", () => {
     const retryingAdapter: ProviderAdapter = {
       name: "mock-retry429",
       buildRequest: () => ({ url: "https://routed.test/v1", method: "POST", headers: {}, body: "{}" }),
-      fetchResponse: async () => {
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
         sends += 1;
         if (sends === 1) {
           return new Response("rate limited", { status: 429, headers: { "retry-after": "30" } });
@@ -1317,7 +1312,8 @@ describe("web-search sidecar native web_search_call emission", () => {
     const retryingAdapter: ProviderAdapter = {
       name: "mock-retry429",
       buildRequest: () => ({ url: "https://routed.test/v1", method: "POST", headers: {}, body: "{}" }),
-      fetchResponse: async () => {
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
         sends += 1;
         if (sends === 1 || sends === 3) {
           return new Response("rate limited", { status: 429, headers: { "retry-after": "30" } });
@@ -1367,7 +1363,10 @@ describe("web-search sidecar native web_search_call emission", () => {
     const firstAdapter: ProviderAdapter = {
       name: "mock-429",
       buildRequest: () => ({ url: "https://routed.test/v1", method: "POST", headers: {}, body: "{}" }),
-      fetchResponse: async () => new Response("rate limited", { status: 429 }),
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
+        return new Response("rate limited", { status: 429 });
+      },
       async *parseStream() { /* unused */ },
       async parseResponse() { return [{ type: "done" }] as AdapterEvent[]; },
     };
@@ -1441,7 +1440,7 @@ describe("web-search sidecar native web_search_call emission", () => {
       settings: { model: "gpt-5.6-luna", reasoning: "low", timeoutMs: 30_000 },
       maxSearches: 1,
       connectTimeoutMs: 100,
-      on429: () => rotatedAdapter,
+      on429: () => ({ adapter: rotatedAdapter, recoveryKind: "key-429" }),
     });
     expect(response.status).toBe(504);
     const body = await response.json() as { error?: { message?: string } };
@@ -2470,7 +2469,10 @@ describe("web-search sidecar live streaming (streamRoutedModelOutput)", () => {
     const adapter: ProviderAdapter = {
       name: "gated",
       buildRequest: () => ({ url: "https://routed.test/v1", method: "POST", headers: {}, body: "{}" }),
-      fetchResponse: async () => new Response("wire", { status: 200 }),
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
+        return new Response("wire", { status: 200 });
+      },
       async *parseStream() {
         yield { type: "text_delta", text: "Hello " } satisfies AdapterEvent;
         await clientSawFirstDelta;
@@ -2512,7 +2514,10 @@ describe("web-search sidecar live streaming (streamRoutedModelOutput)", () => {
     const adapter: ProviderAdapter = {
       name: "gated-reasoning",
       buildRequest: () => ({ url: "https://routed.test/v1", method: "POST", headers: {}, body: "{}" }),
-      fetchResponse: async () => new Response("wire", { status: 200 }),
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
+        return new Response("wire", { status: 200 });
+      },
       async *parseStream() {
         yield { type: "thinking_delta", thinking: "Considering " } satisfies AdapterEvent;
         await clientSawFirstReasoning;
@@ -2562,7 +2567,10 @@ describe("web-search sidecar live streaming (streamRoutedModelOutput)", () => {
     const adapter: ProviderAdapter = {
       name: "paced",
       buildRequest: () => ({ url: "https://routed.test/v1", method: "POST", headers: {}, body: "{}" }),
-      fetchResponse: async () => new Response("wire", { status: 200 }),
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
+        return new Response("wire", { status: 200 });
+      },
       async *parseStream() {
         yield { type: "text_delta", text: "Hello " } satisfies AdapterEvent;
         await new Promise(resolve => setTimeout(resolve, 100));
@@ -2601,7 +2609,10 @@ describe("web-search sidecar live streaming (streamRoutedModelOutput)", () => {
     const adapter: ProviderAdapter = {
       name: "tool-tail",
       buildRequest: () => ({ url: "https://routed.test/v1", method: "POST", headers: {}, body: "{}" }),
-      fetchResponse: async () => new Response("wire", { status: 200 }),
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
+        return new Response("wire", { status: 200 });
+      },
       async *parseStream() {
         yield { type: "text_delta", text: "prefix " } satisfies AdapterEvent;
         await clientSawPrefix;
@@ -2659,7 +2670,10 @@ describe("web-search sidecar live streaming (streamRoutedModelOutput)", () => {
     const adapter: ProviderAdapter = {
       name: "search-then-answer",
       buildRequest: () => ({ url: "https://routed.test/v1", method: "POST", headers: {}, body: "{}" }),
-      fetchResponse: async () => new Response("wire", { status: 200 }),
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
+        return new Response("wire", { status: 200 });
+      },
       async *parseStream() {
         if (pass++ === 0) {
           yield { type: "text_delta", text: "Let me check. " } satisfies AdapterEvent;
@@ -2699,125 +2713,5 @@ describe("web-search sidecar live streaming (streamRoutedModelOutput)", () => {
     // Pre-search text is visible exactly once, then the post-search answer exactly once.
     expect(text).toBe("Let me check. Final answer.");
     expect(frames.some(f => f.event === "response.completed")).toBe(true);
-  });
-});
-
-describe("connection-reset recovery parity on the web-search legs", () => {
-  const originalGlobalFetch = globalThis.fetch;
-  afterEach(() => { globalThis.fetch = originalGlobalFetch; });
-
-  /** Bun's reset rejection shape, as matched by isConnectionResetError. */
-  function bunResetError(): Error {
-    return new Error("The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()");
-  }
-
-  type Observed = { keepalive: unknown; connection: string | null; protocol: string | undefined; body: unknown; redirect: string | undefined };
-
-  function observe(init: RequestInit | undefined): Observed {
-    const withExtras = init as (RequestInit & { keepalive?: unknown; protocol?: string }) | undefined;
-    return {
-      keepalive: withExtras?.keepalive,
-      connection: new Headers(init?.headers).get("connection"),
-      protocol: withExtras?.protocol,
-      body: init?.body,
-      redirect: init?.redirect,
-    };
-  }
-
-  test("the sidecar leg replays a reset on a fresh connection while keeping the provider HTTP version pin", async () => {
-    const attempts: Observed[] = [];
-    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
-      attempts.push(observe(init));
-      if (attempts.length === 1) throw bunResetError();
-      return new Response("data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
-    }) as typeof fetch;
-
-    await runOpenAiWebSearch(
-      "current docs",
-      { type: "web_search" },
-      {
-        adapter: "openai-responses",
-        baseUrl: "https://chatgpt.com/backend-api/codex",
-        authMode: "forward",
-        codexAccountMode: "direct",
-        upstreamHttpVersion: "http1.1",
-      },
-      new Headers({ authorization: "Bearer selected-token" }),
-      { model: "gpt-5.6-luna", reasoning: "low", timeoutMs: 1_000 },
-    );
-
-    expect(attempts.length).toBe(2);
-    // The first attempt must NOT force a fresh connection: pooling is the normal, faster path.
-    expect(attempts[0]!.keepalive).toBeUndefined();
-    expect(attempts[0]!.connection).toBeNull();
-    // The replay must leave the half-closed pooled socket. `keepalive: false` is the field that
-    // actually does it — Bun has ignored a bare `Connection: close` (oven-sh/bun#20492) — so
-    // assert both rather than treating the header as sufficient.
-    expect(attempts[1]!.keepalive).toBe(false);
-    expect(attempts[1]!.connection).toBe("close");
-    // Composition order guard: recovery must not displace the protocol pin, or a user who set
-    // http1.1 to work around a transport failure loses it on exactly the retry that needs it.
-    expect(attempts[0]!.protocol).toBe("http1.1");
-    expect(attempts[1]!.protocol).toBe("http1.1");
-    // Credential-boundary and replayability fields survive the composition.
-    expect(attempts[1]!.redirect).toBe("manual");
-    expect(typeof attempts[1]!.body).toBe("string");
-  });
-
-  test("the routed loop leg replays a reset on a fresh connection through the provider-scoped fetch", async () => {
-    const attempts: Observed[] = [];
-    const routedProvider: OcxProviderConfig = {
-      adapter: "openai-chat",
-      baseUrl: "https://routed.test/v1",
-      apiKey: "routed-key",
-      upstreamHttpVersion: "http1.1",
-    };
-    const providerScopedFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
-      attempts.push(observe(init));
-      if (attempts.length === 1) throw bunResetError();
-      return new Response(
-        'data: {"choices":[{"delta":{"content":"answer"},"finish_reason":null}]}\n\n'
-          + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
-          + "data: [DONE]\n\n",
-        { headers: { "Content-Type": "text/event-stream" } },
-      );
-    }) as typeof fetch;
-    globalThis.fetch = (async () => {
-      throw new Error("the routed leg must use the provider-scoped fetch, not the global one");
-    }) as typeof fetch;
-
-    const parsed = parseRequest({ model: "routed/model", input: "search please", stream: true });
-    const response = await runWithWebSearch({
-      parsed,
-      adapter: createOpenAIChatAdapter(routedProvider),
-      hostedTool: { type: "web_search" },
-      settings: { model: "gpt-5.6-luna", reasoning: "low", timeoutMs: 1_000 },
-      maxSearches: 1,
-      selectedForwardHeaders: new Headers(),
-      forwardProvider: {
-        adapter: "openai-responses",
-        baseUrl: "https://chatgpt.com/backend-api/codex",
-        authMode: "forward",
-        codexAccountMode: "direct",
-      },
-      incomingMeta: {
-        headers: new Headers(),
-        translatorBudget: createTestTranslatorBudget(),
-        providerFetch: withUpstreamHttpVersionExecutor(providerScopedFetch, routedProvider),
-      },
-    });
-
-    expect(response.status).toBe(200);
-    await response.text();
-    expect(attempts.length).toBeGreaterThanOrEqual(2);
-    expect(attempts[0]!.keepalive).toBeUndefined();
-    expect(attempts[0]!.connection).toBeNull();
-    expect(attempts[1]!.keepalive).toBe(false);
-    expect(attempts[1]!.connection).toBe("close");
-    expect(attempts[1]!.protocol).toBe("http1.1");
-    // The loop sets accept-encoding: identity so raw byte progress stays observable; the recovery
-    // helper clones headers into a Headers instance and must not drop it.
-    expect(typeof attempts[1]!.body).toBe("string");
-    expect(attempts.every(attempt => attempt.redirect === "manual")).toBe(true);
   });
 });

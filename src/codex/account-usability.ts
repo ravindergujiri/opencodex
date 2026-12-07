@@ -2,19 +2,19 @@ import { readCodexAccountRecord } from "./account-store";
 import { isAccountNeedsReauth } from "./account-runtime-state";
 import {
   MAIN_CODEX_ACCOUNT_ID,
-  hasMainAccountRefreshGrant,
-  isMainAccountCredentialUsable,
+  getMainAccountCredentialStatus,
   isMainAccountTokenLive,
 } from "./main-account";
 import { hasLegacyMainCodexPoolAccount, isSelectableCodexPoolAccount } from "./account-id";
 import type { OcxConfig } from "../types";
 import { isNativeMainTrafficBlocked } from "./native-profile-startup";
 import { isMainAccountHardLocked } from "./main-account-hard-lock";
+import { configuredCodexMainDuplicate } from "./collision-identity";
 
 export interface CodexAccountUsabilityOptions {
   /** Route using cached runtime state only; the caller must reject selected main before auth. */
   nativeMainSelectionOnly?: boolean;
-  /** Test seam for proving whether routing attempted a physical native-token read. */
+  /** Liveness override; ownership/read fences independently control physical credential reads. */
   isMainAccountTokenLive?: typeof isMainAccountTokenLive;
   /** Confirmed account ids for an account-gated model; omitted for ordinary native models. */
   modelEligibleAccountIds?: ReadonlySet<string>;
@@ -28,6 +28,8 @@ export interface CodexAccountUsabilityOptions {
    * flagships were deliberately taken out of.
    */
   deniedModelAccountIds?: ReadonlySet<string>;
+  /** Request-local order among already eligible accounts for automatic Daybreak selection. Lower is newer. */
+  daybreakAccountRanks?: ReadonlyMap<string, number>;
   /**
    * This request's conversation carries live uploaded-file references (#4778).
    *
@@ -39,6 +41,21 @@ export interface CodexAccountUsabilityOptions {
    * account can always become unable to serve.
    */
   retainAccountForUploadedFiles?: boolean;
+  /**
+   * Main is live for this request only because the request carries its own main bearer (#5019).
+   *
+   * Main may then win this request's selection, but that credential belongs to the request, not
+   * to the Pool: selecting it must never be written back as the shared active account. Persisting
+   * it made every later request -- including one whose caller identity is unreadable, or one that
+   * owns the cooled subscription -- follow a main the operator never chose.
+   */
+  requestOwnedMainCredential?: boolean;
+  /**
+   * The caller named this account explicitly (an account-qualified route). Explicit selectors are
+   * an operator choice outside the pool-only policy; every automatic path omits this, so a path
+   * that forgets it still keeps native main out of Pool rotation.
+   */
+  explicitAccountSelector?: boolean;
 }
 
 /**
@@ -48,6 +65,7 @@ export interface CodexAccountUsabilityOptions {
  */
 export type CodexAccountUnusableReason =
   | "model_not_entitled"
+  | "pool_only"
   | "main_hard_locked"
   | "main_traffic_blocked"
   | "legacy_pool_sentinel"
@@ -56,7 +74,13 @@ export type CodexAccountUnusableReason =
   | "not_in_pool"
   | "missing_credential"
   | "deleted"
-  | "validation_pending";
+  | "validation_pending"
+  | "duplicate_main";
+
+/** `codexPool.poolOnly` (#7410): automatic Pool resolution never serves native main. */
+export function codexPoolOnlyExcludesMain(config: Pick<OcxConfig, "codexPool"> | undefined): boolean {
+  return config?.codexPool?.poolOnly === true;
+}
 
 /**
  * The single source of truth for both selection and its explanation. `isCodexAccountUsable()` is
@@ -72,6 +96,7 @@ export function codexAccountUnusableReason(
     return "model_not_entitled";
   }
   if (accountId === MAIN_CODEX_ACCOUNT_ID) {
+    if (codexPoolOnlyExcludesMain(config) && options.explicitAccountSelector !== true) return "pool_only";
     if (isMainAccountHardLocked(config)) return "main_hard_locked";
     // Startup recovery owns the physical auth/vault boundary. Never parse or select
     // native __main__ while an encrypted switch journal is pending or inconclusive.
@@ -79,15 +104,19 @@ export function codexAccountUnusableReason(
     // A legacy pool row with the sentinel makes an active `__main__` ambiguous.
     // Fail closed until the authenticated compatibility-delete path removes it.
     if (hasLegacyMainCodexPoolAccount(config.codexAccounts)) return "legacy_pool_sentinel";
-    if (isAccountNeedsReauth(accountId) && !hasMainAccountRefreshGrant()) return "needs_reauth";
-    // A selection-only caller owns the recovery/drain fence and will reject main
-    // before reservation or token materialization. Treat cached main as a routing
-    // candidate without touching the credential file so affinity is not rebound.
+    // These scopes cannot consume physical stored-main state, even indirectly through an
+    // ordinary quarantine plus hasMainAccountRefreshGrant(). Caller liveness is request-owned.
     if (options.nativeMainSelectionOnly) return undefined;
+    if (options.requestOwnedMainCredential) {
+      return options.isMainAccountTokenLive?.() === false ? "main_credential_unavailable" : undefined;
+    }
+    const credential = getMainAccountCredentialStatus();
+    if (credential.refreshGrantRejected) return "needs_reauth";
+    if (isAccountNeedsReauth(accountId) && !credential.hasRefreshGrant) return "needs_reauth";
     // Main account: a refresh grant is enough to route; materialization refreshes before I/O.
     const mainLive = options.isMainAccountTokenLive
       ? options.isMainAccountTokenLive()
-      : isMainAccountCredentialUsable();
+      : credential.usable;
     return mainLive ? undefined : "main_credential_unavailable";
   }
   const exists = (config.codexAccounts ?? [])
@@ -98,6 +127,7 @@ export function codexAccountUnusableReason(
   if (!record?.credential) return "missing_credential";
   if (record.deletedAt != null) return "deleted";
   if (record.codexValidationPending) return "validation_pending";
+  if (configuredCodexMainDuplicate(config, accountId)) return "duplicate_main";
   return undefined;
 }
 

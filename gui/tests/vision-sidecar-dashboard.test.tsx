@@ -9,7 +9,7 @@ import { act, useEffect } from "react";
 import type { Root } from "react-dom/client";
 import { en } from "../src/i18n/en";
 import { LanguageProvider } from "../src/i18n/provider";
-import { DashboardSidecarPanels } from "../src/pages/dashboard-overview-sections";
+import { DashboardCodexSection, DashboardSidecarPanels } from "../src/pages/dashboard-overview-sections";
 import type { SettingsData, SidecarData, SidecarPatch } from "../src/pages/dashboard-shared";
 import { mergeSidecarSetting } from "../src/pages/dashboard-shared";
 import { useDashboardData } from "../src/pages/use-dashboard-data";
@@ -124,7 +124,8 @@ async function mount(d: Dash) {
   const { createRoot } = await import("react-dom/client");
   await act(async () => {
     if (!root) root = createRoot(host);
-    root.render(<LanguageProvider><DashboardSidecarPanels d={d} /></LanguageProvider>);
+    // The Codex switches moved to their own section; mount both, as the page does.
+    root.render(<LanguageProvider><DashboardCodexSection d={d} /><DashboardSidecarPanels d={d} /></LanguageProvider>);
   });
 }
 
@@ -395,9 +396,11 @@ test("Desktop login switch defaults off, preserves explicit opt-in, and disables
   await mount(d);
   const toggle = () => host.querySelector<HTMLButtonElement>(`button[aria-label="${en["dash.codexDesktopAuthless"]}"]`)!;
   expect(toggle().getAttribute("aria-pressed")).toBe("false");
+  expect(host.textContent).not.toContain(en["dash.codexRemoteHistoryHint"]);
   d.settings.codexDesktopAuthless = true;
   await mount(d);
   expect(toggle().getAttribute("aria-pressed")).toBe("true");
+  expect(host.textContent?.split(en["dash.codexRemoteHistoryHint"]).length).toBe(2);
   await act(async () => { toggle().click(); });
   expect(clicks).toBe(1);
   d.settings.codexDesktopAuthless = false;
@@ -417,11 +420,19 @@ test("client compaction switch defaults off, preserves explicit opt-in, and invo
   await mount(d);
   const toggle = () => host.querySelector<HTMLButtonElement>(`button[aria-label="${en["dash.codexClientCompaction"]}"]`)!;
   expect(toggle().getAttribute("aria-pressed")).toBe("false");
+  expect(host.textContent).not.toContain(en["dash.codexRemoteHistoryHint"]);
   d.settings.codexClientCompaction = true;
   await mount(d);
   expect(toggle().getAttribute("aria-pressed")).toBe("true");
+  expect(host.textContent?.split(en["dash.codexRemoteHistoryHint"]).length).toBe(2);
   await act(async () => { toggle().click(); });
   expect(clicks).toBe(1);
+
+  // Both preferences can remain stored while authless wins routing policy; the warning is
+  // about the effective provider-table form, so duplicating it would imply two separate risks.
+  d.settings.codexDesktopAuthless = true;
+  await mount(d);
+  expect(host.textContent?.split(en["dash.codexRemoteHistoryHint"]).length).toBe(2);
 });
 
 test("client compaction preference survives a successful save followed by sync failure", async () => {

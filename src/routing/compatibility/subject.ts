@@ -1,5 +1,8 @@
 import type { OcxConfig, OcxProviderConfig } from "../../types";
 import type { InboundWire } from "../../providers/registry";
+import { getProviderRegistryEntry } from "../../providers/registry";
+import { providerMatchesRegistryTransportWithStaticGuards } from "../../providers/static-model-discovery";
+import { resolveModelPolicy } from "../../providers/resolved-model-policy";
 import { subjectIdForSubject } from "../../lab/digest";
 import { buildRouteSubjectV1 } from "../../lab/subject/route-subject";
 import { buildProtocolSubjectV1 } from "../../lab/subject/protocol-subject";
@@ -64,8 +67,22 @@ export function resolveCompatibilitySubjectsForInboundWire(
   routed: OcxProviderConfig,
   inboundWire: InboundWire,
   configDir?: string,
+  effectiveAdapter?: string,
 ): ResolvedPolicyCompatibilitySubjects {
-  const effective = resolveWireProtocolOverride(providerName, modelId, routed, inboundWire);
+  const registryEntry = getProviderRegistryEntry(providerName);
+  // Production can already have a negotiated wire. Policy candidates still need static resolution.
+  const effective = effectiveAdapter !== undefined ? { ...routed, adapter: effectiveAdapter }
+    : resolveWireProtocolOverride(providerName, modelId, routed, inboundWire, resolveModelPolicy({
+      providerName,
+      modelId,
+      provider: routed,
+      registryEntry,
+      transportMatchedRegistry: !!registryEntry
+        && providerMatchesRegistryTransportWithStaticGuards(providerName, routed),
+      inboundWire,
+      modelCapabilities: routed.modelCapabilities?.[modelId],
+      ...(routed.authMode ? { effectiveAuth: { authMode: routed.authMode } } : {}),
+    }));
   const baseUrl = typeof effective.baseUrl === "string" ? effective.baseUrl.trim() : "";
   const adapter = effective.adapter ?? "openai-responses";
   const inboundProtocol = inboundProtocolForWire(inboundWire);
@@ -104,6 +121,7 @@ export function resolveCompatibilitySubjectsForInboundWire(
     modelId,
     effective,
     installationSalt,
+    effectiveAdapter === undefined ? undefined : { inbound: inboundWire, adapter },
   );
   if (!behaviorValues) return { subjectIds };
 
@@ -179,6 +197,7 @@ export function resolveProductionRouteSubject(
   routed: OcxProviderConfig,
   inboundWire: InboundWire,
   configDir?: string,
+  effectiveAdapter?: string,
 ): ResolvedPolicyRouteSubject | null {
   return resolveCompatibilitySubjectsForInboundWire(
     config,
@@ -187,5 +206,6 @@ export function resolveProductionRouteSubject(
     routed,
     inboundWire,
     configDir,
+    effectiveAdapter,
   ).route ?? null;
 }

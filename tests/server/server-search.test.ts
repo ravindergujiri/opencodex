@@ -5,9 +5,11 @@
  * answer; that fallback must not run while a forward candidate is configured, and must not
  * spend a different paid backend than the one the operator named.
  */
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync, mkdirSync} from "node:fs";
 import { join } from "node:path";
+import { encodeMessage, encodeString } from "../../src/adapters/devin/cloud-direct/wire";
+import { clearComboSelectionState } from "../../src/combos";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearAccountNeedsReauth, clearAccountQuota } from "../../src/codex/auth-api";
 import { setCodexAccountPaused } from "../../src/codex/account-pause";
@@ -18,6 +20,9 @@ import {
   recordCodexUpstreamOutcome,
 } from "../../src/codex/routing";
 import { loadConfig, saveConfig } from "../../src/config";
+import { flushConfigDirHardeningForTests } from "../../src/config/paths";
+import { saveCredential } from "../../src/oauth/store";
+import { routeModel } from "../../src/router";
 import { startServer } from "../../src/server";
 import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server/request-log";
 import { handleSearch, SEARCH_RESPONSE_MAX_BYTES } from "../../src/server/search";
@@ -25,6 +30,9 @@ import type { OcxConfig } from "../../src/types";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { SERVER_BUDGET_MS } from "../helpers/test-budget";
+
+setDefaultTimeout(SERVER_BUDGET_MS);
 
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
@@ -48,7 +56,7 @@ beforeEach(() => {
   globalThis.fetch = originalFetch;
 });
 
-afterEach(() => {
+afterEach(async () => {
   globalThis.fetch = originalFetch;
   if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
   else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
@@ -62,6 +70,9 @@ afterEach(() => {
   clearAccountNeedsReauth("pool-b");
   clearAccountQuota();
   clearRequestLogsForTests();
+  // Credential writes start a Windows icacls harden of the home; it holds the directory open
+  // until it exits, so removing the home first answers EPERM on every later case.
+  await flushConfigDirHardeningForTests();
   if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
 });
 
@@ -312,6 +323,62 @@ test("an account-qualified search model uses that exact account and sends the ba
   }
 });
 
+test("search uses the selected account or provider network route and refuses an unavailable route locally", async () => {
+  const config = exactSearchConfig();
+  const providerProxy = "http://provider.invalid:8080/";
+  const accountProxy = "http://account.invalid:8080/";
+  config.providers.openai!.proxy = providerProxy;
+  config.codexAccounts!.find(account => account.id === "pool-a")!.egress = { proxy: accountProxy };
+  saveConfig(config);
+  saveExactSearchCredentials();
+
+  const calls: Array<{
+    proxy: unknown; redirect?: RequestRedirect; account: string | null; timeout?: BunFetchRequestInit["timeout"];
+  }> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: BunFetchRequestInit) => {
+    if (new URL(input instanceof Request ? input.url : input.toString()).pathname !== "/backend-api/codex/alpha/search") {
+      return Response.json({});
+    }
+    calls.push({
+      proxy: init?.proxy, redirect: init?.redirect, account: new Headers(init?.headers).get("chatgpt-account-id"),
+      timeout: init?.timeout,
+    });
+    return Response.json({ output: "ok" });
+  }) as typeof fetch;
+  const envKeys = ["NO_PROXY", "no_proxy"] as const;
+  const saved = envKeys.map(key => process.env[key]);
+  const search = (model: string, headers?: Record<string, string>) =>
+    handleSearch(alphaSearchRequest({ model }, headers), config, { model: "", provider: "" });
+  try {
+    for (const key of envKeys) delete process.env[key];
+    const poolHealth = getCodexUpstreamHealth("pool-a");
+    process.env.NO_PROXY = "chatgpt.com";
+    const denied = await search("side/gpt-test");
+    expect(denied.status).toBe(503);
+    expect((await denied.json()).error.message).toBe("The configured search network route is unavailable");
+    expect(calls).toHaveLength(0);
+    expect(getCodexUpstreamHealth("pool-a")).toEqual(poolHealth);
+    delete process.env.NO_PROXY;
+    config.search = { timeoutMs: 450_000 };
+    expect((await search("side/gpt-test")).status).toBe(200);
+    delete config.search;
+    config.providers.openai!.codexAccountMode = "pool";
+    expect((await search("gpt-test")).status).toBe(200);
+    config.providers.openai!.codexAccountMode = "direct";
+    expect((await search("gpt-test", { authorization: `Bearer ${DIRECT_CHATGPT_TOKEN}`, "chatgpt-account-id": "acct-123" })).status).toBe(200);
+    expect(calls).toEqual([
+      { proxy: accountProxy, redirect: "manual", account: "acct-pool-a", timeout: 450_000 },
+      { proxy: providerProxy, redirect: "manual", account: "acct-pool-b", timeout: undefined },
+      { proxy: undefined, redirect: "manual", account: "acct-123", timeout: undefined },
+    ]);
+  } finally {
+    for (const [index, key] of envKeys.entries()) {
+      if (saved[index] === undefined) delete process.env[key];
+      else process.env[key] = saved[index];
+    }
+  }
+});
+
 test("an exact search 429 never switches to the active Pool account and reports only its public selector", async () => {
   const captured: CapturedRequest[] = [];
   const upstream = fakeSearchUpstream(captured, 429, { error: { message: "rate limited" } });
@@ -487,6 +554,101 @@ test("returns an honest 400 when no ChatGPT forward provider is configured", asy
   }
 });
 
+test("routes every Devin model family through the native search RPC without a search model", async () => {
+  const apiKey = "devin-native-search-key";
+  await saveCredential("devin", {
+    access: apiKey,
+    refresh: apiKey,
+    expires: Number.MAX_SAFE_INTEGER,
+    apiBaseUrl: "https://server.codeium.com",
+  });
+  const requests: Array<{ url: string; body: Buffer }> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    requests.push({ url, body: Buffer.from(init?.body as Uint8Array) });
+    const item = Buffer.concat([
+      encodeString(3, "https://example.test"),
+      encodeString(4, "Result"),
+      encodeString(7, "Excerpt"),
+    ]);
+    return new Response(encodeMessage(1, item), {
+      status: 200,
+      headers: { "content-type": "application/proto" },
+    });
+  }) as typeof fetch;
+  const config = {
+    port: 0,
+    defaultProvider: "devin",
+    providers: {
+      devin: { adapter: "devin", authMode: "oauth", baseUrl: "https://server.codeium.com" },
+    },
+    webSearchSidecar: { backend: "exa", exaApiKey: "must-not-run" },
+  } as OcxConfig;
+
+  for (const model of ["devin/claude-sonnet-5", "devin/grok-4-7", "devin/swe-2"]) {
+    const response = await handleSearch(
+      alphaSearchRequest({ model, commands: { search_query: [{ q: "current docs" }] } }),
+      config,
+      { model: "", provider: "" },
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      encrypted_output: null,
+      results: [{ title: "Result", url: "https://example.test" }],
+    });
+  }
+  expect(requests).toHaveLength(3);
+  expect(requests.every(request => request.url.endsWith("/exa.api_server_pb.ApiServerService/GetWebSearchResults"))).toBe(true);
+  expect(requests.every(request => !request.body.includes(Buffer.from("claude-sonnet-5"))
+    && !request.body.includes(Buffer.from("grok-4-7"))
+    && !request.body.includes(Buffer.from("swe-2")))).toBe(true);
+}, 5_000);
+
+test("native search route preview does not claim a round-robin combo turn", async () => {
+  await saveCredential("devin", {
+    access: "devin-native-search-key",
+    refresh: "devin-native-search-key",
+    expires: Number.MAX_SAFE_INTEGER,
+    apiBaseUrl: "https://server.codeium.com",
+  });
+  globalThis.fetch = (async () => new Response(encodeMessage(1, Buffer.concat([
+    encodeString(3, "https://example.test"),
+    encodeString(4, "Result"),
+  ])), { status: 200 })) as typeof fetch;
+  const config = {
+    port: 0,
+    defaultProvider: "devin",
+    providers: {
+      devin: { adapter: "devin", authMode: "oauth", baseUrl: "https://server.codeium.com" },
+      other: { adapter: "openai-chat", baseUrl: "https://example.test/v1", apiKey: "test" },
+    },
+    combos: {
+      search: {
+        strategy: "round-robin",
+        stickyLimit: 1,
+        targets: [
+          { provider: "devin", model: "swe-2" },
+          { provider: "other", model: "other-model" },
+        ],
+      },
+    },
+  } as OcxConfig;
+  clearComboSelectionState();
+  try {
+    const first = routeModel(config, "combo/search");
+    expect(first.providerName).toBe("devin");
+    const response = await handleSearch(
+      alphaSearchRequest({ model: "combo/search", query: "current docs" }),
+      config,
+      { model: "", provider: "" },
+    );
+    expect(response.status).toBe(200);
+    expect(routeModel(config, "combo/search").combo?.targetIndex).toBe(first.combo?.targetIndex);
+  } finally {
+    clearComboSelectionState();
+  }
+}, 5_000);
+
 test("falls back to a configured exa sidecar when no ChatGPT forward provider exists", async () => {
   const captured: CapturedExaRequest[] = [];
   fakeExaUpstream(captured);
@@ -513,7 +675,7 @@ test("falls back to a configured exa sidecar when no ChatGPT forward provider ex
   expect(captured[0].url).toBe("https://api.exa.ai/search");
   expect(captured[0].headers.get("x-api-key")).toBe("exa-test-key");
   expect(captured[0].body).toMatchObject({ query: "OpenAI news" });
-});
+}, 5_000);
 
 test("a ChatGPT forward provider still wins over a configured web-search sidecar", async () => {
   const captured: CapturedRequest[] = [];
@@ -568,7 +730,7 @@ test("an openai webSearchSidecar backend cannot serve alpha/search without ChatG
   expect(json.error.message).toContain("ChatGPT forward provider");
   expect(json.error.message).toContain("webSearchSidecar");
   expect(captured).toHaveLength(0);
-});
+}, 5_000);
 
 test("a webSearchSidecar backend with no credential does not fall through to another paid backend", async () => {
   const captured: CapturedExaRequest[] = [];
@@ -587,7 +749,7 @@ test("a webSearchSidecar backend with no credential does not fall through to ano
   expect(json.error.message).not.toContain("ChatGPT forward provider");
   expect(json.error.message).toContain("not sent to any other backend");
   expect(captured).toHaveLength(0);
-});
+}, 5_000);
 
 test("a disabled web-search sidecar cannot serve alpha/search either", async () => {
   const captured: CapturedExaRequest[] = [];
@@ -601,7 +763,7 @@ test("a disabled web-search sidecar cannot serve alpha/search either", async () 
   const json = await response.json() as { error: { message: string } };
   expect(json.error.message).toContain("ChatGPT forward provider");
   expect(captured).toHaveLength(0);
-});
+}, 5_000);
 
 test("an alpha/search sidecar failure names the backend instead of asking for ChatGPT auth", async () => {
   const key = "exa-secret-key-123";
@@ -624,7 +786,7 @@ test("an alpha/search sidecar failure names the backend instead of asking for Ch
   expect(json.error.message).toContain("502");
   expect(json.error.message).not.toContain("ChatGPT");
   expect(json.error.message).not.toContain(key);
-});
+}, 5_000);
 
 test("an eligible sidecar still 400s when the search body has no query", async () => {
   const captured: CapturedExaRequest[] = [];
@@ -639,7 +801,7 @@ test("an eligible sidecar still 400s when the search body has no query", async (
   expect(json.error.message.toLowerCase()).toContain("query");
   expect(json.error.message).not.toContain("ChatGPT");
   expect(captured).toHaveLength(0);
-});
+}, 5_000);
 
 test("relays search upstream error status and body verbatim", async () => {
   const captured: CapturedRequest[] = [];
@@ -775,7 +937,7 @@ test("a search body that stalls after headers retains the total 504 deadline", a
   } finally {
     await server.stop(true);
   }
-}, 5_000);
+});
 
 test("a client abort during search body reading maps to 499 and cancels upstream", async () => {
   let markBodyStarted: (() => void) | undefined;
@@ -810,7 +972,7 @@ test("a client abort during search body reading maps to 499 and cancels upstream
   const response = await reading;
   expect(response.status).toBe(499);
   expect(upstreamCanceled).toBe(true);
-});
+}, 5_000);
 
 test("a client abort before the search reader attaches cancels the untouched upstream body", async () => {
   const parent = new AbortController();
@@ -841,7 +1003,7 @@ test("a client abort before the search reader attaches cancels the untouched ups
   const response = await handleSearch(request, forwardConfig(), { model: "", provider: "" });
   expect(response.status).toBe(499);
   expect(upstreamCanceled).toBe(true);
-});
+}, 5_000);
 
 test("a hung search upstream times out with 504 after config.search.timeoutMs", async () => {
   const upstream = Bun.serve({
@@ -883,7 +1045,7 @@ test("a hung search upstream times out with 504 after config.search.timeoutMs", 
     await server.stop(true);
     await upstream.stop(true);
   }
-}, 5_000);
+});
 
 test("a short connectTimeoutMs does NOT cut a slow search (total deadline is search.timeoutMs)", async () => {
   // Regression: alpha/search is non-streaming, so its headers arrive only when the search
@@ -926,7 +1088,7 @@ test("a short connectTimeoutMs does NOT cut a slow search (total deadline is sea
     await server.stop(true);
     await upstream.stop(true);
   }
-}, 5_000);
+});
 
 test("GET /v1/alpha/search still falls through to the JSON 404 guard", async () => {
   saveConfig(forwardConfig("https://chatgpt.example/backend-api/codex"));

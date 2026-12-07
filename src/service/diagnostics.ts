@@ -1,11 +1,11 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { statusWinswRaw, winswStatusSummary } from "../lib/winsw";
 import { cachedCurrentWindowsIdentity, resolveCurrentWindowsPrincipal, WINDOWS_PRINCIPAL_LOOKUP_TIMEOUT_MS } from "../lib/windows-user-principal";
 import { sh } from "./guards";
 import { installedServiceListenPort, confirmServiceServing } from "./health";
 import { expectedLaunchdCommand, launchdJobMatchesPlist, probeLaunchdLoadState } from "./launchd";
 import type { LaunchdLoadProbe } from "./launchd";
-import { plistPath, windowsServiceScriptPath, windowsLauncherVbsPath, windowsTaskXmlPath, readServiceInstallState } from "./state";
+import { plistPath, windowsServiceScriptPath, preferredWindowsLauncherPath, windowsTaskXmlPath, readServiceInstallState, serviceLauncherPathDiagnostic } from "./state";
 import type { ServiceBackend } from "./state";
 import { unitPath, isSystemd } from "./systemd";
 import { statusWindowsXml } from "./windows-ops";
@@ -21,13 +21,21 @@ import { LABEL, TASK, serviceLogPath } from "./state";
  * moved, nvm switch, reinstall) — the service manager would restart-loop on a dead path
  * while `schtasks`/`launchctl` still report "installed".
  */
-export function bakedServicePathsDiagnostic(): string | null {
+export function bakedServicePathsDiagnostic(platform: NodeJS.Platform = process.platform): string | null {
   const state = readServiceInstallState();
+  const temporaryLauncher = serviceLauncherPathDiagnostic(state, platform);
+  if (temporaryLauncher) return temporaryLauncher;
   // A launcher install runs the launcher, not the baked pair, so the pair's existence says
   // nothing about whether the service can start. Judging the recorded launcher is both
   // necessary (a deleted launcher IS stale) and sufficient (a replaced version directory
   // is not, which is exactly what #2898 made routine).
   if (state?.launcherPath) {
+    // launchd no longer bakes a launcher at all: a recorded one can only have come from an
+    // install that handed the service token and proxy environment to a mutable PATH shim,
+    // so it is stale whether or not the file it names still exists.
+    if (platform === "darwin") {
+      return "STALE mutable launchd launcher — run 'ocx service repair' to re-bake trusted package paths";
+    }
     if (existsSync(state.launcherPath)) return null;
     return `STALE baked paths (missing: ${state.launcherPath}) — run 'ocx service repair' to re-bake`;
   }
@@ -53,6 +61,8 @@ export interface ServiceDiagnostic {
   conflict: boolean;
   backend: ServiceBackend | "launchd" | "systemd" | null;
   summary: string;
+  /** Set only by a backend that positively verified a stopped registration. */
+  confirmedStopped?: boolean;
 }
 
 /** Windows tray may restart a healthy-but-stopped native service; stale/conflicting installs remain blocked. */
@@ -101,8 +111,10 @@ export interface WindowsServiceDiagnosticInputs {
   schedulerXml: string;
   /** Resolved effective account for explicit scheduler trigger scopes; null means unknown. */
   schedulerExpectedUserId?: ExpectedWindowsTaskUserId | null;
-  /** Whether the on-disk service assets exist. A filesystem concern, not an XML one. */
-  schedulerAssetsPresent: boolean;
+  /** null means the launcher or its assets could not be inspected. */
+  schedulerAssetsPresent: boolean | null;
+  /** Use the same inspected launcher for the XML and disk checks. null means its selection failed. */
+  schedulerLauncher?: string | null;
   nativeStatus: "started" | "stopped" | "nonexistent" | "unknown";
   recordedBackend: ServiceBackend | null;
   staleBakedPaths: boolean;
@@ -117,19 +129,20 @@ export function deriveWindowsServiceDiagnostic(inputs: WindowsServiceDiagnosticI
   const schedulerState = readWindowsSchedulerXmlState(
     inputs.schedulerXml,
     undefined,
-    undefined,
+    inputs.schedulerLauncher,
     expectedUserId,
   );
   const schedulerInstalled = schedulerState.installed;
   const schedulerEnabled = schedulerState.enabled;
-  const schedulerAssetsHealthy = inputs.schedulerAssetsPresent && schedulerState.registrationHealthy;
+  const schedulerAssetsHealthy = inputs.schedulerAssetsPresent === true && schedulerState.registrationHealthy;
   const nativeInstalled = inputs.nativeStatus !== "nonexistent";
   const conflict = schedulerInstalled && nativeInstalled;
   const backendStateMismatch = schedulerInstalled
     ? inputs.recordedBackend !== "scheduler"
     : nativeInstalled && inputs.recordedBackend !== "native";
   const stale = inputs.staleBakedPaths
-    || (schedulerInstalled && !schedulerAssetsHealthy)
+    || (schedulerInstalled && (inputs.schedulerAssetsPresent === false
+      || (inputs.schedulerLauncher !== null && !schedulerState.registrationHealthy)))
     || backendStateMismatch
     || (inputs.nativeStatus === "nonexistent" && inputs.nativeRepairAssetsOnly);
   const backend = schedulerInstalled ? "scheduler" : nativeInstalled ? "native" : null;
@@ -150,7 +163,9 @@ export function deriveWindowsServiceDiagnostic(inputs: WindowsServiceDiagnosticI
         : nativeInstalled
           ? `native (WinSW ${WINSW_VERSION}): ${inputs.nativeStatus}`
           : "not installed";
-  const summary = backend ? `installed, ${detail} (${inputs.diagnostics})` : `not installed (${inputs.diagnostics})`;
+  const diagnostics = schedulerInstalled && inputs.schedulerAssetsPresent === null
+    ? `${inputs.diagnostics}; could not verify the Task Scheduler launcher or service assets` : inputs.diagnostics;
+  const summary = backend ? `installed, ${detail} (${diagnostics})` : `not installed (${diagnostics})`;
   return {
     supported: true,
     installed: schedulerInstalled || nativeInstalled,
@@ -174,6 +189,18 @@ export function deriveWindowsServiceDiagnosticForCurrentUser(
     ...inputs,
     schedulerExpectedUserId: resolveWindowsTaskDiagnosticUserId(inputs.schedulerXml, identityDeps),
   });
+}
+
+function schedulerDiagnosticAssets(xml: string): Pick<WindowsServiceDiagnosticInputs, "schedulerLauncher" | "schedulerAssetsPresent"> {
+  if (!xml) return { schedulerAssetsPresent: false };
+  let schedulerLauncher: string | null = null;
+  try {
+    schedulerLauncher = preferredWindowsLauncherPath();
+    const assets = [schedulerLauncher, windowsServiceScriptPath(), windowsTaskXmlPath()];
+    return { schedulerLauncher, schedulerAssetsPresent: assets.every(path => statSync(path, { throwIfNoEntry: false })?.isFile()) };
+  } catch {
+    return { schedulerLauncher, schedulerAssetsPresent: null };
+  }
 }
 
 export interface LaunchdServiceDiagnosticInputs {
@@ -228,6 +255,7 @@ export function deriveLaunchdServiceDiagnostic(inputs: LaunchdServiceDiagnosticI
     conflict: false,
     backend: "launchd",
     summary,
+    ...(installed && load.state === "not-loaded" ? { confirmedStopped: true } : {}),
   };
 }
 
@@ -250,8 +278,6 @@ export function diagnoseService(): ServiceDiagnostic {
   }
   if (process.platform === "win32") {
     const schedulerXml = statusWindowsXml();
-    const schedulerAssetsPresent = [windowsServiceScriptPath(), windowsLauncherVbsPath(), windowsTaskXmlPath()]
-      .every(existsSync);
     const nativeStatus = statusWinswRaw();
     const installState = readServiceInstallState();
     const recordedBackend: ServiceBackend | null = !installState
@@ -259,7 +285,7 @@ export function diagnoseService(): ServiceDiagnostic {
       : installState.backend === "native" ? "native" : "scheduler";
     return deriveWindowsServiceDiagnosticForCurrentUser({
       schedulerXml,
-      schedulerAssetsPresent,
+      ...schedulerDiagnosticAssets(schedulerXml),
       nativeStatus,
       recordedBackend,
       staleBakedPaths: bakedServicePathsDiagnostic() !== null,
@@ -274,14 +300,58 @@ export function diagnoseService(): ServiceDiagnostic {
     const enabled = installed && (() => { try { return sh(`systemctl --user is-enabled ${TASK}`) === "enabled"; } catch { return false; } })();
     const running = installed && (() => { try { return sh(`systemctl --user is-active ${TASK}`) === "active"; } catch { return false; } })();
     const stale = installed && bakedServicePathsDiagnostic() !== null;
-    const viable = installed && enabled && running && !stale;
-    const summary = !installed ? `not installed (${diagnostics})`
-      : stale ? `installed, but stale (systemd user; ${diagnostics})`
-        : viable ? `installed, enabled and running (systemd user; ${diagnostics})`
-          : `installed, but ${!enabled ? "disabled" : "not running"} (systemd user; ${diagnostics})`;
-    return { supported: true, installed, enabled, running, viable, startable: installed && !stale, stale, conflict: false, backend: "systemd", summary };
+    return deriveSystemdServiceDiagnostic({ installed, enabled, running, stale, diagnostics });
   }
   return { supported: false, installed: false, enabled: false, running: false, viable: false, startable: false, stale: false, conflict: false, backend: null, summary: `unsupported on ${process.platform}` };
+}
+
+/**
+ * Only verified stops may suggest repair. Inconclusive backend diagnostics can include
+ * recovery instructions themselves; never echo that summary in the unknown branch.
+ */
+export function foregroundStartServiceAdvisoryLines(service: ServiceDiagnostic): readonly string[] {
+  if (!service.supported || !service.installed || service.running || service.conflict) return [];
+  if (!service.confirmedStopped) {
+    return [
+      "⚠️  Could not confirm that the managed background service is serving.",
+      "   This foreground proxy does not verify supervision; check 'ocx status' for service details.",
+    ];
+  }
+  return [
+    `⚠️  The managed background service is not loaded (${service.summary}).`,
+    "   This foreground proxy ends with this terminal and nothing restarts it. After stopping it, consider 'ocx service repair' to restore the supervised service.",
+  ];
+}
+
+/** Best effort, not asynchronous: a diagnostic or warning failure must not affect the foreground proxy. */
+export function warnForegroundStartService(
+  probe: () => ServiceDiagnostic,
+  warn: (line: string) => void,
+): void {
+  try {
+    for (const line of foregroundStartServiceAdvisoryLines(probe())) warn(line);
+  } catch {
+    // Diagnostics are advisory only.
+  }
+}
+
+export interface SystemdServiceDiagnosticInputs {
+  installed: boolean;
+  enabled: boolean;
+  running: boolean;
+  stale: boolean;
+  diagnostics: string;
+}
+
+/** The systemd user-unit verdict, pure so its states are testable without a user bus. */
+export function deriveSystemdServiceDiagnostic(inputs: SystemdServiceDiagnosticInputs): ServiceDiagnostic {
+  const { installed, enabled, running, stale, diagnostics } = inputs;
+  const viable = installed && enabled && running && !stale;
+  const summary = !installed ? `not installed (${diagnostics})`
+    : stale ? `installed, but stale (systemd user; ${diagnostics})`
+      : viable ? `installed, enabled and running (systemd user; ${diagnostics})`
+        : `installed, but ${!enabled ? "disabled" : "not running"} (systemd user; ${diagnostics})`;
+  return { supported: true, installed, enabled, running, viable, startable: installed && !stale, stale, conflict: false, backend: "systemd", summary };
 }
 
 export function serviceStatusSummary(): string {

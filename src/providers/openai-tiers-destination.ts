@@ -1,28 +1,21 @@
 import type { OcxProviderConfig } from "../types";
 import { openaiResponsesUrl } from "../adapters/openai-responses-url";
+import { isCanonicalOpenAiForwardProvider, normalizedBaseUrl } from "./openai-forward-destination";
+
+export { CODEX_FORWARD_BASE_URL, isCanonicalOpenAiForwardProvider } from "./openai-forward-destination";
 
 export const OPENAI_CODEX_PROVIDER_ID = "openai";
 export const LEGACY_OPENAI_MULTI_PROVIDER_ID = "openai-multi";
 export const OPENAI_API_PROVIDER_ID = "openai-apikey";
 export const LEGACY_CHATGPT_PROVIDER_ID = "chatgpt";
 
-export const CODEX_FORWARD_BASE_URL = "https://chatgpt.com/backend-api/codex";
-
-function normalizedBaseUrl(value: string): string | undefined {
-  try {
-    const url = new URL(value.trim());
-    if (url.username || url.password || url.search || url.hash) return undefined;
-    const path = url.pathname.replace(/\/+$/, "");
-    return `${url.origin}${path}`;
-  } catch {
-    return undefined;
-  }
-}
-
-export function isCanonicalOpenAiForwardProvider(provider: OcxProviderConfig): boolean {
-  return provider.adapter === "openai-responses"
-    && provider.authMode === "forward"
-    && normalizedBaseUrl(provider.baseUrl) === CODEX_FORWARD_BASE_URL;
+/**
+ * Response evidence is separate from Fast capability and request serialization. Preserve the
+ * known Codex exception (#2558); other destinations may declare their response contract without
+ * a gateway-name or URL heuristic. Absence retains the authoritative legacy default.
+ */
+export function responseTierAuthorityForProvider(provider: OcxProviderConfig): boolean | undefined {
+  return isCanonicalOpenAiForwardProvider(provider) ? false : provider.responseTierAuthoritative;
 }
 
 const OPENAI_API_ORIGIN = "https://api.openai.com";
@@ -58,17 +51,26 @@ function isOfficialOpenAiResponsesDestination(provider: OcxProviderConfig): bool
 /**
  * Whether this provider can serve `POST /responses/compact`. The canonical ChatGPT
  * backend can, and so can the official OpenAI API — but an arbitrary gateway that
- * merely speaks the Responses wire cannot, and calling it there fails compaction
- * with an unhelpful error instead of falling back to a routed summary (#422).
+ * merely speaks the Responses wire cannot without an explicit capability opt-in (#422).
+ * This is a protocol claim, not OpenAI identity or permission to forward caller credentials.
  */
 export function supportsNativeResponsesCompactEndpoint(
   providerName: string,
   provider: OcxProviderConfig,
 ): boolean {
   if (isCanonicalOpenAiForwardProvider(provider)) return true;
+  // Generic OAuth selection/refresh belongs to the routed Responses path, not this direct transport.
+  if (provider.adapter === "openai-responses" && provider.supportsNativeCompactEndpoint === true
+    && provider.authMode !== "oauth") return true;
   return providerName === OPENAI_API_PROVIDER_ID
     && provider.adapter === "openai-responses"
     && normalizedBaseUrl(provider.baseUrl) === OPENAI_API_BASE_URL;
+}
+
+/** Native v2 is independent of the v1 endpoint and ciphertext replay capabilities. */
+export function supportsNativeResponsesCompactionTrigger(provider: OcxProviderConfig): boolean {
+  return isCanonicalOpenAiForwardProvider(provider)
+    || (provider.adapter === "openai-responses" && provider.supportsNativeCompactionTrigger === true);
 }
 
 /**

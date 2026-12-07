@@ -15,7 +15,8 @@
 import type { OcxConfig, OcxParsedRequest, OcxProviderConfig } from "../types";
 import { modelInList } from "../types";
 import { codexEffortRank, configuredReasoningEfforts, isCodexReasoningEffort, isDeclaredReasoningEffort, modelRecordValue } from "../reasoning-effort";
-import { catalogModelEfforts } from "../codex/catalog";
+import { catalogModelEfforts } from "../codex/catalog/effort";
+import { multiAgentModelModesSelectV2 } from "../config/multi-agent-surface";
 
 /**
  * True when the request carries codex-rs's spawned-child markers, matched EXACTLY.
@@ -31,9 +32,12 @@ import { catalogModelEfforts } from "../codex/catalog";
  * not spawned children, and must never trip subagentEffortCap.
  */
 export function isThreadSpawnRequest(headers: Headers): boolean {
-  if (headers.get("x-openai-subagent") === "collab_spawn") return true;
-  const turnMeta = headers.get("x-codex-turn-metadata");
-  if (!turnMeta) return false;
+  return headers.get("x-openai-subagent") === "collab_spawn"
+    || isThreadSpawnTurnMetadata(headers.get("x-codex-turn-metadata"));
+}
+
+export function isThreadSpawnTurnMetadata(turnMeta: unknown): boolean {
+  if (typeof turnMeta !== "string" || !turnMeta) return false;
   try {
     const parsed = JSON.parse(turnMeta) as { subagent_kind?: unknown };
     return parsed.subagent_kind === "thread_spawn";
@@ -60,7 +64,9 @@ export function effortCapFor(config: OcxConfig, subagent: boolean): string | und
  *  - compaction turns are maintenance, not agent turns: they bypass caps entirely so
  *    native /v1/responses/compact (forwarded, never enters handleResponses) and routed
  *    compaction (synthesized internal request) get identical cap semantics.
- *  - multiAgentMode "v1" disables caps entirely (mirrors the GUI hiding the panel).
+ *  - multiAgentMode "v1" disables caps entirely (mirrors the GUI hiding the panel), unless a
+ *    `multiAgentModeByModel` entry puts some model on v2: that model's turns are v2-surface
+ *    turns and qualify like any other.
  *  - a main turn qualifies when its own tool list carries the v2 collab surface.
  *  - a CHILD turn is admitted by its spawned-child markers (isThreadSpawnRequest)
  *    REGARDLESS of tool surface: depth-limited leaves carry no collab tools (surface
@@ -75,7 +81,7 @@ export function effortCapAppliesTo(
   compaction = false,
 ): boolean {
   if (compaction) return false;
-  if (config.multiAgentMode === "v1") return false;
+  if (config.multiAgentMode === "v1" && !multiAgentModelModesSelectV2(config)) return false;
   return surface === "v2" || isThreadSpawnRequest(headers);
 }
 
@@ -232,6 +238,7 @@ interface EffortSnapshot {
   modelId: string;
   reasoningPresent: boolean;
   reasoning: OcxParsedRequest["options"]["reasoning"];
+  thinkingEnabled: boolean | undefined;
   rawEffortPresent: boolean;
   rawEffort: unknown;
 }
@@ -239,7 +246,7 @@ interface EffortSnapshot {
 const effortSnapshots = new WeakMap<OcxParsedRequest, EffortSnapshot>();
 
 /** Capture effective synthetic/combo defaults before final model namespace rewriting.
- * A different destination restores effort alone; intervening summary/options edits survive.
+ * A different destination restores effort and thinking choice; intervening summary edits survive.
  * Credential retries do not change the destination and retain their existing decision.
  */
 export function prepareEffortNormalization(
@@ -255,6 +262,7 @@ export function prepareEffortNormalization(
       modelId: route.modelId,
       reasoningPresent: Object.hasOwn(parsed.options, "reasoning"),
       reasoning: parsed.options.reasoning,
+      thinkingEnabled: parsed.options.thinkingEnabled,
       rawEffortPresent: !!raw?.reasoning && Object.hasOwn(raw.reasoning, "effort"),
       rawEffort: raw?.reasoning?.effort,
     });
@@ -265,6 +273,8 @@ export function prepareEffortNormalization(
   }
   if (previous.reasoningPresent) parsed.options.reasoning = previous.reasoning;
   else delete parsed.options.reasoning;
+  if (previous.thinkingEnabled !== undefined) parsed.options.thinkingEnabled = previous.thinkingEnabled;
+  else delete parsed.options.thinkingEnabled;
   if (raw && previous.rawEffortPresent) {
     if (!raw.reasoning || typeof raw.reasoning !== "object") raw.reasoning = {};
     raw.reasoning.effort = previous.rawEffort;

@@ -14,18 +14,22 @@ import {
 } from "../../provider-workspace/report";
 import { type QuotaWindowKey } from "../QuotaBars";
 import QuotaBars from "../QuotaBars";
+import { WorkBuddyCredits } from "./WorkBuddyCredits";
 
 function bcp47(locale: Locale): string {
   switch (locale) {
     case "en": return "en-GB";
     case "de": return "de-DE";
     case "fr": return "fr-FR";
+    case "es": return "es-ES";
     case "ko": return "ko-KR";
     case "zh": return "zh-CN";
     case "zh-TW": return "zh-TW";
     case "ru": return "ru-RU";
     case "ja": return "ja-JP";
     case "tr": return "tr-TR";
+    case "vi": return "vi-VN";
+    case "pt": return "pt-BR";
     default: {
       const _exhaustive: never = locale;
       return _exhaustive;
@@ -87,6 +91,7 @@ export function ProviderCapacityQuota({ report, pending }: { report: ProviderQuo
 
   return (
     <>
+      {primaryQuota?.workbuddyCredits && <WorkBuddyCredits credits={primaryQuota.workbuddyCredits} updatedAt={primaryQuota.updatedAt} />}
       {showsAggregate && <div className="pws-capacity-label">{t("pws.capacity.estimate")}</div>}
       {(primaryQuota || pending) && (
         <QuotaBars

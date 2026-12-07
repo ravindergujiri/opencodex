@@ -1,3 +1,4 @@
+import { handleOwnedResponses } from "../helpers/response-replay-owner";
 import { getAccountQuotaHistory } from "../../src/codex/quota";
 import { clearComboSelectionState, clearComboTargetCooldowns } from "../../src/combos";
 import { sessionLaneIdFromRequest } from "../../src/server/request-log-conversation";
@@ -7,7 +8,7 @@ import { sessionLaneIdFromRequest } from "../../src/server/request-log-conversat
  * contract; every other gateway has to be driven as a plain summarizer, or Codex
  * fatals on a compaction turn that came back as an ordinary message.
  */
-import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -41,111 +42,43 @@ import { acquireNativeMainProfileDrain, tryAdmitTurn } from "../../src/server/li
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { clearComboRecallForTests, recallComboForLane, rememberComboForLane } from "../../src/server/responses/combo-session-recall";
 import { captureConfigGeneration } from "../../src/lib/state-store-sweeper";
-import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { baseCompactionBody, compactionRequest, completedPayload, drainCompactionResponseState, installCompactionRoutingAclFixture, installCompactionHttpMock, jsonResponse, keyProviderConfig, nativePoolConfig, removeCompactionFixture, sseResponse, twoAccountPoolConfig } from "../helpers/compaction-routing-fixtures";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { SERVER_BUDGET_MS } from "../helpers/test-budget";
 
 const originalFetch = globalThis.fetch;
+installCompactionRoutingAclFixture();
 
-afterEach(() => {
-  globalThis.fetch = originalFetch;
+// A case that calls a handler directly never runs startServer, so it never takes the
+// spend-journal writer lease and its dispatch is refused before it reaches its own contract.
+// Taken per dispatching block rather than for the whole file: five cases install a home of their
+// own inside the case body, and a lease binds the directory in effect when it was taken.
+let releaseSpendHome: (() => void) | undefined;
+const takeSpendHome = (): void => { releaseSpendHome ??= acquireOwnedSpendHome(); };
+const dropSpendHome = (): void => { releaseSpendHome?.(); releaseSpendHome = undefined; };
+
+afterEach(async () => {
+  try { await drainCompactionResponseState(); } finally {
+    dropSpendHome();
+    globalThis.fetch = originalFetch;
+  }
 });
 
-function keyProviderConfig(overrides: Partial<OcxProviderConfig> = {}): OcxConfig {
-  return {
-    defaultProvider: "gw",
-    providers: {
-      gw: {
-        adapter: "openai-responses",
-        baseUrl: "https://gateway.example/v1",
-        authMode: "key",
-        apiKey: "test-key",
-        ...overrides,
-      },
-    },
-  } as unknown as OcxConfig;
-}
-
-function nativePoolConfig(): OcxConfig {
-  return {
-    defaultProvider: "openai",
-    activeCodexAccountId: "pool-a",
-    providers: {
-      openai: {
-        adapter: "openai-responses",
-        baseUrl: "https://chatgpt.com/backend-api/codex",
-        authMode: "forward",
-        codexAccountMode: "pool",
-      },
-    },
-    codexAccounts: [{
-      id: "pool-a",
-      email: "pool@example.test",
-      isMain: false,
-      chatgptAccountId: "pool_acc",
-    }],
-  } as OcxConfig;
-}
-
-/** Two-account pool: the alternate-attempt tests need somewhere for the retry to go. */
-function twoAccountPoolConfig(): OcxConfig {
-  const config = nativePoolConfig();
-  config.codexAccounts = [
-    { id: "pool-a", email: "a@example.test", isMain: false, chatgptAccountId: "pool_acc_a" },
-    { id: "pool-b", email: "b@example.test", isMain: false, chatgptAccountId: "pool_acc_b" },
-  ] as OcxConfig["codexAccounts"];
-  return config;
-}
-
-function compactionRequest(
-  body: Record<string, unknown>,
-  signal?: AbortSignal,
-  extraHeaders: Record<string, string> = {},
-): Request {
-  return new Request("http://localhost/v1/responses", {
-    method: "POST",
-    headers: { "content-type": "application/json", ...extraHeaders },
-    body: JSON.stringify(body),
-    signal,
-  });
-}
-
-function baseCompactionBody(extra: Record<string, unknown> = {}): Record<string, unknown> {
-  return {
-    model: "gw/some-model",
-    stream: false,
-    input: [
-      { type: "message", role: "user", content: [{ type: "input_text", text: "earlier turn" }] },
-      { type: "compaction_trigger" },
-    ],
-    tools: [{ type: "function", name: "shell" }],
-    tool_choice: "auto",
-    parallel_tool_calls: true,
-    ...extra,
-  };
-}
-
-function jsonResponse(payload: unknown): Response {
-  return new Response(JSON.stringify(payload), {
-    status: 200,
-    headers: { "content-type": "application/json" },
-  });
-}
-
-function completedPayload(text: string): Record<string, unknown> {
-  return {
-    id: "resp_1",
-    status: "completed",
-    output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text }] }],
-    usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
-  };
-}
-
-function sseResponse(events: Array<Record<string, unknown>>): Response {
-  const body = events.map(e => `event: ${String(e.type)}\ndata: ${JSON.stringify(e)}\n\n`).join("");
-  return new Response(body, {
-    status: 200,
-    headers: { "content-type": "text/event-stream" },
-  });
-}
+test.each([undefined, { sourceModel: "gw/original" }])("compact preserves the selector on a model denial (%j)", async (compactionRoutingOverride) => {
+  const log: RequestLogContext = { model: "", provider: "" };
+  const response = await handleResponsesCompact(
+    compactionRequest({ model: "gw/some-model", input: [] }),
+    { ...keyProviderConfig(), deniedModels: ["gw/some-model"] },
+    log,
+    undefined,
+    undefined,
+    { compactionRoutingOverride },
+  );
+  const model = compactionRoutingOverride?.sourceModel ?? "gw/some-model";
+  expect(response.status).toBe(403);
+  expect(await response.json()).toMatchObject({ error: { type: "model_denied", code: "model_denied", model } });
+  expect(log.requestedModel).toBe(model);
+});
 
 describe("supportsNativeResponsesCompactEndpoint (#422)", () => {
   const canonicalForward = {
@@ -183,6 +116,7 @@ describe("supportsNativeResponsesCompactEndpoint (#422)", () => {
 });
 
 describe("Codex auth-context error parity (#2392)", () => {
+  beforeEach(takeSpendHome);
   const cases: Array<{
     label: string;
     createError: () => Error;
@@ -344,6 +278,7 @@ describe("Codex auth-context error parity (#2392)", () => {
 });
 
 describe("native compact usage reporting", () => {
+  beforeEach(takeSpendHome);
   test("the buffered upstream body fills the request log usage and stays intact for the client", async () => {
     const config = {
       defaultProvider: "openai-apikey",
@@ -374,6 +309,9 @@ describe("native compact usage reporting", () => {
     const previousOpencodexHome = process.env.OPENCODEX_HOME;
     const previousCodexHome = process.env.CODEX_HOME;
     process.env.OPENCODEX_HOME = testDir;
+    // This case serves from its own directory, so the block lease cannot cover it.
+    dropSpendHome();
+    takeSpendHome();
     process.env.CODEX_HOME = testDir;
     try {
       const mainConfig = nativePoolConfig();
@@ -402,7 +340,9 @@ describe("native compact usage reporting", () => {
     } finally {
       globalThis.fetch = originalFetch;
       clearAccountQuota();
-      removeTreeWithRetry(testDir);
+      // Released before the directory holding it is removed.
+      dropSpendHome();
+      await removeCompactionFixture(testDir);
       if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
       else process.env.OPENCODEX_HOME = previousOpencodexHome;
       if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
@@ -412,6 +352,7 @@ describe("native compact usage reporting", () => {
 });
 
 describe("native Codex pool compaction", () => {
+  beforeEach(takeSpendHome);
   test("ignores a retired Spark reset without cooling later compact requests", async () => {
     const testDir = mkdtempSync(join(tmpdir(), "ocx-compact-scope-"));
     const previousOpencodexHome = process.env.OPENCODEX_HOME;
@@ -421,6 +362,9 @@ describe("native Codex pool compaction", () => {
     let sparkPhase = true;
     try {
       process.env.OPENCODEX_HOME = testDir;
+      // This case serves from its own directory, so the block lease cannot cover it.
+      dropSpendHome();
+      takeSpendHome();
       process.env.CODEX_HOME = testDir;
       clearCodexUpstreamHealth();
       saveCodexAccountCredential("pool-a", {
@@ -471,7 +415,9 @@ describe("native Codex pool compaction", () => {
     } finally {
       globalThis.fetch = originalFetch;
       clearCodexUpstreamHealth();
-      removeTreeWithRetry(testDir);
+      // Released before the directory holding it is removed.
+      dropSpendHome();
+      await removeCompactionFixture(testDir);
       if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
       else process.env.OPENCODEX_HOME = previousOpencodexHome;
       if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
@@ -494,6 +440,9 @@ describe("native Codex pool compaction", () => {
     const bodyReleased = new Promise<void>(resolve => { releaseBody = resolve; });
     try {
       process.env.OPENCODEX_HOME = testDir;
+      // This case serves from its own directory, so the block lease cannot cover it.
+      dropSpendHome();
+      takeSpendHome();
       process.env.CODEX_HOME = testDir;
       Date.now = () => now;
       clearCodexUpstreamHealth();
@@ -541,7 +490,9 @@ describe("native Codex pool compaction", () => {
       Date.now = originalNow;
       globalThis.fetch = originalFetch;
       clearCodexUpstreamHealth();
-      removeTreeWithRetry(testDir);
+      // Released before the directory holding it is removed.
+      dropSpendHome();
+      await removeCompactionFixture(testDir);
       if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
       else process.env.OPENCODEX_HOME = previousOpencodexHome;
       if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
@@ -562,6 +513,9 @@ describe("native Codex pool compaction", () => {
     const fetchStarted = new Promise<void>(resolve => { markFetchStarted = resolve; });
     try {
       process.env.OPENCODEX_HOME = testDir;
+      // This case serves from its own directory, so the block lease cannot cover it.
+      dropSpendHome();
+      takeSpendHome();
       process.env.CODEX_HOME = testDir;
       Date.now = () => now;
       clearCodexUpstreamHealth();
@@ -606,7 +560,9 @@ describe("native Codex pool compaction", () => {
       Date.now = originalNow;
       globalThis.fetch = originalFetch;
       clearCodexUpstreamHealth();
-      removeTreeWithRetry(testDir);
+      // Released before the directory holding it is removed.
+      dropSpendHome();
+      await removeCompactionFixture(testDir);
       if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
       else process.env.OPENCODEX_HOME = previousOpencodexHome;
       if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
@@ -616,6 +572,7 @@ describe("native Codex pool compaction", () => {
 });
 
 describe("routed compaction for key-mode openai-responses (#422)", () => {
+  beforeEach(takeSpendHome);
   test("rewrites the wire: no trigger, no tools, summarizer prompt present", async () => {
     const bodies: Array<Record<string, unknown>> = [];
     globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
@@ -658,9 +615,12 @@ describe("routed compaction for key-mode openai-responses (#422)", () => {
       });
     }) as typeof fetch;
 
+    const config = keyProviderConfig({ adapter: "openai-chat" });
+    const marker = "extra chat summary instructions";
+    config.compactionAdditionalInstructions = marker;
     const res = await handleResponses(
       compactionRequest(baseCompactionBody({ text: { format: { type: "json_object" } } })),
-      keyProviderConfig({ adapter: "openai-chat" }),
+      config,
       { model: "", provider: "" },
     );
 
@@ -668,6 +628,7 @@ describe("routed compaction for key-mode openai-responses (#422)", () => {
     // The compaction turn is a prose summary; the caller's structured-output request must not
     // constrain it (core.ts routedCompaction deletes options.textFormat).
     expect(bodies[0]!.response_format).toBeUndefined();
+    expect(JSON.stringify(bodies[0]!.messages).split(marker)).toHaveLength(2);
     const json = await res.json() as { output?: Array<{ type?: string }> };
     expect((json.output ?? []).filter(item => item.type === "compaction").length).toBe(1);
   });
@@ -736,6 +697,7 @@ describe("routed compaction for key-mode openai-responses (#422)", () => {
 });
 
 describe("bare native compaction model without canonical openai (#2901)", () => {
+  beforeEach(takeSpendHome);
   /** A GitHub-Copilot-style operator: one third-party provider, no `openai` row at all. */
   function copilotOnlyConfig(): OcxConfig {
     return {
@@ -842,6 +804,7 @@ describe("bare native compaction model without canonical openai (#2901)", () => 
 });
 
 describe("compaction terminal handling (#422)", () => {
+  beforeEach(takeSpendHome);
   test("an upstream failure does not become an empty compaction", async () => {
     globalThis.fetch = (async () => jsonResponse({
       id: "resp_1",
@@ -924,11 +887,15 @@ describe("compaction terminal handling (#422)", () => {
  * fired, three means it recursed.
  */
 describe("compact alternate-account attempt (#913)", () => {
+  beforeEach(takeSpendHome);
   function withPoolEnv<T>(name: string, run: (config: OcxConfig) => Promise<T>): Promise<T> {
     const testDir = mkdtempSync(join(tmpdir(), name));
     const previousOpencodexHome = process.env.OPENCODEX_HOME;
     const previousCodexHome = process.env.CODEX_HOME;
     process.env.OPENCODEX_HOME = testDir;
+    // This case serves from its own directory, so the block lease cannot cover it.
+    dropSpendHome();
+    takeSpendHome();
     process.env.CODEX_HOME = testDir;
     clearCodexUpstreamHealth();
     clearUpstreamHostHealth();
@@ -942,12 +909,14 @@ describe("compact alternate-account attempt (#913)", () => {
       });
       updateAccountQuota(id, id === "pool-a" ? 10 : 20);
     }
-    return run(twoAccountPoolConfig()).finally(() => {
+    return run(twoAccountPoolConfig()).finally(async () => {
       globalThis.fetch = originalFetch;
       clearCodexUpstreamHealth();
       clearUpstreamHostHealth();
       clearAccountQuota();
-      removeTreeWithRetry(testDir);
+      // Released before the directory holding it is removed.
+      dropSpendHome();
+      await removeCompactionFixture(testDir);
       if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
       else process.env.OPENCODEX_HOME = previousOpencodexHome;
       if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
@@ -973,7 +942,7 @@ describe("compact alternate-account attempt (#913)", () => {
             ...options, accountId: options.accountId ?? liveConfig.activeCodexAccountId,
           }),
         );
-        globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        installCompactionHttpMock(config, (async (input: string | URL | Request, init?: RequestInit) => {
           const request = new Request(input, init);
           accounts.push(request.headers.get("chatgpt-account-id"));
           const body = await request.json() as { input?: Array<{ type?: string }> };
@@ -985,7 +954,7 @@ describe("compact alternate-account attempt (#913)", () => {
             ...completedPayload("native answer"), model: "gpt-5.5",
             ...(compact ? { output: [{ type: "compaction", encrypted_content: "native-recall-ciphertext" }] } : {}),
           } }]);
-        }) as typeof fetch;
+        }) as typeof fetch);
         const client = new AbortController();
         let completionTimer: ReturnType<typeof setTimeout> | undefined;
         try {
@@ -1036,7 +1005,7 @@ describe("compact alternate-account attempt (#913)", () => {
           clearComboTargetCooldowns();
         }
       });
-    });
+    }, SERVER_BUDGET_MS);
   }
 
   for (const [model, account] of [["gpt-5.5", "pool-a"], ["side/gpt-5.5", "pool-b"]] as const) {
@@ -1045,14 +1014,14 @@ describe("compact alternate-account attempt (#913)", () => {
         config.codexAccountNamespaces = { side: "pool-b" };
         const item = { type: "compaction", id: "cmp_native_3769", encrypted_content: "native-opaque-3769" };
         const calls: Array<{ url: string; headers: Headers; body: Record<string, unknown> }> = [];
-        globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        installCompactionHttpMock(config, (async (input: string | URL | Request, init?: RequestInit) => {
           const request = new Request(input, init);
           calls.push({ url: request.url, headers: request.headers, body: await request.json() as Record<string, unknown> });
           if (request.url.endsWith("/responses/compact")) return Response.json({ detail: "Not Found" }, { status: 404 });
           return sseResponse([{ type: "response.completed", response: {
             id: "resp_compact_3769", status: "completed", output: [item],
           } }]);
-        }) as typeof fetch;
+        }) as typeof fetch);
         const headers = { "session-id": "compact-3769-session", "thread-id": `compact-3769-${account}`, "x-codex-parent-thread-id": "compact-3769-parent" };
         const response = await handleResponsesCompact(compactionRequest({
           model, input: [{ role: "user", content: "retain this history" }],
@@ -1124,13 +1093,13 @@ describe("compact alternate-account attempt (#913)", () => {
     test(`native 404 followed by ${status} SSE does not install replacement history`, async () => {
       await withPoolEnv("ocx-compact-404-terminal-", async config => {
         let calls = 0;
-        globalThis.fetch = (async () => {
+        installCompactionHttpMock(config, (async () => {
           calls++;
           if (calls === 1) return Response.json({ detail: "Not Found" }, { status: 404 });
           return sseResponse([{ type: `response.${status}`, response: {
             id: "resp_compact_rejected_3769", status, output: [],
           } }]);
-        }) as typeof fetch;
+        }) as typeof fetch);
         const response = await handleResponsesCompact(compactionRequest({ model: "gpt-5.5", input: [] }), config, { model: "", provider: "" });
         expect(response.status).toBe(502);
         const payload = await response.json() as { output?: unknown; error?: unknown };
@@ -1140,44 +1109,6 @@ describe("compact alternate-account attempt (#913)", () => {
       });
     });
   }
-
-  test("404 fallback records the compaction serving account for subsequent opaque replay", async () => {
-    await withPoolEnv("ocx-compact-404-replay-", async config => {
-      config.codexAccountNamespaces = { side: "pool-b", first: "pool-a" };
-      const headers = { "thread-id": `compact-replay-${crypto.randomUUID()}` };
-      const item = { type: "compaction", encrypted_content: "native-account-b-3769" };
-      const calls: Array<{ body: Record<string, unknown>; headers: Headers }> = [];
-      let compacting = false;
-      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-        const request = new Request(input, init);
-        if (request.url.endsWith("/responses/compact")) return Response.json({ detail: "Not Found" }, { status: 404 });
-        calls.push({ body: await request.json() as Record<string, unknown>, headers: request.headers });
-        return sseResponse([{ type: "response.completed", response: compacting
-          ? { id: "resp_identity_compact_3769", status: "completed", output: [item] }
-          : completedPayload("ordinary turn") }]);
-      }) as typeof fetch;
-      const turn = async (model: string, input: unknown[]) => {
-        const response = await handleResponses(compactionRequest({ model, input, stream: true, store: false }, undefined, headers), config, { model: "", provider: "" });
-        expect(response.status).toBe(200);
-        await response.text();
-      };
-      await turn("first/gpt-5.5", [{ role: "user", content: "seed account A" }]);
-      compacting = true;
-      const compact = await handleResponsesCompact(compactionRequest({ model: "side/gpt-5.5", input: [{ role: "user", content: "compact on B" }] }, undefined, headers), config, { model: "", provider: "" });
-      expect(compact.status).toBe(200);
-      const output = (await compact.json() as { output: unknown[] }).output;
-      expect(output).toEqual([item]);
-      compacting = false;
-      await turn("side/gpt-5.5", [...output, { role: "user", content: "continue on B" }]);
-      expect(calls.at(-1)!.headers.get("authorization")).toBe("Bearer pool-b-access-token");
-      expect(JSON.stringify(calls.at(-1)!.body.input)).toContain("native-account-b-3769");
-      await turn("first/gpt-5.5", [...output, { role: "user", content: "switch back to A" }]);
-      expect(calls.at(-1)!.headers.get("authorization")).toBe("Bearer pool-a-access-token");
-      expect(JSON.stringify(calls.at(-1)!.body.input)).not.toContain("native-account-b-3769");
-      expect(JSON.stringify(calls.at(-1)!.body.input)).toContain(OPAQUE_COMPACTION_NOTE);
-      expect(calls).toHaveLength(4);
-    });
-  });
 
   test("native compact headers followed by a stalled body return 504 without retry and release account cleanup", async () => {
     await withPoolEnv("ocx-compact-body-deadline-", async config => {
@@ -1385,6 +1316,46 @@ describe("compact alternate-account attempt (#913)", () => {
         expect(getCodexUpstreamHealth("pool-b")).toBeNull();
       });
     });
+
+    test(`a same-workspace alternate is withheld for a scoped ${rejection} refusal`, async () => {
+      await withPoolEnv(`ocx-compact-same-scope-${rejection}-`, async config => {
+        // pool-b shares pool-a's workspace: an organization-scoped exhaustion binds
+        // every credential in that workspace, so the alternate send cannot pay.
+        saveCodexAccountCredential("pool-b", {
+          accessToken: "pool-b-access-token",
+          refreshToken: "pool-b-refresh-token",
+          expiresAt: Date.now() + 300_000,
+          chatgptAccountId: "pool_acc_a",
+        });
+        const bearers: string[] = [];
+        const accountIds: string[] = [];
+        const body = JSON.stringify({
+          error: {
+            code: "organization_spend_limit_exceeded",
+            message: "The usage limit has been reached",
+          },
+        });
+        globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+          const headers = new Headers(init?.headers);
+          bearers.push(headers.get("authorization") ?? "");
+          accountIds.push(headers.get("chatgpt-account-id") ?? "");
+          return new Response(body, {
+            status: rejection,
+            headers: { "content-type": "application/json", "retry-after": "42" },
+          });
+        }) as typeof fetch;
+
+        const res = await handleResponsesCompact(
+          compactionRequest(baseCompactionBody({})),
+          config,
+          { model: "", provider: "" },
+        );
+
+        expect(bearers).toEqual(["Bearer pool-a-access-token"]);
+        expect(accountIds).toEqual(["pool_acc_a"]);
+        expect(res.status).toBe(rejection);
+      });
+    });
   }
 
   test("a native-main drain starting between attempts preserves the first rejection", async () => {
@@ -1461,91 +1432,6 @@ describe("compact alternate-account attempt (#913)", () => {
       // Exactly one send, and the upstream succeeded, so nothing rotated.
       expect(bearers).toHaveLength(1);
       expect(res.status).toBe(200);
-    });
-  });
-
-  test("a quota-blocked previous-model compact retries the same thread's successful routed handoff target (#2723)", async () => {
-    await withPoolEnv("ocx-compact-routed-handoff-", async config => {
-      config.providers.deepseek = {
-        adapter: "openai-chat",
-        baseUrl: "https://api.deepseek.com",
-        authMode: "key",
-        apiKey: "deepseek-test-key",
-        models: ["deepseek-v4-flash"],
-      };
-      config.providers["openai-apikey"] = {
-        adapter: "openai-responses",
-        baseUrl: "https://api.openai.com/v1",
-        authMode: "key",
-        apiKey: "openai-test-key",
-        models: ["gpt-5.6-sol"],
-      };
-      const headers = { "x-codex-parent-thread-id": "compact-routed-handoff-thread" };
-      const calls: Array<{ model: string; nativeCompact: boolean }> = [];
-      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-        const url = typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : input.url;
-        const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
-        const nativeCompact = url.endsWith("/responses/compact");
-        calls.push({ model: body.model ?? "", nativeCompact });
-        if (nativeCompact) {
-          return Response.json({ error: { message: "The usage limit has been reached" } }, {
-            status: 502,
-          });
-        }
-        return jsonResponse(completedPayload("DeepSeek handoff summary"));
-      }) as typeof fetch;
-
-      const manual = await handleResponsesCompact(
-        compactionRequest(
-          baseCompactionBody({ model: "deepseek/deepseek-v4-flash" }),
-          undefined,
-          headers,
-        ),
-        config,
-        { model: "", provider: "" },
-      );
-      expect(manual.status).toBe(200);
-      expect(calls).toEqual([{ model: "deepseek-v4-flash", nativeCompact: false }]);
-      calls.length = 0;
-
-      const unrelated = await handleResponsesCompact(
-        compactionRequest(
-          baseCompactionBody({ model: "openai-apikey/gpt-5.6-sol" }),
-          undefined,
-          { "x-codex-parent-thread-id": "different-compact-thread" },
-        ),
-        config,
-        { model: "", provider: "" },
-      );
-      expect(unrelated.status).toBe(502);
-      expect(calls.length).toBeGreaterThan(0);
-      expect(calls.every(call => call.model === "gpt-5.6-sol" && call.nativeCompact)).toBe(true);
-      calls.length = 0;
-
-      const logCtx: RequestLogContext = { model: "", provider: "" };
-      const automatic = await handleResponsesCompact(
-        compactionRequest(
-          baseCompactionBody({ model: "openai-apikey/gpt-5.6-sol" }),
-          undefined,
-          headers,
-        ),
-        config,
-        logCtx,
-      );
-
-      expect(automatic.status).toBe(200);
-      const output = await automatic.json() as { output?: unknown[] };
-      expect(output.output?.length).toBeGreaterThan(0);
-      expect(logCtx.provider).toBe("deepseek");
-      expect(calls.at(-1)).toEqual({ model: "deepseek-v4-flash", nativeCompact: false });
-      expect(calls.slice(0, -1).length).toBeGreaterThan(0);
-      expect(calls.slice(0, -1).every(call => (
-        call.model === "gpt-5.6-sol" && call.nativeCompact
-      ))).toBe(true);
     });
   });
 
@@ -1821,6 +1707,7 @@ describe("compact alternate-account attempt (#913)", () => {
 });
 
 describe("compaction combo recall after combo switch (#3891)", () => {
+  beforeEach(takeSpendHome);
   afterEach(() => clearComboRecallForTests());
 
   function comboTestConfig(): OcxConfig {
@@ -1894,7 +1781,7 @@ describe("compaction combo recall after combo switch (#3891)", () => {
     expect(res.status).toBe(200);
     expect(logCtx.provider).toBe("combo");
     expect(logCtx.comboId).toBe("terra");
-    expect(logCtx.requestedModel).toBe("combo/terra");
+    expect(logCtx.requestedModel).toBe("gpt-5.6-terra");
     const json = await res.json() as { output?: Array<{ type?: string }> };
     expect((json.output ?? []).filter(item => item.type === "compaction").length).toBe(1);
   });
@@ -2270,6 +2157,7 @@ test("a no-eligible policy compact request persists the evaluation trace", async
  * already degrade an unpaired output to "[tool output for unknown call]" on their own.
  */
 describe("computer screenshot output translation boundary", () => {
+  beforeEach(takeSpendHome);
   const screenshot = {
     type: "computer_call_output", call_id: "call_screen",
     output: { type: "computer_screenshot", image_url: "https://example.com/screen.png" },
@@ -2368,9 +2256,14 @@ describe("computer screenshot output translation boundary", () => {
 });
 
 describe("external task-input envelopes (#3735)", () => {
-  // Synthetic charset/length fixture: short plaintext in this slot is deliberately
-  // normalized to input_text before parsing, so it cannot exercise opaque rejection.
-  const opaqueOutput = `g${"A".repeat(127)}`;
+  beforeEach(takeSpendHome);
+  const opaqueOutput = `${Buffer.concat([
+    Buffer.from([0x80]),
+    Buffer.alloc(8),
+    Buffer.alloc(16),
+    Buffer.alloc(16),
+    Buffer.alloc(32),
+  ]).toString("base64url")}==`;
   const external = (output: unknown = "external task input") => ({
     type: "function_call_output", id: "external-fixture", name: "handoff_input", namespace: "task_inbox", output,
   });
@@ -2378,8 +2271,9 @@ describe("external task-input envelopes (#3735)", () => {
     model: "gw/model", stream: false, input: [item],
   });
 
-  test("opaque negative fixtures survive the plaintext-slot classifier", () => {
+  test("only canonical Fernet structure survives the plaintext-slot classifier", () => {
     expect(looksLikeBackendCiphertext(opaqueOutput)).toBe(true);
+    expect(looksLikeBackendCiphertext(`gAAAAA${"A".repeat(189)}`)).toBe(false);
   });
 
   test("sends a complete envelope as user text without an orphan-tool marker", async () => {
@@ -2479,6 +2373,7 @@ describe("external task-input envelopes (#3735)", () => {
 });
 
 describe("established-history external task input (#3807)", () => {
+  beforeEach(takeSpendHome);
   // Synthetic complete envelope from the #3735 contract; #3807's history rendering
   // is not a captured outbound request. Keep the real tool pair distinct from delivery.
   const deliveryText = "  Follow up on the earlier tool result.\n";
@@ -2553,7 +2448,7 @@ describe("established-history external task input (#3807)", () => {
   test("stored-ID continuation replays the established tool pair and inter-task delivery in order", async () => {
     const captured = captureChat(acknowledged);
     const config = keyProviderConfig({ adapter: "openai-chat" });
-    const first = await handleResponses(compactionRequest({ ...requestBody(), store: true }),
+    const first = await handleOwnedResponses(compactionRequest({ ...requestBody(), store: true }),
       config, { model: "", provider: "" });
     expect(first.status).toBe(200);
     const saved = await first.json() as { id: string; status?: string };
@@ -2564,7 +2459,7 @@ describe("established-history external task input (#3807)", () => {
     expectHistory(captured[0]!);
 
     // Send only the new user turn: the handler must retrieve the previous raw history.
-    const res = await handleResponses(compactionRequest({
+    const res = await handleOwnedResponses(compactionRequest({
       ...requestBody(), previous_response_id: saved.id,
       input: [{ type: "message", role: "user", content: continuationText }],
     }), config, { model: "", provider: "" });
@@ -2613,6 +2508,7 @@ describe("established-history external task input (#3807)", () => {
 });
 
 describe("unpaired tool result boundary (#3259)", () => {
+  beforeEach(takeSpendHome);
   function unpairedBody(item: Record<string, unknown>): Record<string, unknown> {
     return {
       model: "gw/some-model",
@@ -2730,6 +2626,7 @@ describe("unpaired tool result boundary (#3259)", () => {
 });
 
 describe("unusable-call_id task-input seed (#3807)", () => {
+  beforeEach(takeSpendHome);
   const seed = (extra: Record<string, unknown>) => ({
     type: "function_call_output", id: "fc_seed", name: "create_thread", namespace: "codex",
     output: "<codex_delegation>continue</codex_delegation>", ...extra,

@@ -1,4 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+import { repoPath } from "../helpers/repo-root";
+import { buildWindowsLauncherJscript, jscriptWrappedCommand, windowsSchedulerLauncherExtension } from "../../src/service/windows-scheduler-launcher";
 import {
   buildWindowsTaskXml,
   decodeSchtasksOutput,
@@ -14,6 +18,59 @@ import {
 } from "../../src/service";
 
 const TEST_WINDOWS_TASK_SID = "S-1-5-21-111-222-333-1001";
+
+describe("Windows scheduler script host", () => {
+  const system = String.raw`C:\Windows\System32`;
+  test("selects JScript only when the trusted VBScript component is absent", () => {
+    const probes: string[] = [];
+    const inspect = (file: string) => { probes.push(file); };
+    expect(windowsSchedulerLauncherExtension(system, inspect)).toBe("vbs");
+    expect(windowsSchedulerLauncherExtension(system, file => {
+      inspect(file);
+      throw Object.assign(new Error("missing"), { code: "ENOENT" });
+    })).toBe("js");
+    expect(probes).toEqual([system + "\\vbscript.dll", system + "\\vbscript.dll"]);
+    for (const code of ["EPERM", "EACCES", "EIO"]) {
+      const failure = Object.assign(new Error(code), { code });
+      expect(() => windowsSchedulerLauncherExtension(system, () => { throw failure; })).toThrow(failure);
+    }
+  });
+
+  test("the generated JScript runs one quoted command hidden, waits and reports its exit", () => {
+    const script = String.raw`C:\Users\한글 O'Brien\A&B\opencodex-service.cmd`;
+    const body = buildWindowsLauncherJscript(script);
+    const calls: unknown[] = [];
+    runInNewContext(body, {
+      ActiveXObject: class {
+        constructor(id: string) { calls.push(id); }
+        Run(command: string, style: number, wait: boolean) { calls.push([command, style, wait]); return 17; }
+      },
+      WScript: { Quit(code: number) { calls.push(code); } },
+    });
+    expect(calls).toEqual(["WScript.Shell", ['"' + script + '"', 0, true], 17]);
+    expect(jscriptWrappedCommand(body)).toBe(script);
+    expect(jscriptWrappedCommand(body.replace("0, true", "1, false"))).toBeNull();
+    expect(jscriptWrappedCommand(body + "WScript.Quit(0);")).toBeNull();
+    const separatorPath = script.replace("A&B", "A\u2028B\u2029C");
+    const escaped = buildWindowsLauncherJscript(separatorPath);
+    expect(escaped).not.toMatch(/[\u2028\u2029]/);
+    expect(jscriptWrappedCommand(escaped)).toBe(separatorPath);
+  });
+
+  test.each(["vbs", "js"])("only the configured %s launcher action is healthy", extension => {
+    const script = String.raw`C:\Users\A B\.opencodex\opencodex-service.cmd`;
+    const launcher = script.replace(/\.cmd$/, "-launcher." + extension);
+    const wscript = system + "\\wscript.exe";
+    const xml = buildWindowsTaskXml(script, launcher, undefined, TEST_WINDOWS_TASK_SID)
+      .replace(/<Command>.*?<\/Command>/, `<Command>${wscript}</Command>`);
+    const healthy = (registration: string) => windowsTaskRegistrationHealthy(registration, wscript, launcher, TEST_WINDOWS_TASK_SID);
+    expect(healthy(xml)).toBe(true);
+    expect(healthy(xml.replace("/b /nologo", "/b /nologo /debug"))).toBe(false);
+    expect(healthy(xml.replace("opencodex-service-launcher", "different-launcher"))).toBe(false);
+    expect(xml).toContain("<RunLevel>LeastPrivilege</RunLevel>");
+    expect(healthy(xml.replace("InteractiveToken", "S4U"))).toBe(false);
+  });
+});
 
 afterEach(() => {
   setQuerySchtasksForTests(null);
@@ -135,6 +192,30 @@ describe("windowsSchedulerCsvIncludesTask", () => {
     expect(windowsSchedulerCsvIncludesTask(csv, "opencodex-proxy")).toBe(true);
     expect(windowsSchedulerCsvIncludesTask(csv, "missing-task")).toBe(false);
     expect(windowsSchedulerCsvIncludesTask(csv, "opencodex")).toBe(false);
+  });
+
+  test("a same-named task inside a folder is not the root task", () => {
+    // Every schtasks /tn operation this caller performs resolves the name in the
+    // ROOT folder only — verified on a live host: `schtasks /query /tn
+    // opencodex-proxy` fails while `\DevinProbe\opencodex-proxy` exists. Reading
+    // a foldered task as "present" leaves every bound operation failing on a
+    // task the CLI can neither read nor stop.
+    const csv = [
+      `"TaskName","Next Run Time","Status"`,
+      `"\\DevinProbe\\opencodex-proxy","N/A","Ready"`,
+    ].join("\n");
+    expect(windowsSchedulerCsvIncludesTask(csv, "opencodex-proxy")).toBe(false);
+    const unquoted = `HostName,\\DevinProbe\\opencodex-proxy,"Ready"`;
+    expect(windowsSchedulerCsvIncludesTask(unquoted, "opencodex-proxy")).toBe(false);
+  });
+
+  test("unquoted root task entries still match", () => {
+    expect(windowsSchedulerCsvIncludesTask(
+      `HostName,\\opencodex-proxy,"Ready"`, "opencodex-proxy",
+    )).toBe(true);
+    expect(windowsSchedulerCsvIncludesTask(
+      `HostName,opencodex-proxy,"Ready"`, "opencodex-proxy",
+    )).toBe(true);
   });
 });
 
@@ -404,5 +485,19 @@ describe("evaluateWindowsSchedulerInstallVerification", () => {
     expect(result.ok).toBe(false);
     expect(result.taskInstalled).toBe(false);
     expect(result.detail).toContain("not installed");
+  });
+
+  test("every schtasks execFileSync runs under a bounded timeout", () => {
+    // A wedged Task Scheduler service used to hang the CLI forever inside a
+    // guarded stop. runFile is the single execFileSync site for schtasks; a
+    // killed command throws into the same fail-closed classification a nonzero
+    // exit would, so the bound never weakens a verdict.
+    const source = readFileSync(repoPath("src/service/windows-scheduler.ts"), "utf8");
+    const runFile = source.slice(
+      source.indexOf("function runFile"),
+      source.indexOf("return decodeSchtasksOutput(buffer);"),
+    );
+    expect(runFile).toContain("execFileSync(file, args, {");
+    expect(runFile).toContain("timeout: SCHTASKS_TIMEOUT_MS");
   });
 });

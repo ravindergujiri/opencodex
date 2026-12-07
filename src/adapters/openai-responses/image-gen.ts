@@ -72,6 +72,7 @@ export function preferConfiguredHostedTools(
   provider: OcxProviderConfig,
   modelId: string,
   selectedModelId?: string,
+  substitutions?: Array<{ name: string; namespace?: string; callType: string }>,
 ): unknown {
   // A virtual model's advertised id takes precedence over its resolved wire-model id.
   // Read own properties only: a routed model id of `constructor`/`toString` would
@@ -87,7 +88,20 @@ export function preferConfiguredHostedTools(
   if (!preferredTools?.includes(HOSTED_IMAGE_GENERATION_TOOL) || !isPlainObject(body)) return body;
 
   const stripGroup = (tools: unknown[]): unknown[] => {
-    const filtered = tools.filter(tool => !declaresImageGenClientTool(tool));
+    const filtered = tools.filter(tool => {
+      if (!declaresImageGenClientTool(tool)) return true;
+      const declaration = tool as Record<string, unknown>;
+      if (declaration.type === "namespace" && Array.isArray(declaration.tools)) {
+        for (const inner of declaration.tools) {
+          if (isPlainObject(inner) && typeof inner.name === "string") {
+            substitutions?.push({ name: inner.name, namespace: IMAGE_GEN_NAMESPACE, callType: "image_generation_call" });
+          }
+        }
+      } else if (typeof declaration.name === "string") {
+        substitutions?.push({ name: declaration.name, callType: "image_generation_call" });
+      }
+      return false;
+    });
     return filtered.length === tools.length ? tools : filtered;
   };
 
@@ -101,14 +115,17 @@ export function preferConfiguredHostedTools(
   }
 
   let input = body.input;
-  const strippedAdditionalToolsIndices = new Set<number>();
+  // Indices arrive in increasing order, so the first stripped container is already
+  // the minimum — tracking it directly avoids spreading an attacker-sized Set into
+  // Math.min's argument list.
+  let firstStrippedAdditionalToolsIndex: number | undefined;
   if (Array.isArray(body.input)) {
     let nestedChanged = false;
     const mappedInput = body.input.map((item, index) => {
       if (!isPlainObject(item) || item.type !== "additional_tools" || !Array.isArray(item.tools)) return item;
       const nestedTools = stripGroup(item.tools);
       if (nestedTools === item.tools) return item;
-      strippedAdditionalToolsIndices.add(index);
+      firstStrippedAdditionalToolsIndex ??= index;
       nestedChanged = true;
       return { ...item, tools: nestedTools };
     });
@@ -127,17 +144,16 @@ export function preferConfiguredHostedTools(
     || (Array.isArray(input) && input.some(item => isPlainObject(item)
       && item.type === "additional_tools"
       && hasHostedImageGenTool(item.tools)));
-  if ((strippedTopLevelImageGenTool || strippedAdditionalToolsIndices.size > 0) && !hasHostedImageGenDeclaration) {
+  if ((strippedTopLevelImageGenTool || firstStrippedAdditionalToolsIndex !== undefined) && !hasHostedImageGenDeclaration) {
     if (strippedTopLevelImageGenTool && Array.isArray(tools)) {
       tools = [...tools, { type: HOSTED_IMAGE_GENERATION_TOOL }];
-    } else if (strippedAdditionalToolsIndices.size > 0 && Array.isArray(input)) {
+    } else if (firstStrippedAdditionalToolsIndex !== undefined && Array.isArray(input)) {
       // Restore into the FIRST stripped container only. Tool declarations are
       // request-scoped, not container-scoped — the containers are separate carriers for
       // one tool set, so a single hosted declaration covers the request. An earlier
       // revision restored into every stripped container and put `image_generation` on
       // the wire twice; review caught it.
-      const firstStripped = Math.min(...strippedAdditionalToolsIndices);
-      input = input.map((item, index) => index === firstStripped
+      input = input.map((item, index) => index === firstStrippedAdditionalToolsIndex
         && isPlainObject(item)
         && Array.isArray(item.tools)
         ? { ...item, tools: [...item.tools, { type: HOSTED_IMAGE_GENERATION_TOOL }] }

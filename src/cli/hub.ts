@@ -7,9 +7,10 @@ import {
   type GuiPairRequestResult,
 } from "./gui-pair-client";
 import type { RuntimeApiDeps } from "./runtime-api";
+import { HUB_DISABLE_USAGE, hubDisableRestartHint, runHubDisable, type HubDisableDeps } from "./hub-disable";
 
 export const HUB_USAGE =
-  "ocx hub invite [--json] [--data-url <origin>] [--management-url <origin>] [--clients codex,claude]";
+  "ocx hub invite [--json] [--data-url <origin>] [--management-url <origin>] [--clients codex,claude]\n  " + HUB_DISABLE_USAGE;
 
 const PAIRING_WARNING = "Pairing codes are secret, single-use, and expire quickly. Do not save them.";
 
@@ -23,7 +24,7 @@ const PAIRING_WARNING = "Pairing codes are secret, single-use, and expire quickl
  */
 const DEFAULT_CLIENT_BROWSER_ORIGIN = "http://localhost:10100";
 
-export interface HubCommandDeps extends RuntimeApiDeps {
+export interface HubCommandDeps extends RuntimeApiDeps, HubDisableDeps {
   loadConfig: () => OcxConfig;
   findLiveProxy?: () => Promise<LiveProxy | null>;
   requestPairingGrant?: (
@@ -31,6 +32,8 @@ export interface HubCommandDeps extends RuntimeApiDeps {
     browserOrigin: string,
     deps?: GuiPairClientDeps,
   ) => Promise<GuiPairRequestResult>;
+  /** Supervisor-aware "Restart to apply: …" line; injected so tests do not probe the machine. */
+  restartHint?: () => string;
 }
 
 export interface HubInviteOptions {
@@ -228,8 +231,9 @@ export function hubInviteCommand(
   managementUrl: string,
   clients: OcxConnectedClientId[],
 ): string {
-  const clientsFlag = clients.length > 0 ? ` --clients ${clients.join(",")}` : "";
-  return `echo '${code}' | ocx connect ${dataUrl} --management-url ${managementUrl}${clientsFlag} --pairing-code-stdin`;
+  const shellQuote = (value: string): string => `'${value.replaceAll("'", `'"'"'`)}'`;
+  const clientsFlag = clients.length > 0 ? ` --clients ${shellQuote(clients.join(","))}` : "";
+  return `echo ${shellQuote(code)} | ocx connect ${shellQuote(dataUrl)} --management-url ${shellQuote(managementUrl)}${clientsFlag} --pairing-code-stdin`;
 }
 
 async function runInvite(args: string[], deps: HubCommandDeps): Promise<number> {
@@ -327,9 +331,25 @@ async function runInvite(args: string[], deps: HubCommandDeps): Promise<number> 
   const dataUrl = resolved.dataUrl;
   const result = await (deps.requestPairingGrant ?? requestBoundGuiPairingGrant)(target, browserOrigin, {
     ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+    requireLocalIntent: false,
   });
   if (result.kind !== "created") {
     console.error(`Minting a pairing code failed (${result.reason}).`);
+    if (result.reason === "origin-refused") {
+      // #8319: the CLI picks the origin from the config on disk, but the running hub checks it
+      // against the config it is running with, so an allow-list edited since then can be refused
+      // until a restart. The reason code alone did not say which origin, setting, or step.
+      console.error(
+        `The running hub refused to mint a code bound to browser origin ${browserOrigin}. It admits only `
+          + "hub.managementPublicOrigin and the corsAllowOrigins entries it is running with, which can predate "
+          + "a recent 'ocx config set'. If you changed either, restart the hub and invite again.",
+      );
+      console.error((deps.restartHint ?? hubDisableRestartHint)());
+    } else if (result.reason === "rate-limited") {
+      // The 429 covers both the per-minute grant limit and the cap on unused codes, which only
+      // clears as earlier codes are used or expire (five minutes), so the advice fits both.
+      console.error("The hub is limiting new pairing codes (a per-minute limit and a cap on unused codes). Wait for earlier codes to be used or expire, then invite again.");
+    }
     return 1;
   }
   const payload: HubInvitePayload = {
@@ -359,6 +379,7 @@ async function runInvite(args: string[], deps: HubCommandDeps): Promise<number> 
 }
 
 export async function runHubCommand(args: string[], deps: HubCommandDeps): Promise<number> {
+  if (args[0] === "disable") return runHubDisable(args.slice(1), deps);
   if (args[0] !== "invite") {
     console.error(`Usage: ${HUB_USAGE}`);
     return 1;

@@ -3,6 +3,8 @@ import type { NativeSteeringReplayObserver } from "./native-steering-replay";
 import { createHash } from "node:crypto";
 import { CODEX_WS_ID_MAX_BYTES, CodexWsCorrelation } from "./codex-ws-correlation";
 import { codexWsCreateFrameExceedsLimit } from "./codex-ws-wire";
+import { checkOutboundBodySize } from "./outbound-body-guard";
+import { steeringOutputType } from "../../responses/client-tool-items";
 
 export const MAX_NATIVE_STEERS = 32;
 export const MAX_NATIVE_STEERING_RESPONSES = 128;
@@ -70,12 +72,7 @@ function outputRequirement(item: unknown): Frame | undefined {
     if (!validId(item.id)) throw new Error("Native steering approval identity is invalid");
     return { type: "mcp_approval_response", approval_request_id: item.id };
   }
-  const types: Record<string, string> = {
-    function_call: "function_call_output", custom_tool_call: "custom_tool_call_output",
-    local_shell_call: "local_shell_call_output", shell_call: "shell_call_output",
-    computer_call: "computer_call_output", apply_patch_call: "apply_patch_call_output",
-  };
-  const type = Object.hasOwn(types, item.type) ? types[item.type] : undefined;
+  const type = steeringOutputType(item.type);
   if (!type) return;
   if (!validId(item.call_id)) throw new Error("Native steering tool-call identity is invalid");
   return { type, call_id: item.call_id };
@@ -85,8 +82,12 @@ function outputRequirement(item: unknown): Frame | undefined {
 function matchesRequirement(item: Frame, stub: Frame): boolean {
   // The wire may label a required result with its tool name, but the ordinary
   // function/custom output schema identifies the result by call_id, not name.
+  // A local_shell_call advertises local_shell_call_output. codex-rs answers it with
+  // function_call_output, and that is the same saved result.
   return Object.entries(stub).every(([key, value]) =>
-    key === "name" && item[key] === undefined || stable(item[key]) === stable(value));
+    (key === "name" && item[key] === undefined)
+    || (key === "type" && value === "local_shell_call_output" && item.type === "function_call_output")
+    || stable(item[key]) === stable(value));
 }
 
 /**
@@ -123,13 +124,20 @@ export class NativeSteeringChannel {
   private advertisedBytes = 0;
 
   /** Pin the initial lane and setting digests without opening a transport. */
-  constructor(initial: Frame, private readonly idleMs = 300_000) {
+  constructor(initial: Frame, private readonly idleMs = 300_000, private readonly maxUpstreamBodyBytes?: number) {
     if (record(initial.multi_agent) && initial.multi_agent.enabled === true) {
       throw new NativeSteeringError("native_control_mode_mismatch", "Multi-agent responses cannot use the single-agent steering channel.");
     }
     this.lane = initial.stream_id;
     for (const [key, value] of Object.entries(initial)) {
       if (!["type", "input", "previous_response_id", "stream", "stream_id"].includes(key)) this.settings.set(key, fingerprint(value));
+    }
+  }
+
+  /** Refuse the exact rebuilt control body before it reaches the retained socket. */
+  assertOutboundFrame(text: string): void {
+    if (!checkOutboundBodySize(text, this.maxUpstreamBodyBytes).admitted) {
+      throw new NativeSteeringError("outbound_body_too_large", "Native steering frame exceeds the configured upstream body limit.");
     }
   }
   /** Report whether native dispatch ever bound a physical connection to this owner. */

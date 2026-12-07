@@ -10,13 +10,15 @@ import {
   readSync,
   statSync,
 } from "node:fs";
-import type { Stats } from "node:fs";
+import type { BigIntStats } from "node:fs";
+import { sameFileIdentity } from "../lib/file-identity";
 import { basename, dirname, join, resolve } from "node:path";
 
 import { Database } from "bun:sqlite";
 
 import { getConfigDir } from "../config";
 import { catalogHasRoutedEntries, parseCatalogJson } from "./catalog/parsing";
+import { hasOcxRoutedAuthorship } from "./catalog/ownership";
 import { codexHistoryBackupId, legacyCodexHistoryBackupId, validateCodexHistoryBackupManifest } from "./history-manifest";
 import {
   hasInjectedCodexRouting,
@@ -31,6 +33,7 @@ import {
   DEFAULT_CATALOG_PATH,
   getCodexHome,
   readRootTomlString,
+  resolveCodexCatalogPath,
   resolveCodexStateDbPath,
 } from "./paths";
 
@@ -56,7 +59,7 @@ type ReadResult =
 
 type PathResult =
   | { kind: "absent" }
-  | { kind: "path"; path: string; stat: Stats }
+  | { kind: "path"; path: string; stat: BigIntStats }
   | { kind: "indeterminate"; reason: string };
 
 type CatalogTarget = {
@@ -79,9 +82,11 @@ const PROFILE_FILE_NAME = basename(CODEX_PROFILE_PATH);
 const CATALOG_FILE_NAME = basename(DEFAULT_CATALOG_PATH);
 const MODELS_CACHE_FILE_NAME = basename(CODEX_MODELS_CACHE_PATH);
 const JOURNAL_FILE_NAME = "opencodex-journal.json";
-const ROUTED_CATALOG_DESCRIPTION_PREFIX = "Routed via opencodex → ";
 const MAX_ROLLOUT_INSPECTION_BYTES = 64 * 1024 * 1024;
 const ROLLOUT_READ_CHUNK_BYTES = 64 * 1024;
+// Bound one observation across every referenced rollout, not just each file.
+const MAX_TOTAL_ROLLOUT_INSPECTION_BYTES = 64 * 1024 * 1024;
+type RolloutInspectionBudget = { remainingBytes: number };
 
 function errorCode(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException | undefined)?.code;
@@ -92,14 +97,17 @@ function errorReason(error: unknown): string {
   return String(error);
 }
 
+function milliseconds(ns: bigint): number {
+  return Number(ns / 1_000_000_000n) * 1000 + Number(ns % 1_000_000_000n) / 1e6;
+}
+
 function sameStat(
-  left: Stats,
-  right: Stats,
+  left: BigIntStats,
+  right: BigIntStats,
 ): boolean {
-  return left.dev === right.dev
-    && left.ino === right.ino
-    && left.size === right.size
-    && left.mtimeMs === right.mtimeMs;
+  return sameFileIdentity(left, right)
+    && Number(left.size) === Number(right.size)
+    && milliseconds(left.mtimeNs) === milliseconds(right.mtimeNs);
 }
 
 function resolveRegularFile(path: string): PathResult {
@@ -121,7 +129,7 @@ function resolveRegularFile(path: string): PathResult {
   }
 
   try {
-    const before = statSync(target);
+    const before = statSync(target, { bigint: true });
     if (!before.isFile()) {
       return { kind: "indeterminate", reason: "surface is not a regular file" };
     }
@@ -138,12 +146,12 @@ function readRegularFile(path: string): ReadResult {
   // depend on who ran the suite. No read bit means the configured surface is
   // operationally unreadable to an ordinary Codex process and must remain
   // indeterminate even when the inspector itself has elevated privileges.
-  if (process.platform !== "win32" && (resolved.stat.mode & 0o444) === 0) {
+  if (process.platform !== "win32" && (Number(resolved.stat.mode) & 0o444) === 0) {
     return { kind: "indeterminate", reason: "EACCES: surface has no read permission bits" };
   }
   try {
     const content = readFileSync(resolved.path, "utf8");
-    const after = statSync(resolved.path);
+    const after = statSync(resolved.path, { bigint: true });
     if (!sameStat(resolved.stat, after)) {
       return { kind: "indeterminate", reason: "surface changed while it was being observed" };
     }
@@ -235,7 +243,7 @@ function catalogPathKey(path: string): string {
 }
 
 function catalogTargets(
-  codexHome: string,
+  configPath: string,
   configuredPaths: readonly string[] = [],
 ): CatalogTarget[] {
   const targets = new Map<string, CatalogTarget>();
@@ -245,21 +253,21 @@ function catalogTargets(
     targets.set(key, { path: resolve(path), configured: configured || existing?.configured === true });
   };
   for (const configuredPath of configuredPaths) {
-    add(resolve(codexHome, configuredPath), true);
+    add(resolveCodexCatalogPath(configPath, configuredPath), true);
   }
-  add(join(codexHome, CATALOG_FILE_NAME), false);
+  add(join(dirname(configPath), CATALOG_FILE_NAME), false);
   return [...targets.values()];
 }
 
-function inspectConfig(codexHome: string, path: string): ConfigObservation {
+function inspectConfig(path: string): ConfigObservation {
   const read = readRegularFile(path);
   if (read.kind === "absent") {
-    return { classification: { kind: "clean" }, catalogTargets: catalogTargets(codexHome) };
+    return { classification: { kind: "clean" }, catalogTargets: catalogTargets(path) };
   }
   if (read.kind === "indeterminate") {
     return {
       classification: indeterminate("config", path, read.reason),
-      catalogTargets: catalogTargets(codexHome),
+      catalogTargets: catalogTargets(path),
     };
   }
 
@@ -273,35 +281,35 @@ function inspectConfig(codexHome: string, path: string): ConfigObservation {
   } catch (error) {
     return {
       classification: indeterminate("config", read.path, `malformed TOML: ${errorReason(error)}`),
-      catalogTargets: catalogTargets(codexHome, productionConfiguredPaths),
+      catalogTargets: catalogTargets(path, productionConfiguredPaths),
     };
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return {
       classification: indeterminate("config", read.path, "TOML root is not a table"),
-      catalogTargets: catalogTargets(codexHome, productionConfiguredPaths),
+      catalogTargets: catalogTargets(path, productionConfiguredPaths),
     };
   }
 
   const document = parsed as Record<string, unknown>;
   let targets: CatalogTarget[];
   if (!Object.hasOwn(document, "model_catalog_json")) {
-    targets = catalogTargets(codexHome, productionConfiguredPaths);
+    targets = catalogTargets(path, productionConfiguredPaths);
   } else if (typeof document.model_catalog_json !== "string" || !document.model_catalog_json.trim()) {
     return {
       classification: indeterminate("config", read.path, "model_catalog_json must be one non-empty string"),
-      catalogTargets: catalogTargets(codexHome, productionConfiguredPaths),
+      catalogTargets: catalogTargets(path, productionConfiguredPaths),
     };
   } else {
     try {
-      targets = catalogTargets(codexHome, [
+      targets = catalogTargets(path, [
         ...productionConfiguredPaths,
         document.model_catalog_json,
       ]);
     } catch (error) {
       return {
         classification: indeterminate("config", read.path, `model_catalog_json cannot be resolved: ${errorReason(error)}`),
-        catalogTargets: catalogTargets(codexHome, productionConfiguredPaths),
+        catalogTargets: catalogTargets(path, productionConfiguredPaths),
       };
     }
   }
@@ -336,8 +344,7 @@ function classifyProfile(path: string): NativeRoutedResidueResult {
 }
 
 function isOcxRoutedCatalogEntry(entry: Record<string, unknown>): boolean {
-  return typeof entry.description === "string"
-    && entry.description.startsWith(ROUTED_CATALOG_DESCRIPTION_PREFIX);
+  return hasOcxRoutedAuthorship(entry);
 }
 
 function classifyCatalogLike(
@@ -424,6 +431,7 @@ function classifyPartialWrites(targetPaths: string[]): NativeRoutedResidueResult
 function classifyReferencedRollout(
   surface: "history" | "history-backup",
   reference: RolloutReference,
+  budget: RolloutInspectionBudget,
 ): NativeRoutedResidueResult {
   const resolved = resolveRegularFile(reference.path);
   if (resolved.kind === "absent") {
@@ -451,6 +459,14 @@ function classifyReferencedRollout(
         `referenced rollout exceeds the ${MAX_ROLLOUT_INSPECTION_BYTES} byte inspection limit`,
       );
     }
+    if (opened.size > budget.remainingBytes) {
+      return indeterminate(
+        surface,
+        resolved.path,
+        `referenced rollouts exceed the ${MAX_TOTAL_ROLLOUT_INSPECTION_BYTES} byte aggregate inspection limit`,
+      );
+    }
+    budget.remainingBytes -= opened.size;
     const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
     const buffer = Buffer.allocUnsafe(ROLLOUT_READ_CHUNK_BYTES);
     while (totalRead < opened.size) {
@@ -486,11 +502,11 @@ function classifyReferencedRollout(
         latest = payload.payload;
       }
     }
-    const after = fstatSync(handle);
+    const after = fstatSync(handle, { bigint: true });
     if (!sameStat(resolved.stat, after)) {
       return indeterminate(surface, resolved.path, "rollout changed while it was being observed");
     }
-    const pathAfter = statSync(resolved.path);
+    const pathAfter = statSync(resolved.path, { bigint: true });
     if (!sameStat(resolved.stat, pathAfter)) {
       return indeterminate(surface, resolved.path, "rollout pathname was replaced while it was being observed");
     }
@@ -528,15 +544,16 @@ function classifyReferencedRollout(
 function classifyReferencedRollouts(
   surface: "history" | "history-backup",
   references: RolloutReference[],
+  budget: RolloutInspectionBudget,
 ): NativeRoutedResidueResult {
   for (const reference of references) {
-    const result = classifyReferencedRollout(surface, reference);
+    const result = classifyReferencedRollout(surface, reference, budget);
     if (result.kind !== "clean") return result;
   }
   return { kind: "clean" };
 }
 
-function classifyHistoryDatabase(path: string): NativeRoutedResidueResult {
+function classifyHistoryDatabase(path: string, budget: RolloutInspectionBudget): NativeRoutedResidueResult {
   const resolved = resolveRegularFile(path);
   if (resolved.kind === "absent") {
     for (const suffix of ["-wal", "-shm"]) {
@@ -576,9 +593,10 @@ function classifyHistoryDatabase(path: string): NativeRoutedResidueResult {
       rows
         .filter(row => row.model_provider !== "opencodex")
         .map(row => ({ id: row.id, path: row.rollout_path })),
+      budget,
     );
     if (rollouts.kind !== "clean") return rollouts;
-    const after = statSync(resolved.path);
+    const after = statSync(resolved.path, { bigint: true });
     if (!sameStat(resolved.stat, after)) {
       return indeterminate("history", resolved.path, "history database changed while it was being observed");
     }
@@ -600,7 +618,7 @@ function historyBackupPath(stateDatabasePath: string): string {
   return legacy !== canonical && existsSync(legacy) ? legacy : canonical;
 }
 
-function classifyHistoryBackup(path: string, stateDatabasePath: string): NativeRoutedResidueResult {
+function classifyHistoryBackup(path: string, stateDatabasePath: string, budget: RolloutInspectionBudget): NativeRoutedResidueResult {
   const read = readRegularFile(path);
   if (read.kind === "absent") return { kind: "clean" };
   if (read.kind === "indeterminate") return indeterminate("history-backup", path, read.reason);
@@ -630,7 +648,7 @@ function classifyHistoryBackup(path: string, stateDatabasePath: string): NativeR
   for (const entry of Object.values(validated.manifest.entries)) {
     references.push({ id: entry.id, path: entry.rolloutPath });
   }
-  const rollouts = classifyReferencedRollouts("history-backup", references);
+  const rollouts = classifyReferencedRollouts("history-backup", references, budget);
   if (rollouts.kind !== "clean") return rollouts;
   return entries.length > 0
     ? { kind: "residue", surface: "history-backup", path: read.path }
@@ -664,7 +682,7 @@ export function classifyNativeRoutedResidue(): NativeRoutedResidueResult {
   const profilePath = join(codexHome, PROFILE_FILE_NAME);
   const modelsCachePath = join(codexHome, MODELS_CACHE_FILE_NAME);
   const journalPath = join(codexHome, JOURNAL_FILE_NAME);
-  const config = inspectConfig(codexHome, configPath);
+  const config = inspectConfig(configPath);
   const atomicWriteTargets = [
     configPath,
     profilePath,
@@ -672,6 +690,7 @@ export function classifyNativeRoutedResidue(): NativeRoutedResidueResult {
     journalPath,
     ...config.catalogTargets.map(target => target.path),
   ];
+  const budget = { remainingBytes: MAX_TOTAL_ROLLOUT_INSPECTION_BYTES };
   const classifiers = [
     () => classifyPartialWrites(atomicWriteTargets),
     () => config.classification,
@@ -679,11 +698,14 @@ export function classifyNativeRoutedResidue(): NativeRoutedResidueResult {
     ...config.catalogTargets.map(target => () => classifyCatalogLike("catalog", target.path, target.configured)),
     () => classifyCatalogLike("models-cache", modelsCachePath),
     () => classifyJournal(journalPath),
-    () => classifyHistoryDatabase(stateDatabasePath),
-    () => classifyHistoryBackup(historyBackupPath(stateDatabasePath), stateDatabasePath),
+    () => classifyHistoryDatabase(stateDatabasePath, budget),
+    () => classifyHistoryBackup(historyBackupPath(stateDatabasePath), stateDatabasePath, budget),
   ];
-  const results = classifiers.map(classify => classify());
-  return results.find(result => result.kind === "indeterminate")
-    ?? results.find(result => result.kind === "residue")
-    ?? { kind: "clean" };
+  let firstResidue: NativeRoutedResidueResult = { kind: "clean" };
+  for (const classify of classifiers) {
+    const result = classify();
+    if (result.kind === "indeterminate") return result;
+    if (result.kind === "residue" && firstResidue.kind === "clean") firstResidue = result;
+  }
+  return firstResidue;
 }

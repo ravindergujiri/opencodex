@@ -71,6 +71,57 @@ describe("SSE payload rewrite composition", () => {
     expect(sseDataPayload("database")).toBeNull();
   });
 
+  test("sseDataPayload handles complex multiline, colonless data, and boundary cases", () => {
+    // No data lines
+    expect(sseDataPayload("")).toBeNull();
+    expect(sseDataPayload("event: ping\nid: 123\n\n")).toBeNull();
+    expect(sseDataPayload("data-field: ignore\ndatabase: ignore")).toBeNull();
+
+    // Single colonless data
+    expect(sseDataPayload("data")).toBe("");
+    expect(sseDataPayload("data\n")).toBe("");
+    expect(sseDataPayload("data\r")).toBe("");
+    expect(sseDataPayload("data\r\n")).toBe("");
+
+    // Single data with colon
+    expect(sseDataPayload("data:")).toBe("");
+    expect(sseDataPayload("data: ")).toBe("");
+    expect(sseDataPayload("data:hello")).toBe("hello");
+    expect(sseDataPayload("data: hello world")).toBe("hello world");
+    expect(sseDataPayload("data:  spaced  ")).toBe(" spaced  ");
+
+    // Multiline data concatenation
+    expect(sseDataPayload("data: line1\ndata: line2")).toBe("line1\nline2");
+    expect(sseDataPayload("data: line1\r\ndata: line2\r\n")).toBe("line1\nline2");
+    expect(sseDataPayload("data\ndata: line1\ndata\ndata: line2")).toBe("\nline1\n\nline2");
+    expect(sseDataPayload("event: message\r\ndata: first\r\nid: 1\r\ndata: second\r\n: comment")).toBe("first\nsecond");
+
+    // Trailing without newline
+    expect(sseDataPayload("event: ping\ndata: chunk")).toBe("chunk");
+
+    // Comments only
+    expect(sseDataPayload(": comment\n: another")).toBeNull();
+
+    // Preserves UTF-8 multi-byte / emoji safely
+    expect(sseDataPayload("data: 中文😀测试")).toBe("中文😀测试");
+    expect(sseDataPayload("data: 🚀✨\ndata: 🌍")).toBe("🚀✨\n🌍");
+
+    // Tab after colon (ASCII 9) must be preserved
+    expect(sseDataPayload("data:\thello")).toBe("\thello");
+
+    // Consecutive empty data lines
+    expect(sseDataPayload("data:\ndata:\ndata:")).toBe("\n\n");
+    expect(sseDataPayload("data\ndata\ndata")).toBe("\n\n");
+
+    // Trailing solitary CR
+    expect(sseDataPayload("data: chunk\r")).toBe("chunk");
+    expect(sseDataPayload("data\r")).toBe("");
+
+    // Distinguishes near-prefix non-data fields
+    expect(sseDataPayload("data-entry: 1\ndatabase: 2")).toBeNull();
+    expect(sseDataPayload("date: today")).toBeNull();
+  });
+
   test("encodes only delivered blocks and counts coalesced input in linear space", async () => {
     const text = Array.from({ length: 256 }, (_, index) => `data: ${index} 中文😀${"x".repeat(128)}\n\n`).join("");
     const upstream = streamFromText(text);
@@ -123,6 +174,85 @@ describe("SSE payload rewrite composition", () => {
       match.mockRestore();
       indexOf.mockRestore();
     }
+  });
+
+  test("does not send a growing unfinished frame to the delimiter regex on each fragment", () => {
+    const text = `data: ${"x".repeat(256 * 1024)}\r\n\r\n`;
+    const budget = createTestTranslatorBudget();
+    const buffer = createSseBlockBuffer(budget);
+    const original = RegExp.prototype.exec;
+    const pattern = /(?:\r\n|\r(?!\n)|\n){2}/g.source;
+    let regexInputUnits = 0;
+    const exec = spyOn(RegExp.prototype, "exec").mockImplementation(function (this: RegExp, input: string) {
+      if (this.source === pattern && this.global) regexInputUnits += input.length;
+      return original.call(this, input);
+    });
+    try {
+      let delivered = "";
+      for (let index = 0; index < text.length; index += 512) {
+        buffer.append(text.slice(index, index + 512));
+        let block;
+        while ((block = buffer.next())) delivered += block.block + block.delimiter;
+      }
+      expect(delivered).toBe(text);
+      // Deterministic work bound: even a near-end regex search can flatten a
+      // growing rope, so count the full subject passed to that native operation.
+      expect(regexInputUnits).toBeLessThan(text.length * 4);
+      expect(budget.snapshot().currentBytes).toBe(0);
+    } finally { exec.mockRestore(); buffer.clear(); }
+  });
+
+  test("append boundary checks do not index into the growing carry on each fragment", () => {
+    const text = `data: ${"x".repeat(256 * 1024)}\n\n`;
+    const budget = createTestTranslatorBudget(), buffer = createSseBlockBuffer(budget);
+    const original = String.prototype.charCodeAt;
+    let indexedSubjectUnits = 0;
+    const charCodeAt = spyOn(String.prototype, "charCodeAt").mockImplementation(function (this: string, position: number) {
+      indexedSubjectUnits += this.length;
+      return original.call(this, position);
+    });
+    try {
+      let delivered = "";
+      for (let index = 0; index < text.length; index += 512) {
+        buffer.append(text.slice(index, index + 512));
+        let block;
+        while ((block = buffer.next())) delivered += block.block + block.delimiter;
+      }
+      expect(delivered).toBe(text);
+      expect(indexedSubjectUnits).toBeLessThan(text.length * 4);
+      expect(budget.snapshot().currentBytes).toBe(0);
+    } finally { charCodeAt.mockRestore(); buffer.clear(); }
+  });
+
+  test("a failed delimiter scan retains the surrogate boundary of the carry", () => {
+    const budget = createTestTranslatorBudget(), buffer = createSseBlockBuffer(budget);
+    buffer.append("data: \r\ud800");
+    expect(buffer.next()).toBeNull();
+    buffer.append("\udc00");
+    expect(budget.snapshot().currentBytes).toBe(Buffer.byteLength("data: \r\ud800\udc00", "utf8"));
+    buffer.clear();
+    expect(budget.snapshot().currentBytes).toBe(0);
+  });
+
+  test("scan eligibility survives queued appends, compaction and clear", () => {
+    const budget = createTestTranslatorBudget();
+    const buffer = createSseBlockBuffer(budget);
+    let reference = "";
+    for (const fragments of [["data: one", "x", "\r", "\n", "\r", "\n", "tail"], ["plain", "x", "\n", "\n", "data: two\r\r", "last"], ["\ud800", "\udc00", "\n", "\n"]]) {
+      for (const fragment of fragments) { buffer.append(fragment); reference += fragment; }
+      for (;;) {
+        const expected = nextSseBlock(reference), actual = buffer.next();
+        expect(actual).toEqual(expected && {block: expected.block, delimiter: expected.delimiter});
+        if (!expected) break;
+        reference = expected.rest;
+        buffer.compact();
+      }
+      expect(buffer.tail()).toBe(reference);
+      expect(budget.snapshot().currentBytes).toBe(Buffer.byteLength(reference, "utf8"));
+      buffer.clear(); reference = "";
+      buffer.append("plain"); expect(buffer.next()).toBeNull(); buffer.clear();
+    }
+    expect(budget.snapshot().currentBytes).toBe(0);
   });
 
   test("rejects an oversized replacement before encoding or delivering it", async () => {

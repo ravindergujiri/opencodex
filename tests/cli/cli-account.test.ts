@@ -377,7 +377,7 @@ async function mockManagementApi(req: Request): Promise<Response> {
 }
 
 function defaultDeps(): AccountDeps {
-  return { baseUrl, loadConfigImpl: fixtureConfig };
+  return { baseUrl, loadConfigImpl: fixtureConfig, antigravityRisk: { agentDriven: () => false, promptVisible: () => true } };
 }
 
 function stdinFrom(value: string, isTTY = false): AccountStdin {
@@ -492,8 +492,9 @@ describe("account login --device", () => {
   test("is rejected for providers that have no device flow", async () => {
     const result = await run(["login", "anthropic", "--device", "--no-wait"]);
 
-    expect(result.code).not.toBe(0);
-    expect(result.output).toContain("--device is not supported for provider 'anthropic'");
+    expect(result.code).toBe(2);
+    expect(result.output).toContain("--device is not supported for this provider");
+    expect(requests).toHaveLength(0);
   });
 
   test("is accepted as a no-op for providers that are already device flows", async () => {
@@ -507,7 +508,7 @@ describe("account login --device", () => {
     // A budget regression to 150 attempts is invisible to an output assertion,
     // so read the loop bound from the source itself.
     const source = await Bun.file(new URL("../../src/cli/account-auth.ts", import.meta.url)).text();
-    const budget = /const maxAttempts = device \? (\d+) : (\d+);/.exec(source);
+    const budget = /const maxAttempts = device \|\| start\.deviceCode \? (\d+) : (\d+);/.exec(source);
     expect(budget).toBeTruthy();
     // 2s per attempt. 900s is the grant itself; the budget must also leave
     // settlement margin for the token exchange after the final poll, so 450
@@ -1089,13 +1090,13 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     });
   });
 
-  test("21: auto-switch rejects wrong providers, invalid thresholds and missing providers", async () => {
-    const wrongProvider = await run(["auto-switch", "anthropic", "on"]);
+  test("21: auto-switch rejects missing Anthropic account selectors, invalid thresholds and missing providers", async () => {
+    const missingAnthropicAccount = await run(["auto-switch", "anthropic", "on"]);
     const invalidThreshold = await run(["auto-switch", "openai", "threshold", "101"]);
     const missingProvider = await run(["auto-switch"]);
 
-    expect(wrongProvider.code).toBe(1);
-    expect(wrongProvider.stderr).toContain("auto-switch only applies to the openai Codex account pool or a generic OAuth provider pool");
+    expect(missingAnthropicAccount.code).toBe(2);
+    expect(missingAnthropicAccount.stderr).toContain("--account <id>");
     expect(invalidThreshold.code).toBe(1);
     expect(invalidThreshold.stderr).toContain("integer 0-100");
     expect(missingProvider.code).toBe(1);
@@ -1924,9 +1925,9 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     const sleepSpy = spyOn(Bun, "sleep").mockImplementation(async () => {});
     try {
       const result = await run(["login", "anthropic"]);
-
-      expect(result.code).toBe(2);
-      expect(result.stderr).toContain("provider entry was not written");
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("Management operation did not return a usable outcome");
+      expect(result.output).not.toContain("provider entry was not written");
       expect(result.stdout).not.toContain("Logged in to anthropic");
     } finally {
       sleepSpy.mockRestore();
@@ -1939,7 +1940,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
 
     const beforeInline = requests.length;
     const inline = await run([
-      "import", "google-antigravity", "--format", "cockpit-tools", document,
+      "import", "google-antigravity", "--accept-antigravity-risk", "--format", "cockpit-tools", document,
     ]);
     expect(inline.code).toBe(1);
     expect(requests).toHaveLength(beforeInline);
@@ -1953,7 +1954,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     expect(unsupported.stderr).not.toContain("source_read_failed");
 
     const stdin = await run([
-      "import", "google-antigravity", "--format", "cockpit-tools", "--stdin", "--json",
+      "import", "google-antigravity", "--accept-antigravity-risk", "--format", "cockpit-tools", "--stdin", "--json",
     ], { ...defaultDeps(), stdinImpl: stdinFrom(document) });
     expect(stdin.code).toBe(0);
     expect(JSON.parse(stdin.stdout)).toEqual({
@@ -1971,7 +1972,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
       body: {
         provider: "google-antigravity",
         format: "cockpit-tools",
-        document: [{ email: "user@example.com", refresh_token: canary }],
+        document: [{ email: "user@example.com", refresh_token: canary }], acknowledgeAntigravityRisk: true,
       },
     });
 
@@ -1980,7 +1981,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     writeFileSync(path, document);
     try {
       const file = await run([
-        "import", "google-antigravity", "--format", "cockpit-tools", "--file", path,
+        "import", "google-antigravity", "--accept-antigravity-risk", "--format", "cockpit-tools", "--file", path,
       ]);
       expect(file.code).toBe(0);
       expect(file.stdout).toContain("1 imported, 0 updated, 0 failed");
@@ -1991,7 +1992,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
 
     const beforeOversized = requests.length;
     const oversized = await run([
-      "import", "google-antigravity", "--format", "cockpit-tools", "--stdin",
+      "import", "google-antigravity", "--accept-antigravity-risk", "--format", "cockpit-tools", "--stdin",
     ], { ...defaultDeps(), stdinImpl: stdinFrom("x".repeat(ACCOUNT_IMPORT_MAX_BYTES + 1)) });
     expect(oversized.code).toBe(1);
     expect(oversized.stderr).toContain("invalid_document");
@@ -2002,7 +2003,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     const canary = "options-before-provider-canary-DO-NOT-LEAK";
     const document = '[{"email":"user@example.com","refresh_token":"safe-fixture-token"}]';
     const ordered = await run([
-      "import", "--json", "--format", "cockpit-tools", "--stdin", "google-antigravity",
+      "import", "--json", "--accept-antigravity-risk", "--format", "cockpit-tools", "--stdin", "google-antigravity",
     ], { ...defaultDeps(), stdinImpl: stdinFrom(document) });
     expect(ordered.code).toBe(0);
     expect(JSON.parse(ordered.stdout).importedCount).toBe(1);
@@ -2013,7 +2014,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
 
     const beforeExtra = requests.length;
     const extra = await run([
-      "import", "--format", "cockpit-tools", "--stdin", "google-antigravity", canary,
+      "import", "--accept-antigravity-risk", "--format", "cockpit-tools", "--stdin", "google-antigravity", canary,
     ], { ...defaultDeps(), stdinImpl: stdinFrom(document) });
     expect(extra.code).toBe(1);
     expect(requests).toHaveLength(beforeExtra);
@@ -2025,19 +2026,19 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     const document = '[{"email":"user@example.com","refresh_token":"safe-fixture-token"}]';
     const sourceCases: Array<{ args: string[]; deps?: AccountDeps; expected?: string }> = [
       {
-        args: ["import", "google-antigravity", "--format", "cockpit-tools", "--stdin", "--file", `/not-read-${canary}.json`],
+        args: ["import", "google-antigravity", "--accept-antigravity-risk", "--format", "cockpit-tools", "--stdin", "--file", `/not-read-${canary}.json`],
         deps: { ...defaultDeps(), stdinImpl: stdinFrom(document) },
       },
-      { args: ["import", "google-antigravity", "--format", "cockpit-tools"] },
-      { args: ["import", "google-antigravity", "--format", "cockpit-tools", "--file"] },
-      { args: ["import", "google-antigravity", "--format", "cockpit-tools", "--file", ""] },
+      { args: ["import", "google-antigravity", "--accept-antigravity-risk", "--format", "cockpit-tools"] },
+      { args: ["import", "google-antigravity", "--accept-antigravity-risk", "--format", "cockpit-tools", "--file"] },
+      { args: ["import", "google-antigravity", "--accept-antigravity-risk", "--format", "cockpit-tools", "--file", ""] },
       {
-        args: ["import", "google-antigravity", "--format", "cockpit-tools", "--stdin"],
+        args: ["import", "google-antigravity", "--accept-antigravity-risk", "--format", "cockpit-tools", "--stdin"],
         deps: { ...defaultDeps(), stdinImpl: stdinFrom(document, true) },
         expected: "stdin_required",
       },
       {
-        args: ["import", "google-antigravity", "--format", "cockpit-tools", "--stdin"],
+        args: ["import", "google-antigravity", "--accept-antigravity-risk", "--format", "cockpit-tools", "--stdin"],
         deps: { ...defaultDeps(), stdinImpl: stdinFrom("x".repeat(ACCOUNT_IMPORT_MAX_BYTES + 1)) },
         expected: "invalid_document",
       },
@@ -2056,7 +2057,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     silent.isTTY = false;
     const beforeSilent = requests.length;
     const timedOut = await run([
-      "import", "google-antigravity", "--format", "cockpit-tools", "--stdin",
+      "import", "google-antigravity", "--accept-antigravity-risk", "--format", "cockpit-tools", "--stdin",
     ], { ...defaultDeps(), stdinImpl: silent, stdinTimeoutMs: 5 });
     expect(timedOut.code).toBe(1);
     expect(timedOut.stderr).toContain("stdin_timeout");
@@ -2078,7 +2079,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     }) as typeof fetch;
 
     const result = await run([
-      "import", "google-antigravity", "--format", "cockpit-tools", "--stdin",
+      "import", "google-antigravity", "--accept-antigravity-risk", "--format", "cockpit-tools", "--stdin",
     ], {
       ...defaultDeps(),
       fetchImpl,
@@ -2105,7 +2106,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     }) as typeof fetch;
 
     const result = await run([
-      "import", "google-antigravity", "--format", "cockpit-tools", "--stdin", "--json",
+      "import", "google-antigravity", "--accept-antigravity-risk", "--format", "cockpit-tools", "--stdin", "--json",
     ], {
       ...defaultDeps(),
       fetchImpl,
@@ -2149,7 +2150,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     for (const malformed of malformedResults) {
       importResultOverride = malformed;
       const result = await run([
-        "import", "google-antigravity", "--format", "cockpit-tools", "--stdin", "--json",
+        "import", "google-antigravity", "--accept-antigravity-risk", "--format", "cockpit-tools", "--stdin", "--json",
       ], {
         ...defaultDeps(),
         stdinImpl: stdinFrom('[{"email":"user@example.com","refresh_token":"safe-fixture-token"}]'),
@@ -2157,7 +2158,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
 
       expect(result.code).toBe(1);
       expect(result.stdout).toBe("");
-      expect(result.stderr).toBe("Error: invalid_response");
+      expect(result.stderr).toBe((await import("../../src/oauth/antigravity-risk")).ANTIGRAVITY_RISK_WARNING + "\nError: invalid_response");
       expect(result.output).not.toContain(canary);
     }
   });
@@ -2176,14 +2177,14 @@ describe("ocx account CLI (issue #180 matrix)", () => {
       ],
     };
     const result = await run([
-      "import", "google-antigravity", "--format", "cockpit-tools", "--stdin",
+      "import", "google-antigravity", "--accept-antigravity-risk", "--format", "cockpit-tools", "--stdin",
     ], {
       ...defaultDeps(),
       stdinImpl: stdinFrom('[{"email":"user@example.com","refresh_token":"safe-fixture-token"}]'),
     });
 
     expect(result.code).toBe(1);
-    expect(result.stderr).toBe("");
+    expect(result.stderr).toBe((await import("../../src/oauth/antigravity-risk")).ANTIGRAVITY_RISK_WARNING);
     expect(result.stdout).toContain("1 imported, 0 updated, 1 failed, 1 unsupported");
     expect(result.stdout).toContain("#2 failed (credential_rejected)");
     expect(result.stdout).toContain("#3 unsupported (unsupported_format)");
@@ -2194,12 +2195,13 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     const sleepSpy = spyOn(Bun, "sleep").mockImplementation(async () => {});
     try {
       const human = await run(["login", "openai"]);
-      expect(human.code).toBe(0);
+      expect(human.code).toBe(1);
       expect(human.stdout).toContain("validation pending (routing disabled)");
       expect(human.stdout).toContain("ocx gui");
       expect(human.stdout).not.toContain("Logged in");
       expect(human.stdout).not.toContain("ocx models");
       const machine = await run(["login", "openai", "--json"]);
+      expect(machine.code).toBe(1);
       expect(JSON.parse(machine.stdout)).toMatchObject({ validationPending: true, recoveryCommand: "ocx gui" });
       expect(JSON.parse(machine.stdout)).not.toHaveProperty("modelSelection");
     } finally {
@@ -2207,7 +2209,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     }
   });
 
-  test("pending Codex login keeps success and prints generic recovery guidance", async () => {
+  test("pending Codex login preserves registration and returns incomplete status", async () => {
     codexLoginStatus = {
       status: "done",
       catalogRefreshPending: true,
@@ -2216,8 +2218,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     const sleepSpy = spyOn(Bun, "sleep").mockImplementation(async () => {});
     try {
       const result = await run(["login", "openai"]);
-
-      expect(result.code).toBe(0);
+      expect(result.code).toBe(1);
       expect(result.stdout).toContain("Logged in.");
       expect(result.stderr).toContain("ocx sync");
       expect(result.output).not.toContain("private-login-detail");
@@ -2231,10 +2232,9 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     const sleepSpy = spyOn(Bun, "sleep").mockImplementation(async () => {});
     try {
       const result = await run(["login", "openai", "--json"]);
-
-      expect(result.code).toBe(0);
+      expect(result.code).toBe(1);
       expect(JSON.parse(result.stdout)).toEqual({
-        status: "done",
+        status: "done", flowId: "flow-mock",
         catalogRefreshPending: true,
         modelSelection: {
           provider: "openai", afterLogin: false, requiresRunningProxy: true,

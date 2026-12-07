@@ -1,12 +1,14 @@
 import type { AdapterFetchContext, AdapterRequest } from "./base";
+import { fetchWithPhysicalSendReceipt } from "../lib/executor-physical-send-receipt";
 import type { AttemptRecoveryKind } from "../usage/log";
 import { classifyKiroHttpError, safeKiroHttpErrorMessage } from "./kiro-errors";
+import { classifyKiroRefusal } from "./kiro-refusal";
 import { normalizeUpstreamHttpErrorResponse } from "./upstream-http-error";
 import { readBoundedResponseBody } from "../lib/bounded-body";
 import { resolveClientRetryAfter } from "../lib/retry-after";
 import { parseRetryAfterMs } from "../combos";
 import {
-  SendBudgetExhaustedError,
+  SendBudgetExhaustedError, errorDestinationLabel,
   abortError,
   cancelResponseBodyBestEffort,
   fetchWithAttemptDeadline,
@@ -14,11 +16,20 @@ import {
   retryBackoffDelayMs,
   sleepWithAbort,
 } from "../lib/upstream-retry";
+import { releaseProviderRequestSlot, sendTrackingRequestSlot, type ProviderRequestSlot } from "../providers/request-pacing";
 
 const RESET_ATTEMPTS = 3;
 const RESET_RETRY_BASE_MS = 150;
 const RESET_RETRY_MAX_MS = 1_000;
 const THROTTLE_ATTEMPTS = 3;
+/**
+ * A pooled request still retries its own account once when the throttle is a short burst (#9307).
+ * Handing off on the first 429 moved the pool's active account for good on a refusal one quick
+ * retry would have absorbed; a longer stated delay is a real limit, and the sibling serves now.
+ */
+const POOLED_SAME_ACCOUNT_RETRY_MAX_MS = 5_000;
+// A throttle round can try both the runtime and legacy endpoint.
+export const KIRO_FETCH_SEND_LIMIT = THROTTLE_ATTEMPTS * 2 * RESET_ATTEMPTS;
 const CANONICAL_RUNTIME_HOST = /^runtime\.([a-z]{2}(?:-[a-z]+)+-\d)\.kiro\.dev$/i;
 const ENDPOINT_ERROR_MARKERS = [
   "unknownoperation",
@@ -29,6 +40,7 @@ const ENDPOINT_ERROR_MARKERS = [
   "unsupported endpoint",
 ];
 const CONNECT_ERROR_CODES = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH"]);
+type KiroFetchContext = AdapterFetchContext & { allowGatewayRotation?: boolean };
 
 interface KiroThrottleProbe {
   token: symbol;
@@ -163,35 +175,72 @@ async function fetchWithResetRecovery(
   notePhysicalSend: (reset: boolean) => void,
 ): Promise<Response> {
   let lastError: unknown;
+  let destination = url;
+  let destinationRebased = false;
   for (let attempt = 0; attempt < RESET_ATTEMPTS; attempt++) {
     if (ctx.abortSignal?.aborted) throw abortError(ctx.abortSignal);
-    // Every physical send is admitted, not just the adapter entry. Kiro nests a throttle loop
-    // over this ladder and can run the ladder twice per throttle round, so counting one entry
-    // as one send hid up to eighteen upstream requests from the per-request cap (#4546).
-    const decision = ctx.sendBudget?.reserveDispatch({ sendClass: "transient", targetKey: url });
-    if (decision && (!decision.allowed || !decision.permit.use())) {
-      throw new SendBudgetExhaustedError(url);
-    }
-    // Reported after admission and before dispatch, so a refused send is never counted and an
-    // admitted one is counted exactly once whichever way the fetch below settles.
-    notePhysicalSend(attempt > 0);
+    const executor = (ctx.executor ?? globalThis.fetch) as typeof globalThis.fetch & {
+      waitForPacing?: (signal?: AbortSignal) => Promise<ProviderRequestSlot | void>;
+      unpacedFetch?: typeof globalThis.fetch;
+    };
+    const slot = (await executor.waitForPacing?.(ctx.abortSignal)) || undefined;
     try {
-      const headers = new Headers(request.headers);
-      const recovered = attempt > 0;
-      if (recovered) headers.set("connection", "close");
-      return await fetchWithAttemptDeadline(url, {
-        method: request.method,
-        headers,
-        body: request.body,
-        ...(recovered ? { keepalive: false } : {}),
-      }, timeoutMs, ctx.abortSignal, ctx.stream);
-    } catch (error) {
-      if (ctx.abortSignal?.aborted || !isConnectionResetError(error) || attempt === RESET_ATTEMPTS - 1) throw error;
-      lastError = error;
-      await sleepWithAbort(retryBackoffDelayMs(attempt, {
-        baseDelayMs: RESET_RETRY_BASE_MS,
-        maxDelayMs: RESET_RETRY_MAX_MS,
-      }), ctx.abortSignal);
+      if (ctx.abortSignal?.aborted) throw abortError(ctx.abortSignal);
+      // Every physical send is admitted, not just the adapter entry. Kiro nests a throttle loop
+      // over this ladder and can run the ladder twice per throttle round, so counting one entry
+      // as one send hid up to eighteen upstream requests from the per-request cap (#4546).
+      const decision = ctx.sendBudget?.reserveDispatch({
+        sendClass: "transient", targetKey: destination, rebasedTarget: destinationRebased,
+      });
+      destinationRebased = false;
+      if (decision && !decision.allowed) {
+        throw new SendBudgetExhaustedError(errorDestinationLabel(destination));
+      }
+      // Reported after admission and before dispatch, so a refused send is never counted and an
+      // admitted one is counted exactly once whichever way the fetch below settles.
+      const permit = decision?.allowed ? decision.permit : undefined;
+      const requestUrl = request.url;
+      try {
+        const headers = new Headers(request.headers);
+        const recovered = attempt > 0;
+        if (recovered) headers.set("connection", "close");
+        return await sendTrackingRequestSlot(slot, () => fetchWithAttemptDeadline(destination, {
+          method: request.method,
+          headers,
+          body: request.body,
+          ...(recovered ? { keepalive: false } : {}),
+        }, timeoutMs, ctx.abortSignal, ctx.stream, (async (input, init) => {
+          try {
+            const run = () => fetchWithPhysicalSendReceipt(executor.unpacedFetch ?? executor, input, init, () => {
+              if (permit && !permit.use()) throw new SendBudgetExhaustedError(errorDestinationLabel(destination));
+              notePhysicalSend(attempt > 0);
+            });
+            return await (permit?.execute ? permit.execute(run) : run());
+          } catch (error) {
+            if (ctx.abortSignal?.aborted) throw abortError(ctx.abortSignal);
+            const signal = init?.signal;
+            if (signal?.aborted && signal.reason instanceof Error && signal.reason.name === "TimeoutError") {
+              throw signal.reason;
+            }
+            throw error;
+          }
+        }) as typeof globalThis.fetch));
+      } catch (error) {
+        if (ctx.abortSignal?.aborted || !isConnectionResetError(error) || attempt === RESET_ATTEMPTS - 1) throw error;
+        lastError = error;
+        if (request.url !== requestUrl) {
+          destination = request.url;
+          // The rebuild retargeted this request; that move is authorized work, not a
+          // failover transition, so the endpoint fallback still owns the budget's one hop.
+          destinationRebased = true;
+        }
+        await sleepWithAbort(retryBackoffDelayMs(attempt, {
+          baseDelayMs: RESET_RETRY_BASE_MS,
+          maxDelayMs: RESET_RETRY_MAX_MS,
+        }), ctx.abortSignal);
+      } finally { permit?.release(); }
+    } finally {
+      releaseProviderRequestSlot(slot);
     }
   }
   throw lastError ?? new Error("Kiro fetch failed");
@@ -217,7 +266,7 @@ async function inspectEndpointHttpFailure(
   return { response: rebuilt, fallback: ENDPOINT_ERROR_MARKERS.some(marker => text.includes(marker)) };
 }
 
-async function normalizeFinalKiroHttpError(res: Response, signal?: AbortSignal): Promise<Response> {
+export async function normalizeFinalKiroHttpError(res: Response, signal?: AbortSignal): Promise<Response> {
   return normalizeUpstreamHttpErrorResponse(res, {
     signal,
     formatMessage: payloadText => safeKiroHttpErrorMessage(res.status, res.headers, payloadText),
@@ -248,32 +297,47 @@ async function inspectKiroThrottle(
   const delayMs = retryAfter === "0" ? 0 : parseRetryAfterMs(retryAfter) ?? 2_000;
   return {
     response: rebuilt,
-    transient: failure.retryable && failure.code === "rate_limit_exceeded",
+    // A spent monthly or overage allowance can arrive as a 429 the generic classifier calls a rate
+    // limit; replaying it on the same account cannot succeed.
+    transient: failure.retryable && failure.code === "rate_limit_exceeded"
+      && classifyKiroRefusal(response.status, payloadText).kind === "rate",
     delayMs,
   };
 }
 
 async function fetchKiroAttempt(
   request: AdapterRequest,
-  ctx: AdapterFetchContext,
+  ctx: KiroFetchContext,
   timeoutMs: number,
   notePhysicalSend: (reset: boolean) => void,
 ): Promise<Response> {
-  const legacy = legacyUrl(request.url);
+  const plannedUrl = request.url;
   let response: Response;
   try {
-    response = await fetchWithResetRecovery(request, request.url, ctx, timeoutMs, notePhysicalSend);
+    response = await fetchWithResetRecovery(request, plannedUrl, ctx, timeoutMs, notePhysicalSend);
   } catch (error) {
-    if (!legacy || !endpointConnectFailure(error)) throw error;
-    return fetchWithResetRecovery(request, legacy, ctx, timeoutMs, notePhysicalSend);
+    // The legacy host must mirror the CURRENT destination: a reset rebuild retargets the
+    // request, and falling back to the original region would send its new credentials there.
+    const currentLegacy = legacyUrl(request.url);
+    if (!currentLegacy || !endpointConnectFailure(error)) throw error;
+    return fetchWithResetRecovery(request, currentLegacy, ctx, timeoutMs, notePhysicalSend);
   }
 
-  if (legacy && !response.ok) {
+  if (!response.ok && (response.status === 502 || response.status === 503 || response.status === 504)) {
+    const baseUrl = response.url || request.url || plannedUrl;
+    const alternate = ctx.allowGatewayRotation === false ? undefined : legacyUrl(baseUrl);
+    if (alternate) {
+      cancelResponseBodyBestEffort(response);
+      return fetchWithResetRecovery(request, alternate, ctx, timeoutMs, notePhysicalSend);
+    }
+  }
+  const currentLegacy = legacyUrl(request.url);
+  if (currentLegacy && !response.ok) {
     const inspected = await inspectEndpointHttpFailure(response, ctx.abortSignal);
     response = inspected.response;
     if (inspected.fallback) {
       cancelResponseBodyBestEffort(response);
-      response = await fetchWithResetRecovery(request, legacy, ctx, timeoutMs, notePhysicalSend);
+      response = await fetchWithResetRecovery(request, currentLegacy, ctx, timeoutMs, notePhysicalSend);
     }
   }
   return response;
@@ -284,7 +348,7 @@ async function fetchKiroAttempt(
  * throttle recovery. The shared probe starts only after a 429, so healthy parallel traffic remains
  * parallel while a throttled account cannot burn every caller's independent retry budget (#532).
  */
-export async function fetchKiroWithRetry(request: AdapterRequest, ctx: AdapterFetchContext = {}): Promise<Response> {
+export async function fetchKiroWithRetry(request: AdapterRequest, ctx: KiroFetchContext = {}): Promise<Response> {
   const timeoutMs = ctx.timeoutMs ?? 200_000;
   let probeToken: symbol | undefined;
   // One ordinal sequence for the whole call, across the throttle loop, the endpoint fallback
@@ -307,6 +371,18 @@ export async function fetchKiroWithRetry(request: AdapterRequest, ctx: AdapterFe
 
       const response = await fetchKiroAttempt(request, ctx, timeoutMs, notePhysicalSend);
       const throttle = await inspectKiroThrottle(response, ctx.abortSignal);
+      if (throttle && ctx.kiroPreferAccountFailover) {
+        releaseKiroThrottleProbe(probeToken);
+        probeToken = undefined;
+        // Waited out here, not through the process-wide gate: siblings serving other accounts
+        // must not queue behind one account's burst.
+        if (throttle.transient && attempt === 0 && throttle.delayMs <= POOLED_SAME_ACCOUNT_RETRY_MAX_MS) {
+          cancelResponseBodyBestEffort(throttle.response);
+          await sleepWithAbort(throttle.delayMs, ctx.abortSignal);
+          continue;
+        }
+        return throttle.response;
+      }
       if (!throttle || !throttle.transient) {
         releaseKiroThrottleProbe(probeToken);
         const finalResponse = throttle?.response ?? response;
@@ -334,6 +410,10 @@ export async function fetchKiroWithRetry(request: AdapterRequest, ctx: AdapterFe
     throw new Error("Kiro throttle retry loop exhausted without a response");
   } catch (error) {
     releaseKiroThrottleProbe(probeToken);
+    if (ctx.abortSignal?.aborted) throw abortError(ctx.abortSignal);
+    if (error instanceof Error && error.name === "TimeoutError") {
+      return new Response("Kiro upstream gateway timeout", { status: 504 });
+    }
     throw error;
   }
 }

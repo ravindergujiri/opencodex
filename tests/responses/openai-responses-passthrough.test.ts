@@ -1,4 +1,4 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { Buffer } from "node:buffer";
 import { createOpenAIChatAdapter } from "../../src/adapters/openai-chat";
 import { createResponsesPassthroughAdapter as createResponsesPassthroughAdapterProduction } from "../../src/adapters/openai-responses";
@@ -22,8 +22,16 @@ import {
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
 import type { AdapterEvent, OcxConfig } from "../../src/types";
 import { withTestTranslatorBudget } from "../helpers/translator-budget";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { buildKeyAuthUrl } from "../helpers/passthrough-key-url";
 import { restoreRoutedNamespaceCalls } from "../../src/responses/namespace-tool-compat";
 import { restoreRoutedCustomCalls } from "../../src/responses/custom-tool-compat";
+
+// A case that calls handleResponses directly never takes the writer lease startServer takes, so
+// its dispatch is refused. Dropped in teardown so a throwing case cannot leave the lease behind.
+let releaseSpendHome: (() => void) | undefined;
+const takeSpendHome = (): void => { releaseSpendHome ??= acquireOwnedSpendHome(); };
+afterEach(() => { releaseSpendHome?.(); releaseSpendHome = undefined; });
 
 const createResponsesPassthroughAdapter = (...args: Parameters<typeof createResponsesPassthroughAdapterProduction>) =>
   withTestTranslatorBudget(createResponsesPassthroughAdapterProduction(...args));
@@ -148,7 +156,7 @@ describe("Responses request and compaction byte accounting", () => {
       expect(await iterator.next()).toEqual({ done: false, value: { type: "heartbeat" } });
       await expect(iterator.next()).rejects.toMatchObject({ code: "translation_buffer_limit" });
       expect(cancelled).toBe(true);
-      expect(budget.snapshot()).toMatchObject({ currentBytes: fragment.length, overflows: 1 });
+      expect(budget.snapshot()).toMatchObject({ currentBytes: 0, overflows: 1 });
     } finally { await iterator.return(undefined); budget.dispose(); }
     expect(budget.snapshot().currentBytes).toBe(0);
   });
@@ -192,7 +200,7 @@ describe("Responses request and compaction byte accounting", () => {
   });
 
   test.each(["response.failed", "response.incomplete", "consumer return"])(
-    "%s leaves collector cleanup with the owning budget and cancels upstream", async ending => {
+    "%s releases partial collectors and cancels upstream", async ending => {
       const partial = "中\ud800";
       const endingPayload = ending === "response.failed"
         ? { type: ending, response: { error: { message: "stopped" } } }
@@ -216,7 +224,7 @@ describe("Responses request and compaction byte accounting", () => {
           await iterator.return(undefined);
         }
         expect(cancelled).toBe(true);
-        expect(budget.snapshot().currentBytes).toBe(encoder.encode(partial).byteLength);
+        expect(budget.snapshot().currentBytes).toBe(0);
       } finally { await iterator.return(undefined); budget.dispose(); }
       expect(budget.snapshot().currentBytes).toBe(0);
     },
@@ -544,13 +552,13 @@ test("noncanonical Responses preserves provider-owned safety-buffering hints", a
         adapter: "openai-responses",
         baseUrl: "https://fixture.test/v1",
         authMode: "key" as const,
-        apiKey: "fixture-key",
+        apiKey: "fixture-key", models: ["model", "provider-model"],
       },
       {
         adapter: "openai-responses",
         baseUrl: "https://fixture.test/v1",
         authMode: "forward" as const,
-        headers: { authorization: "Bearer provider-static" },
+        headers: { authorization: "Bearer provider-static" }, models: ["model", "provider-model"],
       },
     ]) {
       const config = {
@@ -559,6 +567,7 @@ test("noncanonical Responses preserves provider-owned safety-buffering hints", a
         dropCodexSafetyBuffering: true,
         providers: { fixture: providerConfig },
       } as OcxConfig;
+      takeSpendHome();
       const response = await handleResponses(new Request("http://localhost/v1/responses", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -566,7 +575,7 @@ test("noncanonical Responses preserves provider-owned safety-buffering hints", a
       }), config, { model: "", provider: "" });
 
       expect(response.headers.get("x-codex-safety-buffering-enabled")).toBe("provider-owned");
-      expect(response.headers.get("x-codex-safety-buffering-faster-model")).toBe("provider-model");
+      expect(response.headers.get("x-codex-safety-buffering-faster-model")).toBe("provider-model"); // a configured model of this provider
       expect(await response.text()).toBe(upstream);
     }
   } finally {
@@ -691,23 +700,6 @@ test("passthrough serialized-body observation releases after the request settles
   expect(budget.snapshot().currentBytes).toBe(0);
   budget.dispose();
 });
-
-function buildKeyAuthUrl(baseUrl: string, responsesPath?: string): string {
-  const adapter = createResponsesPassthroughAdapter({
-    adapter: "openai-responses",
-    baseUrl,
-    authMode: "key" as const,
-    apiKey: "sk-test",
-    ...(responsesPath === undefined ? {} : { responsesPath }),
-  });
-  return adapter.buildRequest({
-    modelId: "test-model",
-    context: { messages: [] },
-    stream: true,
-    options: {},
-    _rawBody: { model: "test-model", input: "ping" },
-  }, { headers: new Headers() }).url;
-}
 
 describe("OpenAI Responses key-auth URL construction", () => {
   test("BUG-R289 preserves legacy /v1/responses URL when responsesPath is absent", () => {
@@ -1587,7 +1579,8 @@ describe("OpenAI Responses passthrough sanitization", () => {
 
     for (const lite of [false, true]) {
       const body = build(lite);
-      const tools = lite ? body.input[0]?.tools : body.tools;
+      const tools = body.tools;
+      if (lite) expect(body.input).toEqual([]);
       expect(tools?.map(tool => tool.name)).toEqual([
         "mcp__codex_app__safe_union",
         "mcp__codex_app__plain",
@@ -2008,14 +2001,14 @@ describe("OpenAI Responses passthrough sanitization", () => {
     // recorded a legacy web_search_call replays that stored item every turn. DeepSeek's
     // parser rejects an action without `queries` (#930) and Console Go rejects one
     // without `query` (#3071) — so upgrading alone would leave those threads broken.
-    const adapter = createResponsesPassthroughAdapter(provider);
+    const adapter = createResponsesPassthroughAdapter({ ...provider, authMode: "key", apiKey: "fixture-key", baseUrl: "https://api.openai.com/v1" });
     const request = adapter.buildRequest({
       modelId: "provider-model",
       context: { messages: [] },
       stream: true,
       options: {},
       _rawBody: {
-        model: "provider-model",
+        model: "provider-model", tools: [{ type: "web_search" }],
         input: [
           { type: "web_search_call", id: "ws_legacy", status: "completed", action: { type: "search", query: "legacy" } },
           { type: "web_search_call", id: "ws_batch", status: "completed", action: { type: "search", queries: ["a", "b"] } },
@@ -2038,14 +2031,14 @@ describe("OpenAI Responses passthrough sanitization", () => {
     // strings. Copying a non-string first member would satisfy the presence check and
     // still fail the Console Go validator this repair exists to satisfy — a repair that
     // reports success and produces an invalid shape is worse than no repair.
-    const adapter = createResponsesPassthroughAdapter(provider);
+    const adapter = createResponsesPassthroughAdapter({ ...provider, authMode: "key", apiKey: "fixture-key", baseUrl: "https://api.openai.com/v1" });
     const request = adapter.buildRequest({
       modelId: "provider-model",
       context: { messages: [] },
       stream: true,
       options: {},
       _rawBody: {
-        model: "provider-model",
+        model: "provider-model", tools: [{ type: "web_search" }],
         input: [
           { type: "web_search_call", id: "ws_num", status: "completed", action: { type: "search", queries: [42] } },
           { type: "web_search_call", id: "ws_obj", status: "completed", action: { type: "search", queries: [{ q: "x" }] } },
@@ -2064,14 +2057,14 @@ describe("OpenAI Responses passthrough sanitization", () => {
   });
 
   test("repairs a partly-malformed or already-queried empty action (#3071)", () => {
-    const adapter = createResponsesPassthroughAdapter(provider);
+    const adapter = createResponsesPassthroughAdapter({ ...provider, authMode: "key", apiKey: "fixture-key", baseUrl: "https://api.openai.com/v1" });
     const request = adapter.buildRequest({
       modelId: "provider-model",
       context: { messages: [] },
       stream: true,
       options: {},
       _rawBody: {
-        model: "provider-model",
+        model: "provider-model", tools: [{ type: "web_search" }],
         input: [
           { type: "web_search_call", id: "ws_mixed", status: "completed", action: { type: "search", queries: ["a", 42] } },
           { type: "web_search_call", id: "ws_qempty", status: "completed", action: { type: "search", query: "legacy", queries: [] } },
@@ -2104,23 +2097,23 @@ describe("OpenAI Responses passthrough sanitization", () => {
       { item: { type: "agent_message", id: "msg_wrong-dialect", content: [{ type: "output_text", text: "routed reply" }] }, expectedId: undefined },
       { item: { type: "agent_message", id: "amsg_1", content: [{ type: "output_text", text: "routed reply" }] }, expectedId: "amsg_1" },
     ];
-    const input = cases.map(({ item }) => item);
+    const input = cases.map(({ item }) => item), savedInput = structuredClone(input);
     const request = adapter.buildRequest({
       modelId: "gpt-5.5",
       context: { messages: [] },
       stream: true,
       options: {},
-      _rawBody: { model: "gpt-5.5", input },
+      _rawBody: { model: "gpt-5.5", tools: [{ type: "web_search" }], input },
     }, { headers: new Headers({ authorization: "Bearer token" }) });
     const body = JSON.parse(request.body) as { input: Record<string, unknown>[] };
-
     cases.forEach(({ expectedId }, index) => {
       if (expectedId === undefined) expect(body.input[index]).not.toHaveProperty("id");
       else expect(body.input[index].id).toBe(expectedId);
     });
     expect(body.input[5]).toEqual(input[5]);
+    for (const index of [8, 9]) expect(body.input[index]).toMatchObject({ type: "web_search_call", status: "completed" });
+    expect(input).toEqual(savedInput);
   });
-
   test("strips all item ids when store is false and preserves them otherwise", () => {
     const adapter = createResponsesPassthroughAdapter(provider);
     const input = [
@@ -2486,8 +2479,8 @@ describe("OpenAI Responses passthrough sanitization", () => {
       tool_choice: Record<string, unknown>;
     };
 
-    expect(body.tools).toBeUndefined();
-    expect(body.input[0]?.tools).toEqual([{ type: "web_search" }]);
+    expect(body.tools).toEqual([{ type: "web_search" }]);
+    expect(body.input).toEqual([]);
     expect(body.tool_choice).toEqual({ type: "web_search" });
   });
 
@@ -2649,10 +2642,7 @@ describe("OpenAI Responses passthrough sanitization", () => {
             tools: [{ type: "function", name: "read", defer_loading: true, parameters: {} }],
           },
         ],
-        input: [{
-          type: "additional_tools",
-          tools: [{ type: "function", name: "loose", defer_loading: true, parameters: {} }],
-        }],
+        input: [{ type: "additional_tools", tools: [{ type: "function", name: "loose", defer_loading: true, parameters: {} }] }],
       },
     }, { headers: new Headers() });
     const body = JSON.parse(request.body) as {
@@ -2663,7 +2653,9 @@ describe("OpenAI Responses passthrough sanitization", () => {
     expect(body.tools[0]).toEqual({ type: "web_search" });
     expect(body.tools[1]).toMatchObject({ type: "function", name: "workspace__read" });
     expect(body.tools[1]).not.toHaveProperty("defer_loading");
-    expect(body.input[0].tools[0]).not.toHaveProperty("defer_loading");
+    expect(body.tools[2]).toMatchObject({ type: "function", name: "loose" });
+    expect(body.tools[2]).not.toHaveProperty("defer_loading");
+    expect(body.input).toEqual([]);
   });
 
   test("preserves prompt_cache_key in the raw Responses passthrough body", () => {
@@ -2919,7 +2911,7 @@ describe("OpenAI Responses passthrough sanitization", () => {
     }]);
   });
 
-  test("external task parsing preserves the existing raw passthrough repair", () => {
+  test("raw passthrough emits external task input as the same user turn the parser does (#6764)", () => {
     const adapter = createResponsesPassthroughAdapter({
       adapter: "openai-responses", baseUrl: "https://api.x.ai/v1", authMode: "key" as const, apiKey: "xai-test",
     });
@@ -2933,7 +2925,7 @@ describe("OpenAI Responses passthrough sanitization", () => {
     expect(raw).toEqual(original);
     const body = JSON.parse(adapter.buildRequest(parsed, meta).body) as { input: unknown[] };
     expect(body.input).toEqual([{ type: "message", role: "user", content: [
-      { type: "input_text", text: "[tool output for unknown call]\nexternal input" },
+      { type: "input_text", text: "external input" },
     ] }]);
   });
 
@@ -4283,6 +4275,7 @@ describe("routed namespace and custom-tool identity", () => {
     });
 
     try {
+      takeSpendHome();
       const jsonResponse = await handleResponses(new Request("http://localhost/v1/responses", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -4303,6 +4296,7 @@ describe("routed namespace and custom-tool identity", () => {
         arguments: "{}",
       });
 
+      takeSpendHome();
       const sseResponse = await handleResponses(new Request("http://localhost/v1/responses", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -4367,6 +4361,7 @@ describe("routed namespace and custom-tool identity", () => {
     }) as typeof fetch;
 
     try {
+      takeSpendHome();
       const response = await handleResponses(new Request("http://localhost/v1/responses", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -4713,11 +4708,15 @@ describe("raw usage passthrough on the forward path (#41980 parity, #37138 adjac
     stream,
     input: [{ role: "user", content: [{ type: "input_text", text: "hi" }] }],
   });
-  const call = (stream: boolean) => handleResponses(new Request("http://localhost/v1/responses", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: requestBody(stream),
-  }), config, { model: "", provider: "" });
+  // Inside the arrow: taken beside it, at collection time, the first teardown drops it for good.
+  const call = (stream: boolean) => {
+    takeSpendHome();
+    return handleResponses(new Request("http://localhost/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: requestBody(stream),
+    }), config, { model: "", provider: "" });
+  };
 
   test("streamed response.completed with usage extras reaches the client byte-identical", async () => {
     const savedFetch = globalThis.fetch;
@@ -4794,6 +4793,7 @@ test("canonical Responses hint suppression is opt-in at the request boundary", a
       const config = { port: 0, dropCodexSafetyBuffering, providers: { openai: {
         ...provider, codexAccountMode: "direct", upstreamWebsocket: false,
       } } } as OcxConfig;
+      takeSpendHome();
       const response = await handleResponses(new Request("http://localhost/v1/responses", {
         method: "POST", headers: { "content-type": "application/json", authorization: "Bearer fixture-forward-token" },
         body: JSON.stringify({ model: "openai/gpt-5.6-sol", input: "ping", stream: true }),

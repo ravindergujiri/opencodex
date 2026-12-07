@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { bindStoredCodexPoolRoutingForTests, registerCodexPoolRowForTests } from "../helpers/codex-pool-routing";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +8,8 @@ import {
   availableAccountGatedNativeModels,
   cachedAvailableAccountGatedNativeModels,
   cachedDeniedCodexAccountIdsForModel,
+  daybreakGrantStillCurrent,
+  resolveCredentialDaybreakModel,
   codexModelEntitlementStateForAccount,
   composeGatedClientVersionFloorForTests,
   compareClientVersionsForTests,
@@ -30,6 +33,7 @@ import {
   forceRefreshMainAccountToken,
   MAIN_CODEX_ACCOUNT_ID,
 } from "../../src/codex/main-account";
+import { advanceCodexCredentialMutationEpoch } from "../../src/codex/credential-mutation-epoch";
 import {
   readCodexAccountRecord,
   saveCodexAccountCredential,
@@ -50,7 +54,7 @@ const ASTRA = "gpt-6-astra";
 
 function credential(accountId: string): CodexModelEntitlementCredentialSnapshot {
   return {
-    accountId,
+    accountId: registerCodexPoolRowForTests(accountId),
     accessToken: `token-${accountId}`,
     chatgptAccountId: `chatgpt-${accountId}`,
     credentialIdentity: `test:${accountId}`,
@@ -80,7 +84,7 @@ function deferred<T = void>(): {
   return { promise, resolve };
 }
 
-beforeEach(() => resetCodexModelEntitlementCacheForTests());
+beforeEach(() => { resetCodexModelEntitlementCacheForTests(); bindStoredCodexPoolRoutingForTests(); });
 
 describe("Codex account model entitlements", () => {
   test("keeps parsed-empty distinct from refresh failures end to end", async () => {
@@ -490,6 +494,7 @@ describe("ensureCodexEntitlementFreshness", () => {
     mkdirSync(codexHome, { recursive: true });
     process.env.OPENCODEX_HOME = join(root, "opencodex");
     process.env.CODEX_HOME = codexHome;
+    bindStoredCodexPoolRoutingForTests();
   });
 
   afterEach(() => {
@@ -551,6 +556,43 @@ describe("ensureCodexEntitlementFreshness", () => {
       credentialIdentity: `main:${parsed.tokens.account_id}`,
     };
   };
+
+  test.each(["exact", "catalog"])("late %s main roster cannot displace the new bearer in the same workspace", async kind => {
+    const workspace = "fixture-main", alias = "gpt-daybreak-blue-latest", model = "gpt-6-sol", version = "0.160.0";
+    const stored = { accountId: MAIN_CODEX_ACCOUNT_ID, credentialIdentity: `main:${workspace}` };
+    const install = (access: string) => writeFileSync(join(codexHome, "auth.json"),
+      JSON.stringify({ tokens: { account_id: workspace, access_token: access } }));
+    const headers = (access: string) => new Headers({ authorization: "Bearer " + access, "chatgpt-account-id": workspace });
+    const roster = () => Response.json({ models: [alias, model].map(slug => ({
+      slug, visibility: "list", supported_in_api: true, available_access_programs: { cyber: ["daybreak_blue"] },
+    })) });
+    install("token-A");
+    const started = deferred(), older = deferred<Response>();
+    let fetches = 0;
+    const fetcher = (async (_url: URL, init?: RequestInit) => {
+      fetches++;
+      if (new Headers(init?.headers).get("authorization") === "Bearer token-A") {
+        started.resolve(); return await older.promise;
+      }
+      return roster();
+    }) as typeof fetch;
+    const opts = { stored, fetcher, clientVersion: version };
+    const old = kind === "exact"
+      ? resolveCredentialDaybreakModel(headers("token-A"), model, opts).then(() => true, () => false)
+      : resolveCodexModelEntitlements({}, { ...opts, credentials: [{ ...stored, accessToken: "token-A", chatgptAccountId: workspace }] })
+        .then(snapshot => snapshot.confirmedAccountIds.has(MAIN_CODEX_ACCOUNT_ID));
+    try {
+      await started.promise;
+      install("token-B");
+      if (kind === "exact") advanceCodexCredentialMutationEpoch(); // An external file replacement need not signal this process.
+      expect(await resolveCredentialDaybreakModel(headers("token-B"), model, opts)).toBe(model);
+      older.resolve(roster());
+      expect(await old).toBeFalse();
+      expect(daybreakGrantStillCurrent(headers("token-B"), model, stored, Date.now(), version)).toBeTrue();
+      expect(daybreakGrantStillCurrent(headers("token-A"), model, stored, Date.now(), version)).toBeFalse();
+      expect(fetches).toBe(2);
+    } finally { older.resolve(roster()); await old; }
+  });
 
   test("reports an expired roster during outer-flight credential acquisition", async () => {
     const accountId = "pool-outer-flight";
@@ -1588,7 +1630,7 @@ describe("entitlement client version (#2886)", () => {
     let fetches = 0;
     const backend = (async () => { fetches += 1; return roster(SOL); }) as typeof fetch;
     const credentials = [{
-      accountId: "pool-miss-budget",
+      accountId: registerCodexPoolRowForTests("pool-miss-budget"),
       accessToken: "tok-miss",
       chatgptAccountId: "acct-miss",
       credentialIdentity: "pool:1:acct-miss",
@@ -1660,10 +1702,9 @@ describe("entitlement client version (#2886)", () => {
   });
 
   test("ungating the 5.6 family empties the derivation without lowering the floor", () => {
-    // The trio carried the only snapshot rows the derivation could see: each records 0.142.2,
-    // and gpt-daybreak-blue-latest has no row at all. Ungating them therefore empties
-    // deriveGatedClientVersionFloor, which falls to the 0.142.2 fallback -- BELOW the measured
-    // minimum. The composed floor survives only because the measurement wins that comparison.
+    // Once the trio is ungated, the only gated row left is gpt-daybreak-blue-latest, whose
+    // shipped row (re-pinned 2026-09-23) records 0.142.2 -- BELOW the measured minimum. The
+    // composed floor survives only because the measurement wins that comparison.
     //
     // Without this test the failure mode is silent: the floor would quietly drop to 0.142.2,
     // upstream would answer without gpt-5.6 again, and #3442 would be undone by a change that
@@ -1671,7 +1712,7 @@ describe("entitlement client version (#2886)", () => {
     const rows = (upstreamModelsSnapshot as { models?: Array<Record<string, unknown>> }).models ?? [];
     const afterUngating = new Set([DAYBREAK]);
 
-    expect(deriveGatedClientVersionFloor(rows, afterUngating)).toBeNull();
+    expect(deriveGatedClientVersionFloor(rows, afterUngating)).toBe("0.142.2");
     expect(composeGatedClientVersionFloorForTests(rows, afterUngating)).toBe("0.144.0");
     // And the shipped constant agrees, so this is the live state and not a synthetic one.
     expect(GATED_MODEL_CLIENT_VERSION_FLOOR).toBe("0.144.0");

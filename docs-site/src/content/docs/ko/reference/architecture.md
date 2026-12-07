@@ -68,6 +68,15 @@ HTTP 경계는 `server/index/serve-options.ts`가 맡고, Responses 데이터 �
 7. `bridge/sse.ts` / `bridge/response-json.ts`가 Responses SSE 또는 JSON을 만듭니다. `server/request-log.ts`와 `usage/`는 응답을
    건드리지 않은 채 종료 상태, 지연 시간, 프로바이더/모델, 최선 추정 토큰 사용량을 기록합니다.
 
+요청 전 입력량 추정은 라우팅된 어댑터가 실제로 보내는 내용을 따릅니다. `openai-chat` 모델이
+명시적 `preserveReasoningContentModels` 목록 또는 미설정 시 DeepSeek Flash/Pro 감지에 따른
+유효 thinking 보존 정책에서 제외되면 어댑터가 이전 assistant thinking을 보내지 않으므로
+추정에서도 뺍니다. 그래서 보내지도 않는 기록 때문에 로컬 컨텍스트 한도에서 잘못 거부되는 일이
+없습니다. reasoning을 보존하는 모델과 다른 어댑터는 이전 thinking을
+실제로 보내므로 계속 계산에 넣습니다.
+
+문자 기반 토큰 추정은 기본 평면의 중국어·한국어뿐 아니라 𠀀 같은 보조 평면의 한자에도 기존 CJK 가중치를 적용합니다. 보조 평면 한자의 서로게이트 쌍은 이 묶음에 UTF-16 코드 유닛 두 개로 계산합니다. 여전히 근사치이며, 모델별 비율·컨텍스트 창 상한·프로바이더가 보고한 실제 사용량은 바꾸지 않습니다.
+
 ## 파서
 
 `responses/parser.ts`는 들어오는 요청을 `responses/schema.ts`(Zod)로 검증한 다음
@@ -124,7 +133,7 @@ Responses 항목 타입으로 구분됩니다 — 따라서 MCP 네임스페이�
 엔드포인트가 업그레이드를 받아들이고 WebSocket 브리지를 사용합니다.
 
 이 클라이언트 설정과 별개로, 루트 `stream: true`인 canonical ChatGPT forward 요청은
-stable Bun 1.4.0 이상에서 Codex 업스트림 WebSocket을 사용할 수 있습니다. 번들 Bun 1.3.14,
+stable Bun 1.4.0 이상에서 Codex 업스트림 WebSocket을 사용할 수 있습니다. 현재 패키지에는 Bun **1.4.4**가 포함됩니다. Bun 1.3.14 같은 이전 번들,
 prerelease, 또는 검증할 수 없는 런타임 identity는 HTTP/SSE를 사용합니다. 성공한 업스트림 WS
 응답은 같은 downstream SSE 계약을 유지하며, 원시 JSON WebSocket 프레임과 downstream SSE
 envelope를 각각 4 MiB로 제한하고 8 MiB producer queue 상한이 있는 bounded eager single-reader
@@ -151,7 +160,7 @@ Codex 컨텍스트 compaction은 라우팅된 모델에서도 동작합니다. `
   자체 캐시와 일치), fetch가 실패하면 stale-fallback을 제공합니다.
 - `codex/catalog.ts` facade가 내보내는 `codex/catalog/sync.ts`는 라우팅된 모델을 네임스페이스
   항목으로 Codex의 카탈로그에 병합하고, 추천
-  [서브에이전트 모델](/ko/guides/codex-integration/#the-subagent-picker)을 먼저 랭크하며,
+  [서브에이전트 모델](/ko/guides/codex-integration/#서브에이전트-선택기)을 먼저 랭크하며,
   `disabledModels`를 필터링하고, 일회성 백업으로부터 원본 카탈로그를 완전히 복원할 수 있습니다.
 
 ## Reasoning effort

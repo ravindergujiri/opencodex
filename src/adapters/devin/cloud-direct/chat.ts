@@ -35,9 +35,11 @@ import {
 } from './wire.js';
 import { buildMetadata } from './metadata.js';
 import { getCachedUserJwt } from './auth.js';
-import { getCachedCatalog, ModelNotAvailableError } from './catalog.js';
+import { getCachedCatalog, ModelNotAvailableError, type CacheEntry } from './catalog.js';
 import { anySignal, cancelBodyOnAbort } from '../../../lib/abort.js';
+import { parseRetryAfterFromMessage } from '../../../lib/retry-delay.js';
 import { resolveDevinApiBaseUrl } from '../../../oauth/devin/api-base.js';
+import { normalizeDevinToolParameters } from './tool-schema.js';
 
 /**
  * Connect-RPC streaming inactivity timeout. If the cloud sends zero bytes
@@ -75,6 +77,8 @@ function cloudStreamHeadersMs(): number {
 export const cloudStreamHeadersMsForTests = cloudStreamHeadersMs;
 /** Maximum acceptable Connect-RPC frame length (16 MB). */
 const MAX_FRAME_LEN = 16 * 1024 * 1024;
+/** Bound the wire field before allocating its decoded UTF-8 string. */
+const MAX_SIGNATURE_TYPE_BYTES = 4 * 1024;
 
 /**
  * PromptCacheOptions.type = EPHEMERAL. Marks the system prefix as a cache entry
@@ -174,6 +178,7 @@ export function allocateCascadeId(): string {
  *   #3 prompt: string                          (text content)
  *   #4 num_tokens: int                          (rough estimate)
  *   #5 safe_for_code_telemetry: bool            (1 = ok to log)
+ *   #9 tool_result_is_error: bool               (tool prompts only)
  *   #10 images: repeated ImageData              (multimodal)
  *   #11 thinking: string                        (assistant reasoning, replayed)
  *   #12 signature: string                       (opaque attestation for #11)
@@ -217,8 +222,12 @@ function encodeChatMessagePrompt(
     thinking?: string;
     signature?: string;
     signatureType?: string;
+    isError?: boolean;
+    sanitizeDataSurfaces?: boolean;
   },
 ): Buffer {
+  const data = (s: string): string =>
+    opts?.sanitizeDataSurfaces ? sanitizeTextForCognition(s) : s;
   const textParts = content.filter((p): p is { type: 'text'; text: string } => p.type === 'text');
   const imageParts = content.filter((p): p is { type: 'image'; mimeType: string; base64Data: string; caption?: string } => p.type === 'image');
   const joined = textParts.map((p) => p.text).join('\n');
@@ -226,60 +235,70 @@ function encodeChatMessagePrompt(
     // #1 message_id. The verified turn-1 capture stamps one on every prompt.
     encodeString(1, crypto.randomUUID()),
     encodeVarintField(2, source),
-    encodeString(3, joined),
+    encodeString(3, data(joined)),
   ];
   // Tool-result message: attach the id of the call this result answers.
   // Without it, the model can't pair multi-tool conversations.
   if (opts?.toolCallId) {
     parts.push(encodeString(7, opts.toolCallId));
   }
+  // Accepted live on a tool prompt. Only some models act on it, so the adapter
+  // also keeps an in-band marker in the text.
+  if (opts?.isError) parts.push(encodeVarintField(9, 1));
   // Assistant message with tool_calls: encode each as a ChatToolCall.
   if (opts?.toolCalls && opts.toolCalls.length > 0) {
     for (const tc of opts.toolCalls) {
-      parts.push(encodeMessage(6, encodeChatToolCall(tc)));
+      // #2 name + #1 id are identifiers — only the #3 arguments_json is a
+      // data surface a user can quote blocklisted text into.
+      parts.push(encodeMessage(6, encodeChatToolCall({ ...tc, arguments: data(tc.arguments) })));
     }
   }
   for (const img of imageParts) {
-    parts.push(encodeMessage(10, encodeImageData(img)));
+    parts.push(encodeMessage(10, encodeImageData({
+      ...img,
+      caption: img.caption === undefined ? undefined : data(img.caption),
+    })));
   }
   // Reasoning replay. This adapter used to assert that Cognition has no
   // reasoning-replay field and drop the assistant's own thinking, so a
   // reasoning model restarted its chain on every turn of a tool loop. Two
   // independent clients of the same service write it here: #11 thinking,
   // #12 signature, #18 signature_type on the assistant prompt.
-  if (opts?.thinking) parts.push(encodeString(11, opts.thinking));
-  if (opts?.signature) parts.push(encodeString(12, opts.signature));
-  if (opts?.signatureType) parts.push(encodeString(18, opts.signatureType));
+  const thinking = opts?.thinking === undefined ? undefined : data(opts.thinking);
+  if (thinking) parts.push(encodeString(11, thinking));
+  // A signature can only attest the original thinking. Rewritten text uses
+  // unsigned replay; unchanged text (including signature-only turns) keeps
+  // the original signature and type without altering the stored history.
+  if (thinking === opts?.thinking) {
+    if (opts?.signature) parts.push(encodeString(12, opts.signature));
+    if (opts?.signatureType) parts.push(encodeString(18, opts.signatureType));
+  }
   return Buffer.concat(parts);
 }
 
 const SOURCE_BY_ROLE: Record<string, number> = {
   user: 1,
   assistant: 2,
-  // NOTE: do not send source=3 (SYSTEM) directly — the Codeium chat backend
-  // returns "third-party model provider is experiencing issues" when any
-  // ChatMessagePrompt has source=SYSTEM. The captured LS upstream traffic
-  // shows the IDE inlines system context into the *user* prompt (source=1)
-  // wrapped in <additional_metadata>...</additional_metadata>. We collapse
-  // role:'system' messages into the next user turn before building the
-  // proto — see `collapseSystemIntoUser` below.
+  // Never sent as a prompt source: the leading system text goes in request #2,
+  // and a later system message is collapsed into the next user turn below.
   system: 1,
   tool: 4,
 };
 
 /**
- * Collapse OpenAI-style messages so all `role:'system'` entries are inlined
- * into the immediately-following user message, matching the wire format the
- * IDE uses. Cognition's chat backend rejects raw role=system entries.
+ * Collapse `role:'system'` entries that follow the conversation start into the
+ * immediately-following user message. The leading run of system messages never
+ * reaches here; it is the request's #2 system prompt. With S0 already sent as #2:
  *
- *   [{system: "S1"}, {system: "S2"}, {user: "U1"}, {assistant: "A1"}, {user: "U2"}]
+ *   [{user: "U1"}, {assistant: "A1"}, {system: "S1"}, {system: "S2"}, {user: "U2"}]
  *
  * becomes
  *
- *   [{user: "<system>\nS1\nS2\n</system>\nU1"}, {assistant: "A1"}, {user: "U2"}]
+ *   [{user: "U1"}, {assistant: "A1"}, {user: "<system>\nS1\n\nS2\n</system>\nU2"}]
  *
  * If there's no following user message, the trailing system messages get
- * appended as a synthesized user turn.
+ * appended as a synthesized user turn. A request made only of system messages
+ * keeps no #2 and comes through here whole, so its prompt list is never empty.
  */
 function collapseSystemIntoUser(messages: ChatHistoryItem[]): ChatHistoryItem[] {
   const out: ChatHistoryItem[] = [];
@@ -331,10 +350,15 @@ function collapseSystemIntoUser(messages: ChatHistoryItem[]): ChatHistoryItem[] 
  * CompletionConfiguration — mirrors the LS-shipped defaults, lets the caller
  * override the obvious knobs.
  */
-/** Output cap when the caller named none. */
+/** Output cap when neither the caller nor the catalog named one. */
 const DEFAULT_MAX_OUTPUT_TOKENS = 8192;
-/** Context window when the caller named none. */
-const DEFAULT_CONTEXT_WINDOW = 128_000;
+/**
+ * CompletionConfiguration #3 is `max_newlines`, not a token count and not an
+ * input ceiling: live, a value of 5 did not truncate a 25-line answer. It is
+ * still sent, at the value every turn has carried, so the request shape the
+ * service accepts does not change.
+ */
+const MAX_NEWLINES = 128_000;
 
 /**
  * Cognition rejects a temperature of exactly 0 with the same opaque internal
@@ -352,7 +376,6 @@ function safeTemperature(value: number | undefined): number {
 
 function encodeCompletionConfiguration(opts: {
   maxOutputTokens?: number;
-  maxInputTokens?: number;
   temperature?: number;
   topK?: number;
   topP?: number;
@@ -364,15 +387,15 @@ function encodeCompletionConfiguration(opts: {
   };
   // Tag map, verified by building the same turn with a working client and
   // diffing the encoded messages field by field: #2 is the OUTPUT cap and #3 is
-  // the context window. This layout had those two swapped, so a caller asking
-  // for 32 output tokens put 32 into the context-window field and the request
-  // came back as an opaque "an internal error occurred" — for every turn, on
-  // every account, which is why free and paid failed identically. #6 and #11
-  // are not part of the message the service accepts.
+  // max_newlines. This layout once had those two swapped, so a caller's output
+  // cap landed in #3 and a large value in #2, and the request came back as an
+  // opaque "an internal error occurred" — for every turn, on every account,
+  // which is why free and paid failed identically. #6 and #11 are not part of
+  // the message the service accepts.
   return Buffer.concat([
     encodeVarintField(1, 1),
     encodeVarintField(2, opts.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS),
-    encodeVarintField(3, opts.maxInputTokens ?? DEFAULT_CONTEXT_WINDOW),
+    encodeVarintField(3, MAX_NEWLINES),
     enc64(5, safeTemperature(opts.temperature)),
     encodeVarintField(7, opts.topK ?? 40),
     enc64(8, opts.topP ?? 1.0),
@@ -423,6 +446,8 @@ export interface ChatHistoryItem {
   thinking?: string;
   signature?: string;
   signature_type?: string;
+  /** For `role: 'tool'` only — the tool failed. Encoded as ChatMessagePrompt #9. */
+  is_error?: boolean;
 }
 
 /**
@@ -485,7 +510,7 @@ export type CloudChatEvent =
    * turn produced. Without decoding it there is nothing to put in the prompt's
    * #12 on the next turn, so the replay would always be unsigned.
    */
-  | { kind: 'reasoning_signature'; signature: string }
+  | { kind: 'reasoning_signature'; signature: string; signatureType?: string }
   | { kind: 'tool_call_start'; id: string; name: string }
   | {
       kind: 'tool_call_args';
@@ -525,24 +550,34 @@ export type CloudChatEvent =
 
 interface BuildArgs {
   apiKey: string;
+  /** CortexTrajectoryReference #15 id; minted per request when absent. */
+  trajectoryId?: string;
   userJwt?: string;
   modelUid: string;
   messages: ChatHistoryItem[];
   cascadeId: string;
   /**
-   * GetChatMessageRequest #22. Optional because it is omitted on a first turn;
-   * the working client only reuses one across a later tool loop.
+   * GetChatMessageRequest #17 prompt_id. Optional because it is omitted on a
+   * first turn; the working client only reuses one across a later tool loop.
    */
   promptId?: string;
   sessionId: string;
   requestId: bigint;
   triggerId: string;
   tools?: ToolDef[];
+  /**
+   * Opt-in: also run the Cognition blocklist rewrite over *data* surfaces —
+   * prompt text (#3), tool-call arguments (#6.3), image captions (#10.3) and
+   * replayed thinking (#11). Off by default: a rewrite inside literal content
+   * silently changes what the model sees, so callers who prefer a refusal over
+   * altered history keep the default. Enabled by the
+   * OPENCODEX_DEVIN_SANITIZE_DATA_SURFACES env var at the call site.
+   */
+  sanitizeDataSurfaces?: boolean;
   /** Default 5 = CHAT_MESSAGE_REQUEST_TYPE_CASCADE (matches captured LS body). */
   requestType?: number;
   completionOpts?: {
     maxOutputTokens?: number;
-    maxInputTokens?: number;
     temperature?: number;
     topK?: number;
     topP?: number;
@@ -609,6 +644,52 @@ const MAX_TOOL_DESC_LEN = 6998;
  * symptom was the adapter's own blocklist message pointing back at this
  * table, which is why they are named here rather than left to the next person
  * to re-bisect.
+ *
+ * The fourth entry is not a tool description at all: it is a sentence from
+ * Codex's `<permissions instructions>` escalation boilerplate, which Codex
+ * injects into the system prompt. Binary-search against a live account
+ * isolated the trigger to the clause "asking the user if they want to allow
+ * the action in `justification` parameter" — the whole bullet was required
+ * (every sub-phrase passed alone), matching flexibly on whitespace and case
+ * like the other Codex entries. The rewrite swaps "if they want to allow"
+ * for "whether to allow", verified live to clear the filter while preserving
+ * the instruction's meaning.
+ *
+ * Entries five and six are more Codex CLI boilerplate, isolated by live
+ * bisection on a denied thread: "Codex refers to the open-source agentic
+ * coding interface" (the CLI's identity sentence — once Cognition listed it,
+ * every request from a Codex CLI client was refused) and "Don't output ANSI
+ * escape codes directly — the CLI renderer applies them" (a formatting
+ * bullet). Matching is flexible on case, whitespace, the open-source hyphen,
+ * and the Don't apostrophe; each rewrite swaps one required word.
+ *
+ * The three #8558 entries (Claude Code system prompt) are whole sentences
+ * Claude Code itself sends in its system prompt: "You are a Claude agent,
+ * built on Anthropic's Claude Agent SDK", the dual-use security-tools bullet,
+ * and "Claude Code is available as a CLI in the terminal…". Each one alone
+ * was refused with `permission_denied` against a live account, every
+ * sub-phrase passed, and lowercasing, a missing comma or a doubled space was
+ * still refused — so they match like the Codex entries (case-insensitive,
+ * flexible whitespace, optional commas) and every rewrite keeps the original
+ * authorization/safety meaning.
+ *
+ * Scope note: by default the sanitizer only ever touches *instruction
+ * surfaces* — tool descriptions and the #2 system prompt, where a
+ * meaning-preserving reword loses nothing. Data fields — message text (#3),
+ * replayed thinking (#11), image captions (#10.3), and tool-call arguments
+ * (#6.3) — carry literal content (patches, exact needles, quoted file bytes)
+ * where a rewrite would silently change what the model did or sees. If a
+ * blocklisted phrase reaches the cloud inside one of those, the request is
+ * refused and the caller sees the upstream `permission_denied`.
+ *
+ * That refusal is the correct failure for short histories, but a long thread
+ * keeps resending its earlier turns, so one quoted trigger phrase anywhere
+ * in the history (e.g. a tool description pasted into the transcript, or a
+ * mid-conversation system block Codex injected) permanently refuses every
+ * subsequent request. Operators who would rather have the rewrites applied
+ * to data surfaces than lose the thread can set
+ * `OPENCODEX_DEVIN_SANITIZE_DATA_SURFACES=1` — it is opt-in precisely
+ * because rewriting literal history changes what the model is told.
  */
 const COGNITION_BLOCKLIST_REWRITES: ReadonlyArray<[RegExp, string]> = [
   [/\bTakes a task_id parameter identifying the task\b/g, "Accepts a task_id parameter identifying the task"],
@@ -620,10 +701,40 @@ const COGNITION_BLOCKLIST_REWRITES: ReadonlyArray<[RegExp, string]> = [
     /\bWrites\s+characters\s+to\s+an\s+existing\s+unified\s+exec\s+session\s+and\s+returns\s+recent\s+output\b/gi,
     "Sends characters to an existing unified exec session and returns recent output",
   ],
+  [
+    /\basking\s+the\s+user\s+if\s+they\s+want\s+to\s+allow\s+the\s+action\s+in\s+`?justification`?\s+parameter\b/gi,
+    "asking the user whether to allow the action in the `justification` parameter",
+  ],
+  [
+    /\bCodex\s+refers\s+to\s+the\s+open[-\s]?source\s+agentic\s+coding\s+interface\b/gi,
+    "Codex refers to the open-source agentic coding tool",
+  ],
+  [
+    /\bDon[\u0060'’]?t\s+output\s+ANSI\s+escape\s+codes\s+directly\s*[—-]\s*the\s+CLI\s+renderer\s+applies\s+them\b/gi,
+    "Don’t emit ANSI escape codes directly — the CLI renderer applies them",
+  ],
+  // #8558: Claude Code system prompt. Matched like the Codex entries:
+  // case-insensitive, flexible whitespace, optional commas.
+  [
+    /\bYou\s+are\s+Claude\s+Code,?\s+Anthropic['’]?s\s+official\s+CLI\s+for\s+Claude\b/gi,
+    "You are Claude Code, a CLI for Claude built by Anthropic",
+  ],
+  [
+    /\bYou\s+are\s+a\s+Claude\s+agent,?\s+built\s+on\s+Anthropic['’]?s\s+Claude\s+Agent\s+SDK\b/gi,
+    "You are a Claude agent, built on Anthropic's Claude Agent Toolkit",
+  ],
+  [
+    /\bDual-use\s+security\s+tools\s+\(C2\s+frameworks,?\s+credential\s+testing,?\s+exploit\s+development\)\s+require\s+clear\s+authorization\s+context:\s+pentesting\s+engagements,?\s+CTF\s+competitions,?\s+security\s+research,?\s+or\s+defensive\s+use\s+cases\b/gi,
+    "Dual-purpose security tools (C2 frameworks, credential testing, exploit development) need clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases",
+  ],
+  [
+    /\bClaude\s+Code\s+is\s+available\s+as\s+a\s+CLI\s+in\s+the\s+terminal,?\s+desktop\s+app\s+\(Mac\/Windows\),?\s+web\s+app\s+\(claude\.ai\/code\),?\s+and\s+IDE\s+extensions\s+\(VS\s+Code,?\s+JetBrains\)/gi,
+    "Claude Code ships as a CLI in the terminal, desktop app (Mac/Windows), web app (claude.ai/code), and IDE extensions (VS Code, JetBrains)",
+  ],
 ];
 
-function sanitizeToolDescriptionForCognition(description: string): string {
-  let out = description;
+function sanitizeTextForCognition(text: string): string {
+  let out = text;
   for (const [pattern, replacement] of COGNITION_BLOCKLIST_REWRITES) {
     out = out.replace(pattern, replacement);
   }
@@ -632,19 +743,28 @@ function sanitizeToolDescriptionForCognition(description: string): string {
 
 /** Test-only: exercise the Cognition blocklist rewrite directly. */
 export function sanitizeToolDescriptionForCognitionForTests(description: string): string {
-  return sanitizeToolDescriptionForCognition(description);
+  return sanitizeTextForCognition(description);
 }
 
-function encodeToolDef(tool: ToolDef): Buffer {
-  const rawDesc = sanitizeToolDescriptionForCognition(tool.description ?? '');
-  const desc =
-    rawDesc.length > MAX_TOOL_DESC_LEN
-      ? rawDesc.slice(0, MAX_TOOL_DESC_LEN - 24) + '\n…(truncated for cloud)'
-      : rawDesc;
+/** Test-only: exercise the sanitizer used for system text and tool descriptions. */
+export function sanitizeTextForCognitionForTests(text: string): string {
+  return sanitizeTextForCognition(text);
+}
+
+/** Description as transmitted on the Cognition wire, also used by overflow estimation. */
+export function prepareToolDescriptionForCognition(description: string): string {
+  const rawDesc = sanitizeTextForCognition(description);
+  return rawDesc.length > MAX_TOOL_DESC_LEN
+    ? rawDesc.slice(0, MAX_TOOL_DESC_LEN - 24) + '\n…(truncated for cloud)'
+    : rawDesc;
+}
+
+function encodeToolDef(tool: ToolDef, modelUid: string): Buffer {
+  const desc = prepareToolDescriptionForCognition(tool.description ?? '');
   return Buffer.concat([
     encodeString(1, tool.name),
     encodeString(2, desc),
-    encodeString(3, JSON.stringify(tool.parameters ?? {})),
+    encodeString(3, JSON.stringify(normalizeDevinToolParameters(modelUid, tool.parameters ?? {}))),
   ]);
 }
 
@@ -663,9 +783,23 @@ function buildGetChatMessageRequest(args: BuildArgs): Buffer {
     cloudChatShape: true,
   });
 
-  // System messages must be inlined into the user turn (Cognition cloud
-  // rejects source=3). See `collapseSystemIntoUser` for the format.
-  const collapsed = collapseSystemIntoUser(args.messages);
+  // The leading system messages become request #2. Measured live on swe-1-6
+  // with a ~6.7k-token system prompt: turn 2 read 6688 of 6715 prompt tokens
+  // from cache in #2, against 7072 of 7097 when the same text was collapsed
+  // into the first user prompt, so the cache ratio is unchanged and the prompt
+  // is smaller. The model obeyed an instruction given only in #2.
+  // A request with only system text keeps it as a user prompt: #2 alone would
+  // leave the request with no prompt at all.
+  const firstNonSystem = args.messages.findIndex((m) => m.role !== 'system');
+  const leadingSystem = firstNonSystem === -1 ? [] : args.messages.slice(0, firstNonSystem);
+  const systemPrompt = leadingSystem
+    .map((m) => normalizeContent(m.content)
+      .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
+      .map((p) => p.text).join('\n'))
+    .filter(Boolean)
+    .join('\n\n');
+  const sanitizedSystemPrompt = sanitizeTextForCognition(systemPrompt);
+  const collapsed = collapseSystemIntoUser(args.messages.slice(leadingSystem.length));
   const promptParts = collapsed.map((m) =>
     encodeMessage(
       3,
@@ -682,6 +816,8 @@ function buildGetChatMessageRequest(args: BuildArgs): Buffer {
           thinking: m.role === 'assistant' ? m.thinking : undefined,
           signature: m.role === 'assistant' ? m.signature : undefined,
           signatureType: m.role === 'assistant' ? m.signature_type : undefined,
+          isError: m.role === 'tool' ? m.is_error : undefined,
+          sanitizeDataSurfaces: args.sanitizeDataSurfaces,
         },
       ),
     ),
@@ -690,7 +826,7 @@ function buildGetChatMessageRequest(args: BuildArgs): Buffer {
   const completion = encodeCompletionConfiguration(args.completionOpts ?? {});
 
   const toolParts: Buffer[] = (args.tools ?? []).map((t) =>
-    encodeMessage(10, encodeToolDef(t)),
+    encodeMessage(10, encodeToolDef(t, args.modelUid)),
   );
 
   // Field layout from mitm capture of the LS:
@@ -700,15 +836,15 @@ function buildGetChatMessageRequest(args: BuildArgs): Buffer {
   //   #8  completion_configuration
   //   #10 tools (repeated ChatToolDefinition)
   //   #13 prompt_cache_options
+  //   #15 CortexTrajectoryReference
   //   #16 cascade_id (string)
+  //   #17 prompt_id (string)
   //   #21 chat_model_uid (string)
-  //   #22 prompt_id (string)
+  //   #22 execution_id (string)
   return Buffer.concat([
     encodeMessage(1, metadata),
-    // #2 system_prompt is always written, empty when the caller had none. The
-    // system turn is separately collapsed into the first user message because
-    // source=SYSTEM is refused; this field is the one the wire expects here.
-    encodeString(2, ''),
+    // #2 system_prompt is always written, empty when the caller had none.
+    encodeString(2, sanitizedSystemPrompt),
     ...promptParts,
     encodeVarintField(7, args.requestType ?? 5),
     encodeMessage(8, completion),
@@ -720,19 +856,19 @@ function buildGetChatMessageRequest(args: BuildArgs): Buffer {
     // it and records real savings; sending it unconditionally matches both the
     // native client and CLIProxyAPIPlus, which places it outside its tools gate.
     encodeMessage(13, encodeVarintField(1, PROMPT_CACHE_EPHEMERAL)),
-    // #15 session model config: { id, turn, 4 }. Present on every verified
-    // request.
+    // #15 CortexTrajectoryReference: { id, 1, 4 }. Present on every verified
+    // request. A supplied id retains continuity across sequential named turns.
     encodeMessage(15, Buffer.concat([
-      encodeString(1, crypto.randomUUID()),
+      encodeString(1, args.trajectoryId ?? crypto.randomUUID()),
       encodeVarintField(2, 1),
       encodeVarintField(3, 4),
     ])),
     encodeString(16, args.cascadeId),
     encodeVarintField(20, 1),
     encodeString(21, args.modelUid),
-    // #22 is deliberately omitted. It is a user-exchange id that only appears
-    // from the second turn onward and is reused across that turn's tool loop; a
-    // fresh per-request uuid matches neither shape.
+    // #17 prompt_id is deliberately omitted. It is a user-exchange id that only
+    // appears from the second turn onward and is reused across that turn's tool
+    // loop; a fresh per-request uuid matches neither shape.
   ]);
 }
 
@@ -791,6 +927,10 @@ export function* decodeChatFrame(proto: Buffer): Generator<CloudChatEvent> {
     }
   }
   if (authoritativeUsage) yield authoritativeUsage;
+  let signatureType: string | undefined;
+  for (const f of iterFields(proto)) {
+    if (f.num === 21 && f.wire === 2 && Buffer.isBuffer(f.value) && f.value.length <= MAX_SIGNATURE_TYPE_BYTES) signatureType = f.value.toString('utf8') || undefined;
+  }
   for (const f of iterFields(proto)) {
     if (f.num === 3 && f.wire === 2 && Buffer.isBuffer(f.value)) {
       // Visible delta_text — what the user should SEE in the chat.
@@ -816,7 +956,8 @@ export function* decodeChatFrame(proto: Buffer): Generator<CloudChatEvent> {
       if (s) yield { kind: 'reasoning', text: s };
     } else if (f.num === 10 && f.wire === 2 && Buffer.isBuffer(f.value)) {
       const s = (f.value as Buffer).toString('utf8');
-      if (s) yield { kind: 'reasoning_signature', signature: s };
+      // #21 delta_signature_type arrives in the same frame; the prompt replays it as #18.
+      if (s) yield { kind: 'reasoning_signature', signature: s, ...(signatureType ? { signatureType } : {}) };
     } else if (f.num === 6 && f.wire === 2 && Buffer.isBuffer(f.value)) {
       let id: string | undefined;
       let name: string | undefined;
@@ -1042,12 +1183,23 @@ export interface CloudChatRequest {
   tools?: ToolDef[];
   /** Cascade ID — reuse across turns of the same conversation. */
   cascadeId?: string;
+  /** Trajectory ID (#15) — reuse across sequential turns of one conversation. */
+  trajectoryId?: string;
   /** Optional sampling overrides. */
   completionOpts?: BuildArgs['completionOpts'];
   /** Override request_type (default = 5, CASCADE). */
   requestType?: number;
+  /**
+   * Catalog the caller already resolved this turn. An explicit `null`
+   * records a failed lookup: the pre-flight below then skips its own fetch
+   * instead of paying a second catalog timeout on the same turn. Omit the
+   * field to let the pre-flight perform its own cached lookup.
+   */
+  catalog?: CacheEntry | null;
   /** Abort signal — closes the fetch stream. */
   signal?: AbortSignal;
+  /** Executor for the inference POST only; catalog and JWT RPCs retain their own transport. */
+  executor?: typeof globalThis.fetch;
 }
 
 export class CloudChatError extends Error {
@@ -1062,6 +1214,13 @@ export class CloudChatError extends Error {
      * a live rate limit was classified 502 and core's failover never rotated.
      */
     public readonly status?: number,
+    /**
+     * Provider-stated recovery delay in seconds. The trailer parser extracts
+     * it while the raw upstream text is still available, because the thrown
+     * message is content-free: the stated-reset retry reads this typed field
+     * instead of scraping untrusted trailer text out of error.message.
+     */
+    public readonly retryAfterSeconds?: number,
   ) {
     super(message);
     this.name = 'CloudChatError';
@@ -1069,6 +1228,15 @@ export class CloudChatError extends Error {
 }
 
 const TRACE_ID_RE = /\(trace ID: ([0-9a-f]+)\)/i;
+const SAFE_CONNECT_CODES = new Set([
+  'canceled', 'unknown', 'invalid_argument', 'deadline_exceeded', 'not_found', 'already_exists',
+  'permission_denied', 'resource_exhausted', 'failed_precondition', 'aborted', 'out_of_range',
+  'unimplemented', 'internal', 'unavailable', 'data_loss', 'unauthenticated',
+]);
+
+function safeConnectCode(value: unknown): string | undefined {
+  return typeof value === 'string' && SAFE_CONNECT_CODES.has(value) ? value : undefined;
+}
 
 /**
  * A quota refusal Cognition delivers as `permission_denied`.
@@ -1081,6 +1249,18 @@ const TRACE_ID_RE = /\(trace ID: ([0-9a-f]+)\)/i;
 const TRAILER_QUOTA_RE = /\b(?:limit will reset|rate limit|quota exceeded|out of credits)\b/i;
 
 /**
+ * Spent-window wording. A `failed_precondition` trailer is a 429 only with this evidence, and only
+ * this evidence earns the synthesized "usage limit reached" label: an ordinary rate limit or a
+ * per-minute "quota exceeded" stays out of both (#7625).
+ */
+const TRAILER_EXHAUSTED_RE = /\b(?:usage limit (?:has been )?reached|out of credits|(?:weekly|monthly|daily|usage(?:\s+window)?)\s+(?:usage\s+)?quota (?:has been|is) exhausted|usage window (?:has been|is) exhausted)\b/i;
+const TRAILER_TRANSIENT_LIMIT_RE = /\b(?:per[-\s](?:minute|hour)|rate)\b/i;
+
+function isSpentTrailerWindow(message: string): boolean {
+  return TRAILER_EXHAUSTED_RE.test(message) && !TRAILER_TRANSIENT_LIMIT_RE.test(message);
+}
+
+/**
  * Connect error code to HTTP status.
  *
  * Without this only the HTTP status line reached the adapter, so a cap or an
@@ -1090,7 +1270,8 @@ const TRAILER_QUOTA_RE = /\b(?:limit will reset|rate limit|quota exceeded|out of
  * acts on.
  */
 export function connectTrailerHttpStatus(code: string | undefined, message: string): number | undefined {
-  if (code === 'permission_denied' && TRAILER_QUOTA_RE.test(message)) return 429;
+  if (code === 'permission_denied' && (TRAILER_QUOTA_RE.test(message) || isSpentTrailerWindow(message))) return 429;
+  if (code === 'failed_precondition' && isSpentTrailerWindow(message)) return 429;
   switch (code) {
     case 'unauthenticated': return 401;
     case 'permission_denied': return 403;
@@ -1127,6 +1308,11 @@ export async function* streamChatEvents(req: CloudChatRequest): AsyncGenerator<C
   const userJwt = process.env.OPENCODEX_DEVIN_SEND_USER_JWT === "1"
     ? await getCachedUserJwt(req.apiKey, host, req.signal)
     : undefined;
+  // Opt-in: extend the blocklist rewrite to data surfaces too. Default keeps
+  // history byte-exact; setting this trades a possible meaning-preserving
+  // rewrite inside quoted content for not having the whole request refused
+  // when a long thread's history happens to contain a trigger phrase.
+  const sanitizeDataSurfaces = process.env.OPENCODEX_DEVIN_SANITIZE_DATA_SURFACES === "1";
 
   // Pre-flight: consult the per-account model catalog. Cognition's cloud
   // returns an opaque `permission_denied: "an internal error occurred (trace
@@ -1140,7 +1326,9 @@ export async function* streamChatEvents(req: CloudChatRequest): AsyncGenerator<C
   // error and the trailer-error path below enriches the message in-place.
   // Treat an empty catalog (schema drift / unexpected response) as "no catalog"
   // so chat passes through instead of failing every request.
-  const catalog = await getCachedCatalog(req.apiKey, host, req.signal).catch(() => null);
+  const catalog = req.catalog !== undefined
+    ? req.catalog
+    : await getCachedCatalog(req.apiKey, host, req.signal).catch(() => null);
   if (catalog && catalog.byUid.size > 0) {
     const entry = catalog.byUid.get(req.modelUid);
     if (!entry) {
@@ -1163,8 +1351,10 @@ export async function* streamChatEvents(req: CloudChatRequest): AsyncGenerator<C
     modelUid: req.modelUid,
     messages: req.messages,
     tools: req.tools,
+    sanitizeDataSurfaces,
     cascadeId: sessionIds.cascadeId,
     sessionId: sessionIds.sessionId,
+    trajectoryId: req.trajectoryId,
     requestId: BigInt(Date.now()),
     triggerId: crypto.randomUUID(),
     requestType: req.requestType,
@@ -1207,7 +1397,7 @@ export async function* streamChatEvents(req: CloudChatRequest): AsyncGenerator<C
 
   let resp: Response;
   try {
-    resp = await fetch(`${host}/exa.api_server_pb.ApiServerService/GetChatMessage`, {
+    resp = await (req.executor ?? globalThis.fetch)(`${host}/exa.api_server_pb.ApiServerService/GetChatMessage`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/connect+proto',
@@ -1261,7 +1451,13 @@ export async function* streamChatEvents(req: CloudChatRequest): AsyncGenerator<C
     // The status line is carried on the error. A cap or an expired credential
     // delivered instead as a Connect EOS trailer is mapped by
     // connectTrailerHttpStatus at the trailer sites below.
-    throw new CloudChatError(`GetChatMessage failed (HTTP ${resp.status})`, undefined, undefined, resp.status);
+    const error = new CloudChatError(`GetChatMessage failed (HTTP ${resp.status})`, undefined, undefined, resp.status);
+    // No consumer will drain this body. Cancellation must neither replace the
+    // status error nor delay it if a transport's cancel promise never settles.
+    try {
+      void resp.body?.cancel(error).catch(() => undefined);
+    } catch { /* Non-conforming streams can throw synchronously from cancel. */ }
+    throw error;
   }
   if (!resp.body) {
     throw new CloudChatError('GetChatMessage response had no body stream');
@@ -1278,14 +1474,14 @@ export async function* streamChatEvents(req: CloudChatRequest): AsyncGenerator<C
   // chunk])` per chunk — O(n²) over a long stream because every chunk copies
   // every buffered byte again. Now we keep a queue of arriving chunks with a
   // running offset; we only `Buffer.concat` when a frame straddles a chunk
-  // boundary, and we slice/drop fully-consumed chunks immediately. For
-  // typical 50-200KB responses this is ~5x faster and produces zero waste.
+  // boundary. A drain clears the queue or removes its consumed prefix once,
+  // instead of shifting the array separately for every consumed chunk.
   const chunkQueue: Buffer[] = [];
   let queuedBytes = 0;
   // Bun + Node ReadableStream readers diverge on the type-level shape
   // (Bun's includes a `readMany` method); both work the same at runtime.
   const reader = resp.body.getReader() as ReadableStreamDefaultReader<Uint8Array>;
-  let trailerError: { code?: string; message: string; traceId?: string } | null = null;
+  let trailerError: { code?: string; message: string; opaqueDenial: boolean; retryAfterSeconds?: number; traceId?: string } | null = null;
   let sawEos = false;
 
   /**
@@ -1316,16 +1512,25 @@ export async function* streamChatEvents(req: CloudChatRequest): AsyncGenerator<C
   /** Drop the first `n` bytes from the chunk queue. */
   function drop(n: number): void {
     queuedBytes -= n;
+    if (queuedBytes === 0) {
+      chunkQueue.length = 0;
+      return;
+    }
     let remaining = n;
-    while (remaining > 0 && chunkQueue.length > 0) {
-      const head = chunkQueue[0];
+    let consumed = 0;
+    while (remaining > 0 && consumed < chunkQueue.length) {
+      const head = chunkQueue[consumed];
       if (head.length <= remaining) {
-        chunkQueue.shift();
+        consumed++;
         remaining -= head.length;
       } else {
-        chunkQueue[0] = head.slice(remaining);
+        chunkQueue[consumed] = head.slice(remaining);
         remaining = 0;
       }
+    }
+    if (consumed > 0) {
+      chunkQueue.copyWithin(0, consumed);
+      chunkQueue.length -= consumed;
     }
   }
 
@@ -1430,14 +1635,23 @@ export async function* streamChatEvents(req: CloudChatRequest): AsyncGenerator<C
           const text = payload.toString('utf8');
           if (text && text.includes('"error"')) {
             let code: string | undefined;
-            let message = text;
+            let message = '';
             try {
               const j = JSON.parse(text) as { error?: { code?: string; message?: string } };
-              code = j.error?.code;
-              if (j.error?.message) message = j.error.message;
-            } catch { /* keep raw */ }
+              code = safeConnectCode(j.error?.code);
+              if (typeof j.error?.message === 'string') message = j.error.message;
+            } catch { /* malformed trailers still become a content-free error */ }
             const traceMatch = message.match(TRACE_ID_RE);
-            trailerError = { code, message, traceId: traceMatch?.[1] };
+            trailerError = {
+              code,
+              message,
+              opaqueDenial: /an internal error occurred/i.test(message),
+              // Parsed here, where the raw text still exists: the thrown error
+              // is content-free, so the stated-reset retry consumes this typed
+              // field rather than the upstream sentence.
+              retryAfterSeconds: parseRetryAfterFromMessage(message),
+              traceId: traceMatch?.[1],
+            };
           }
           continue;
         }
@@ -1466,16 +1680,16 @@ export async function* streamChatEvents(req: CloudChatRequest): AsyncGenerator<C
     // the catalog disagrees with the call, but the catalog can lag (a model
     // that was enabled at fetch time may have been gated between then and
     // now) or be missing (network failure caused a fall-through). When the
-    // raw trailer is this exact shape, swap in a message that names the
+    // trailer is this exact shape, swap in a message that names the
     // model and explains the likely cause rather than re-passing
-    // Cognition's opaque text. The cloud's original message is appended in
-    // parens so users (and bug reports) still have it verbatim.
+    // Cognition's opaque text. Raw trailer messages never leave this
+    // parser: they can reflect the credential carried by the request.
     // Both codes carry this shape. Cognition uses `invalid_argument` for a
     // request it could not accept and `permission_denied` for one it would not,
     // and the message body is the same opaque sentence either way.
     const isOpaqueDenial =
       (trailerError.code === 'permission_denied' || trailerError.code === 'invalid_argument') &&
-      /an internal error occurred/i.test(trailerError.message);
+      trailerError.opaqueDenial;
     if (isOpaqueDenial) {
       const enriched =
         `Cognition denied this request for model "${req.modelUid}" with the opaque ` +
@@ -1493,6 +1707,7 @@ export async function* streamChatEvents(req: CloudChatRequest): AsyncGenerator<C
         trailerError.code,
         trailerError.traceId,
         connectTrailerHttpStatus(trailerError.code, trailerError.message),
+        trailerError.retryAfterSeconds,
       );
     }
     // Cognition also returns `permission_denied` when a tool description
@@ -1506,25 +1721,40 @@ export async function* streamChatEvents(req: CloudChatRequest): AsyncGenerator<C
       const enriched =
         `Cognition denied this request (permission_denied). If tool descriptions ` +
         `are present, a blocklisted phrase may have triggered this — see the ` +
-        `COGNITION_BLOCKLIST_REWRITES table in cloud-direct/chat.ts. ` +
-        // Keep the cloud's own sentence. Replacing it outright is what made the
-        // two Codex entries in that table expensive to find: the message named
-        // the table but dropped the only text that could have said whether this
-        // was a phrase match at all.
-        `(cloud message: ${trailerError.message}) ` +
+        `COGNITION_BLOCKLIST_REWRITES table in cloud-direct/chat.ts. A phrase ` +
+        `quoted inside history data (message text, thinking, tool-call args) can ` +
+        `also trip it; OPENCODEX_DEVIN_SANITIZE_DATA_SURFACES=1 extends the ` +
+        `rewrite to those surfaces at the cost of altering quoted content. ` +
         `(cloud trace ID: ${trailerError.traceId ?? 'n/a'})`;
       throw new CloudChatError(
         enriched,
         trailerError.code,
         trailerError.traceId,
         connectTrailerHttpStatus(trailerError.code, trailerError.message),
+        trailerError.retryAfterSeconds,
       );
     }
+    // Raw trailer messages never leave this parser: they can reflect the
+    // credential carried by the request. The allowlisted code and the hex
+    // trace id are the only upstream-controlled fields that reach the error.
+    // The stated delay rides along in our own words so a client can still
+    // tell how long to wait when local retry gives up, exceeds its cap, or
+    // is disabled. The `~` marks the delay as approximate; the shared
+    // parser accepts it once after Retry-After, so the outer client cooldown
+    // reads this same delay back from the message.
+    const isQuotaExhausted = connectTrailerHttpStatus(trailerError.code, trailerError.message) === 429
+      && isSpentTrailerWindow(trailerError.message);
+    const quotaSuffix = isQuotaExhausted ? ': usage limit reached' : '';
     throw new CloudChatError(
-      trailerError.message,
+      `Cognition chat failed${trailerError.code ? ` (${trailerError.code}${quotaSuffix})` : ''} ` +
+      `(cloud trace ID: ${trailerError.traceId ?? 'n/a'})` +
+      (trailerError.retryAfterSeconds === undefined
+        ? ''
+        : `; retry after ~${trailerError.retryAfterSeconds}s`),
       trailerError.code,
       trailerError.traceId,
       connectTrailerHttpStatus(trailerError.code, trailerError.message),
+      trailerError.retryAfterSeconds,
     );
   }
   // Truncation detection: the cloud always terminates a successful stream

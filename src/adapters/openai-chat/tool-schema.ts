@@ -1,3 +1,4 @@
+import { isDeepseekArtifactTarget, relaxDeepseekArtifactSchema } from "./deepseek-artifact-schema";
 import { isNativeOpenAIChatTarget } from "./wire";
 import { createOpenAIChatToolNameRegistry, type OpenAIChatToolNameRegistry } from "./tool-name-registry";
 import { isXaiSchemaTarget, lookupLocalJsonPointer, normalizeXaiToolParameters } from "../xai-tool-schema";
@@ -36,7 +37,55 @@ function sanitizeZenToolParameters(value: unknown): unknown {
   return out;
 }
 
-function ensureZenRootObjectSchema(schema: unknown): Record<string, unknown> {
+/** Inspect composition edges only: property schemas and literal values are not branches. */
+function hasUnreadClaudeComposition(branch: Record<string, unknown>, budget: { nestedRemaining: number }): boolean {
+  const pending = [branch];
+  const seen = new Set<object>(pending);
+  while (pending.length > 0) {
+    const node = pending.pop()!;
+    for (const key of ["oneOf", "anyOf", "allOf"]) {
+      const variants = node[key];
+      if (!Array.isArray(variants)) continue;
+      for (const variant of variants) {
+        if (budget.nestedRemaining-- <= 0) return true;
+        if (!variant || typeof variant !== "object" || Array.isArray(variant)) continue;
+        if (Object.hasOwn(variant, "properties")) {
+          const properties = (variant as Record<string, unknown>).properties;
+          if (!properties || typeof properties !== "object" || Array.isArray(properties) || Object.keys(properties).length > 0) return true;
+          const prototype = Object.getPrototypeOf(properties);
+          if (prototype !== null && prototype !== Object.prototype) return true;
+        }
+        if (Object.hasOwn(variant, "$ref") || seen.has(variant)) return true;
+        seen.add(variant);
+        pending.push(variant as Record<string, unknown>);
+      }
+    }
+  }
+  return false;
+}
+
+/** Read only root-branch ref chains; never expand property schemas or literal data. */
+function claudeRootBranchLayers(branch: Record<string, unknown>, root: Record<string, unknown>, budget: { remaining: number; nestedRemaining: number }): Record<string, unknown>[] | undefined {
+  if (typeof branch.$ref === "string" && ["oneOf", "anyOf", "allOf"].some(key => Array.isArray(branch[key]))) return undefined;
+  if (hasUnreadClaudeComposition(branch, budget)) return undefined;
+  const layers = [branch];
+  const seen = new Set<object>([branch]);
+  let current = branch;
+  // One budget across all branches bounds repeated references as well as long chains.
+  while (typeof current.$ref === "string") {
+    if (budget.remaining-- <= 0) return undefined;
+    const target = lookupLocalJsonPointer(root, current.$ref);
+    if (!target || typeof target !== "object" || Array.isArray(target) || seen.has(target)) return undefined;
+    seen.add(target);
+    current = target as Record<string, unknown>;
+    if (["oneOf", "anyOf", "allOf"].some(key => Array.isArray(current[key]))) return undefined;
+    layers.push(current);
+  }
+  // Referenced fields first, then referring siblings; later branches still win.
+  return layers.reverse();
+}
+
+function ensureZenRootObjectSchema(schema: unknown, sanitizeNested = true): Record<string, unknown> {
   const obj = schema && typeof schema === "object" && !Array.isArray(schema)
     ? schema as Record<string, unknown>
     : {};
@@ -45,14 +94,15 @@ function ensureZenRootObjectSchema(schema: unknown): Record<string, unknown> {
   const rootType = obj.type;
   const rootObjectType = rootType === "object" || (Array.isArray(rootType) && rootType.includes("object"));
   if (!hasComposition) {
-    const base = sanitizeZenToolParameters(obj) as Record<string, unknown>;
+    const base = (sanitizeNested ? sanitizeZenToolParameters(obj) : { ...obj }) as Record<string, unknown>;
     return rootObjectType && base.type === "object" ? base : { ...base, type: "object" };
   }
 
-  const props: Record<string, unknown> = {};
+  const props: Record<string, unknown> = sanitizeNested ? {} : Object.create(null);
   const required = new Set<string>();
+  const refBudget = { remaining: 64, nestedRemaining: 256 };
   if (obj.properties && typeof obj.properties === "object") {
-    Object.assign(props, sanitizeZenSchemaMap(obj.properties) as Record<string, unknown>);
+    Object.assign(props, sanitizeNested ? sanitizeZenSchemaMap(obj.properties) : obj.properties);
   }
   if (Array.isArray(obj.required)) {
     for (const entry of obj.required) if (typeof entry === "string") required.add(entry);
@@ -63,17 +113,22 @@ function ensureZenRootObjectSchema(schema: unknown): Record<string, unknown> {
     const mergeRequired = key === "allOf";
     for (const variant of variants) {
       if (!variant || typeof variant !== "object" || Array.isArray(variant)) continue;
-      const rec = variant as Record<string, unknown>;
-      if (rec.properties && typeof rec.properties === "object") {
-        Object.assign(props, sanitizeZenSchemaMap(rec.properties) as Record<string, unknown>);
-      }
-      if (mergeRequired && Array.isArray(rec.required)) {
-        for (const entry of rec.required) if (typeof entry === "string") required.add(entry);
+      const branch = variant as Record<string, unknown>;
+      const layers = sanitizeNested ? [branch] : claudeRootBranchLayers(branch, obj, refBudget);
+      // Keep the unsupported schema visible to the provider rather than losing arguments.
+      if (!layers) return { ...obj, type: "object" };
+      for (const rec of layers) {
+        if (rec.properties && typeof rec.properties === "object") {
+          Object.assign(props, sanitizeNested ? sanitizeZenSchemaMap(rec.properties) : rec.properties);
+        }
+        if (mergeRequired && Array.isArray(rec.required)) {
+          for (const entry of rec.required) if (typeof entry === "string") required.add(entry);
+        }
       }
     }
   }
 
-  const merged = sanitizeZenToolParameters(obj) as Record<string, unknown>;
+  const merged = (sanitizeNested ? sanitizeZenToolParameters(obj) : { ...obj }) as Record<string, unknown>;
   delete merged.oneOf;
   delete merged.anyOf;
   delete merged.allOf;
@@ -91,6 +146,30 @@ function shouldSanitizeZenToolParameters(provider: OcxProviderConfig): boolean {
 
 /** Azure Model Router (and Gemini-in-the-pool) 400s Codex MCP schemas whose root is a union. */
 const AZURE_CHAT_FORBIDDEN_ROOT_KEYS = ["oneOf", "anyOf", "allOf", "enum", "const", "not"] as const;
+
+/**
+ * Anthropic validates every tool `input_schema` as a plain object and answers 400
+ * "input_schema does not support oneOf, allOf, or anyOf at the top level". Gateways that
+ * front Claude behind a Chat Completions wire (new-api / EasyRouter style relays) forward the
+ * schema as-is, so a Codex MCP tool with a union root fails the whole turn. The provider-wide
+ * adapter cannot be split per model, so decide on the upstream model id: Claude ids get the
+ * inline root flattening plus bounded local branch-ref handling; other models are untouched.
+ */
+function isClaudeModelId(modelId: string | undefined): boolean {
+  if (typeof modelId !== "string") return false;
+  const id = modelId.trim().toLowerCase();
+  const tail = id.slice(id.lastIndexOf("/") + 1);
+  return tail.startsWith("claude-");
+}
+
+/**
+ * The Claude root flattening above, for other wires that front Claude with a translated tool
+ * schema (Devin's GetChatMessage). Root oneOf/anyOf/allOf branches merge into one object;
+ * nested schemas, property values and literal data are copied as they are.
+ */
+export function flattenClaudeRootToolParameters(parameters: unknown): Record<string, unknown> {
+  return ensureZenRootObjectSchema(parameters, false);
+}
 
 function isAzureOpenAiChatTarget(provider: OcxProviderConfig): boolean {
   try {
@@ -198,6 +277,37 @@ const MOONSHOT_MAX_REF_EXPANSIONS = 512;
  */
 const MOONSHOT_MAX_SCHEMA_DEPTH = 64;
 const MOONSHOT_MAX_SCHEMA_NODES = 4_096;
+const MOONSHOT_MAX_INLINED_SCHEMA_BYTES = 1024 * 1024;
+
+/**
+ * Measure only as far as the caller's remaining allowance. Keeping this iterative avoids
+ * reintroducing the deep-schema stack exhaustion that the normalizer's depth limit prevents.
+ */
+function serializedJsonBytesUpTo(value: unknown, limit: number): number {
+  const encoder = new TextEncoder();
+  const pending: unknown[] = [value];
+  let bytes = 0;
+  while (pending.length > 0 && bytes <= limit) {
+    const item = pending.pop();
+    if (Array.isArray(item)) {
+      bytes += 2 + Math.max(0, item.length - 1);
+      for (const child of item) pending.push(child);
+      continue;
+    }
+    if (isXaiObjectSchema(item)) {
+      const entries = Object.entries(item);
+      bytes += 2 + Math.max(0, entries.length - 1);
+      for (const [key, child] of entries) {
+        bytes += encoder.encode(JSON.stringify(key)).byteLength + 1;
+        pending.push(child);
+      }
+      continue;
+    }
+    const encoded = JSON.stringify(item);
+    bytes += encoder.encode(encoded === undefined ? "null" : encoded).byteLength;
+  }
+  return bytes;
+}
 
 /**
  * Assertion keywords whose meaning under a `$ref` is CONJUNCTION, not replacement. A node
@@ -309,8 +419,19 @@ function composeProperties(
   return combined;
 }
 
+/**
+ * The inline-byte allowance for one request. Sharing it across tools matters: a per-tool
+ * budget would let a large catalog multiply the cap by its tool count, reintroducing the
+ * request amplification this bound exists to prevent.
+ */
+interface MoonshotInlineByteBudget {
+  remaining: number;
+}
+
 interface MoonshotNormalizeState {
   activeRefs: Set<string>;
+  inlineSizeCache: WeakMap<Record<string, unknown>, number>;
+  inlineByteBudget: MoonshotInlineByteBudget;
   remainingExpansions: number;
   remainingNodes: number;
 }
@@ -342,10 +463,37 @@ function normalizeMoonshotSchemaNode(
 
     const target = lookupLocalJsonPointer(root, ref);
     if (isXaiObjectSchema(target)) {
+      // Charge the referenced value before copying it. Object/node counts do not cover large
+      // maps of boolean schemas, which otherwise allow a small input to create hundreds of
+      // full copies before the final request is serialized.
+      let inlineBytes = state.inlineSizeCache.get(target);
+      if (inlineBytes === undefined) {
+        inlineBytes = serializedJsonBytesUpTo(target, MOONSHOT_MAX_INLINED_SCHEMA_BYTES);
+        state.inlineSizeCache.set(target, inlineBytes);
+      }
+      if (inlineBytes > state.inlineByteBudget.remaining) return { $ref: ref };
+      const bytesBefore = state.inlineByteBudget.remaining;
+      const expansionsBefore = state.remainingExpansions;
+      const nodesBefore = state.remainingNodes;
+      state.inlineByteBudget.remaining -= inlineBytes;
       state.remainingExpansions -= 1;
       state.activeRefs.add(ref);
       const resolvedTarget = normalizeMoonshotSchemaNode(target, root, state, depth + 1);
       state.activeRefs.delete(ref);
+      // Nested copies have already spent from the shared allowance. Charge only
+      // growth that their own charges do not cover.
+      const nestedCharges = bytesBefore - inlineBytes - state.inlineByteBudget.remaining;
+      const normalizedBytes = serializedJsonBytesUpTo(
+        resolvedTarget, bytesBefore,
+      );
+      const growthBytes = Math.max(0, normalizedBytes - inlineBytes - nestedCharges);
+      if (growthBytes > state.inlineByteBudget.remaining) {
+        state.inlineByteBudget.remaining = bytesBefore;
+        state.remainingExpansions = expansionsBefore;
+        state.remainingNodes = nodesBefore;
+        return { $ref: ref };
+      }
+      state.inlineByteBudget.remaining -= growthBytes;
       const merged: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
       if (isXaiObjectSchema(resolvedTarget)) {
         for (const [key, value] of Object.entries(resolvedTarget)) merged[key] = value;
@@ -380,6 +528,20 @@ function normalizeMoonshotSchemaNode(
         }
         merged[key] = normalized;
       }
+
+      // Re-normalize only composed properties that retain a $ref alongside sibling keywords
+      if (isXaiObjectSchema(merged.properties)) {
+        for (const [propName, propVal] of Object.entries(merged.properties as Record<string, unknown>)) {
+          if (isXaiObjectSchema(propVal) && typeof propVal.$ref === "string" && moonshotRefTargetKeys(propVal).length > 0) {
+            (merged.properties as Record<string, unknown>)[propName] = normalizeMoonshotSchemaNode(
+              propVal,
+              root,
+              state,
+              depth + 1,
+            );
+          }
+        }
+      }
       return merged;
     }
 
@@ -397,13 +559,49 @@ function normalizeMoonshotSchemaNode(
       ? value
       : normalizeMoonshotSchemaNode(value, root, state, depth + 1);
   }
+
+  // Moonshot MFJS requirements:
+  // 1. Stamp "object" if properties are present, or if allOf defines object properties/variants,
+  //    so Moonshot's validator recognizes the schema as a valid termination condition.
+  // 2. Infer scalar types for bare const and enum keywords.
+  if (out.type === undefined) {
+    const isObjectAllOf = Array.isArray(out.allOf) && out.allOf.some(
+      variant => isXaiObjectSchema(variant) && (
+        variant.type === "object" ||
+        variant.properties !== undefined ||
+        variant.additionalProperties !== undefined
+      ),
+    );
+    if (out.properties !== undefined || out.additionalProperties !== undefined || isObjectAllOf) {
+      out.type = "object";
+    } else if (out.const !== undefined) {
+      const t = typeof out.const;
+      if (t === "string" || t === "number" || t === "boolean") {
+        out.type = t;
+      }
+    } else if (Array.isArray(out.enum) && out.enum.length > 0) {
+      if (out.enum.every(x => typeof x === "string")) {
+        out.type = "string";
+      } else if (out.enum.every(x => typeof x === "number")) {
+        out.type = "number";
+      } else if (out.enum.every(x => typeof x === "boolean")) {
+        out.type = "boolean";
+      }
+    }
+  }
+
   return out;
 }
 
-function normalizeMoonshotToolParameters(parameters: unknown): Record<string, unknown> {
+function normalizeMoonshotToolParameters(
+  parameters: unknown,
+  inlineByteBudget: MoonshotInlineByteBudget,
+): Record<string, unknown> {
   const rooted = ensureRootObjectType(parameters);
   const normalized = normalizeMoonshotSchemaNode(rooted, rooted, {
     activeRefs: new Set<string>(),
+    inlineSizeCache: new WeakMap<Record<string, unknown>, number>(),
+    inlineByteBudget,
     remainingExpansions: MOONSHOT_MAX_REF_EXPANSIONS,
     remainingNodes: MOONSHOT_MAX_SCHEMA_NODES,
   });
@@ -420,13 +618,19 @@ export function toolsToChatFormat(
   if (tools.length === 0) return undefined;
   const xaiTarget = isXaiSchemaTarget(provider);
   const moonshotTarget = !xaiTarget && isMoonshotSchemaTarget(provider);
+  const moonshotInlineByteBudget: MoonshotInlineByteBudget = {
+    remaining: MOONSHOT_MAX_INLINED_SCHEMA_BYTES,
+  };
   const formatted = tools.flatMap(t => {
     const normalized = xaiTarget
       ? normalizeXaiToolParameters(t.parameters)
       : moonshotTarget
-        ? normalizeMoonshotToolParameters(t.parameters)
+        ? normalizeMoonshotToolParameters(t.parameters, moonshotInlineByteBudget)
         : ensureRootObjectType(t.parameters);
-    const parameters = stripUnicodePropertyPatterns(stripResponsesOnlyEncryptedMarker(normalized));
+    const deepseekArtifact = isDeepseekArtifactTarget(provider, t.name, t.namespace);
+    const parameters = stripUnicodePropertyPatterns(stripResponsesOnlyEncryptedMarker(
+      deepseekArtifact ? relaxDeepseekArtifactSchema(normalized) : normalized,
+    ));
 
     if (parameters === undefined) return [];
     return [{
@@ -435,7 +639,7 @@ export function toolsToChatFormat(
         name: registry.alias(t),
         ...(t.description ? { description: t.description } : {}),
         parameters,
-        ...(t.strict !== undefined ? { strict: t.strict } : {}),
+        ...(t.strict !== undefined && !deepseekArtifact ? { strict: t.strict } : {}),
       },
     }];
   });
@@ -450,14 +654,15 @@ export function toolsToChatFormatForProvider(
   const base = toolsToChatFormat(parsed, provider, registry);
   const azureChat = isAzureOpenAiChatTarget(provider);
   const zenChat = shouldSanitizeZenToolParameters(provider);
-  if (!base || (!zenChat && !azureChat)) return base;
+  const claudeChat = isClaudeModelId(parsed._wireModelOverride ?? parsed.modelId);
+  if (!base || (!zenChat && !azureChat && !claudeChat)) return base;
   return base.map(tool => {
     if (!tool || typeof tool !== "object") return tool;
     const functionDef = (tool as { function?: Record<string, unknown> }).function;
     if (!functionDef || typeof functionDef !== "object") return tool;
     const parameters = azureChat
       ? sanitizeAzureChatToolParameters(functionDef.parameters ?? {})
-      : ensureZenRootObjectSchema(functionDef.parameters ?? {});
+      : ensureZenRootObjectSchema(functionDef.parameters ?? {}, zenChat);
     const nextFunction: Record<string, unknown> = { ...functionDef, parameters };
     // strict: true plus a flattened schema is rejected by Gemini-in-the-pool routers.
     if (azureChat) delete nextFunction.strict;
@@ -479,7 +684,7 @@ export function toolChoiceToChatFormat(
     if (tc.mode === "required" && tc.allowedTools.length === 1 && isNativeOpenAIChatTarget(provider)) {
       return {
         type: "function",
-        function: { name: registry.aliasWireName(resolveToolChoiceWireName(tools, tc.allowedTools[0])) },
+        function: { name: registry.aliasWireName(resolveToolChoiceWireName(tools, tc.allowedTools[0], tc)) },
       };
     }
     return tc.mode === "required" ? "required" : "auto";
@@ -488,7 +693,7 @@ export function toolChoiceToChatFormat(
   if ("name" in tc) {
     return {
       type: "function",
-      function: { name: registry.aliasWireName(resolveToolChoiceWireName(tools, tc.name)) },
+      function: { name: registry.aliasWireName(resolveToolChoiceWireName(tools, tc.name, tc)) },
     };
   }
   return undefined;

@@ -6,10 +6,10 @@ import type { CodexAuthPolicyConfig } from "../codex/auth-context";
 import { isCodexReserveRequestEligible } from "../codex/loopback-target";
 import type { DataPlaneAdmission } from "../server/auth-cors";
 import type { ResolvedOpenAiForwardSidecar } from "../providers/openai-sidecar";
-import { resolveSidecarAuth } from "../sidecar/auth";
+import { resolveSidecarAuth, resolveAnthropicHelperInstance, withAnthropicHelperRefusal } from "../sidecar/auth";
 import { validateXaiSearchOptions, type XaiSearchOptions } from "./xai-executor";
 import type { OcxWebSearchSidecarConfig } from "../types";
-import { DEFAULT_STALL_TIMEOUT_SEC } from "../stall-timeout";
+import { DEFAULT_STALL_TIMEOUT_SEC, providerConnectTimeoutMs, providerStallTimeoutSec } from "../stall-timeout";
 import { buildWebSearchTool, extractHostedWebSearch, WEB_SEARCH_TOOL_NAME } from "./synthetic-tool";
 import {
   findAnthropicSidecarProvider,
@@ -156,6 +156,7 @@ export function planWebSearch(
     admission?: Pick<DataPlaneAdmission, "source">;
     codexAuthPolicy?: CodexAuthPolicyConfig;
     providerName?: string;
+    routedTransport?: "http" | "runTurn";
   } = {},
 ): SidecarPlan | undefined {
   if (!parsed._webSearch || isPassthrough) return undefined;
@@ -164,18 +165,23 @@ export function planWebSearch(
   if (cfg.enabled === false) return undefined;
   const timeoutMs = cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const routedModelStallTimeoutMs = resolveRoutedModelStallTimeoutMs(cfg.routedModelStallTimeoutMs);
-  // Same `?? 200_000` default the server applies when threading connectTimeoutMs into the loop.
-  const connectTimeoutMs = config.connectTimeoutMs ?? 200_000;
+  // Only the HTTP loop waits for response headers under this deadline.
+  const connectTimeoutMs = options.routedTransport === "runTurn"
+    ? undefined : providerConnectTimeoutMs(config, provider) ?? 200_000;
   // Shared auth state (#2188): presence only — backend PREFERENCE stays with
   // resolveSidecarBackend's explicit-or-openai contract.
-  const auth = resolveSidecarAuth(config);
-  const anthropicSidecar = auth.isAnthropicAuth && auth.anthropicProviderName && auth.anthropicProvider
-    ? { providerName: auth.anthropicProviderName, provider: auth.anthropicProvider }
-    : undefined;
   const backend = resolveSidecarBackend(cfg.backend);
+  // Only the anthropic backend can be refused; an unavailable selected pool means no plan, so the
+  // main request takes the normal path instead of failing or borrowing another pool.
+  const auth = withAnthropicHelperRefusal("web-search", () => resolveSidecarAuth(config, resolveAnthropicHelperInstance(config,
+    { backendFamily: backend, anthropicInstance: cfg.anthropicInstance, parentProviderName: options.providerName })));
+  if (!auth) return undefined;
+  const anthropicSidecar = auth.isAnthropicAuth && auth.anthropicProviderName && auth.anthropicProvider
+    ? { providerName: auth.anthropicProviderName, provider: auth.anthropicProvider, config }
+    : undefined;
   const maxSearches = cfg.maxSearchesPerTurn ?? DEFAULT_MAX_SEARCHES;
   const stallTimeoutSec = webSearchStallTimeoutSec(
-    config.stallTimeoutSec,
+    providerStallTimeoutSec(config, provider),
     connectTimeoutMs,
     routedModelStallTimeoutMs,
     timeoutMs,

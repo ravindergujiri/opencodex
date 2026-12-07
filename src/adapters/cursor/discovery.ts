@@ -80,7 +80,7 @@ function inferCursorContextWindowHeuristic(modelId: string): number {
   if (id.includes("fable")) return CONTEXT_1M;
   if (id.startsWith("gpt-5.6-")) return CONTEXT_1M;
   if (id.startsWith("gpt-5") || id === "gpt-5-codex") return CONTEXT_272K;
-  if (id.startsWith("grok-4.5") || id.startsWith("grok-4.6")) return 500_000;
+  if (id.startsWith("grok-4.5") || id.startsWith("grok-4.6") || id.startsWith("grok-4.7")) return 500_000;
   if (id.startsWith("grok-")) return CONTEXT_256K;
   if (id.includes("claude")) return CONTEXT_200K;
   return CURSOR_DEFAULT_CONTEXT_WINDOW;
@@ -270,15 +270,37 @@ export function isCursorExternalWireModel(modelId: string): boolean {
  * Observed on live Cursor Connect traffic (2026-08-20): `composer-2.5` (the
  * standard, non-fast build) resumes a tool-result turn with server-side native
  * tool calls (read/grep/exec) instead of answering, or completes with zero text
- * (empty `content` + `stop`). `composer-2.5-fast` answers correctly on the same
- * resumeAction path, so only the affected id is listed here. Sending the same
- * continuation as an explicit user message (external path) makes the model
- * answer reliably.
+ * (empty `content` + `stop`). Sending the same continuation as an explicit user
+ * message (external path) makes the model answer reliably.
+ *
+ * `composer-2.5-fast` was left on resumeAction after that same capture because
+ * it answered on that path then. A later live proxy log (2026-09-21) shows
+ * `cursor/composer-2.5-fast completed with no output text and no tool call` on
+ * the Chat Completions → Responses bridge used by OpenAI-compatible clients
+ * (GJC executor). That is the same empty-stop shape, so the fast id uses the
+ * external continuation path too.
  */
 export function cursorNeedsExternalToolContinuation(modelId: string): boolean {
   if (isCursorExternalWireModel(modelId)) return true;
   const wire = cursorCodexToWireModelId(modelId).trim().toLowerCase();
-  return wire === "composer-2.5";
+  return wire === "composer-2.5" || wire === "composer-2.5-fast";
+}
+
+/**
+ * Models whose tool results are replayed as model-visible root text: every external-continuation
+ * model, plus the Auto router (wire `default`, any routing level), which still continues with a
+ * bare resumeAction.
+ *
+ * Auto builds its prompt from `rootPromptMessagesJson`; with the result only on `turns[]` it
+ * asked to run the same successful command again instead of answering (#8538). Replaying it once
+ * taught Auto to echo the `[Tool Result]` envelope as chat (#2317), so everything gated on this
+ * predicate also arms the mid-stream envelope strip and next-turn remint (src/adapters/cursor.ts).
+ * Checkpoint retention keeps {@link cursorNeedsExternalToolContinuation}: Auto's checkpoint still
+ * carries the pending tool state that full replay does not rebuild.
+ */
+export function cursorReplaysToolResultInRoot(modelId: string): boolean {
+  if (cursorNeedsExternalToolContinuation(modelId)) return true;
+  return stripCursorEffortSuffix(cursorCodexToWireModelId(modelId).trim().toLowerCase()) === CURSOR_AUTO_WIRE_MODEL_ID;
 }
 
 function stripCursorEffortSuffix(wireModelId: string): string {
@@ -305,15 +327,18 @@ export function isCursorRouterModelId(modelId: string): boolean {
 export function filterCursorConfiguredModelsByLiveDiscovery<T extends { id: string }>(
   configured: readonly T[],
   liveIds: readonly string[],
+  maxModeLiveIds: readonly string[] = [],
 ): T[] {
-  return configured.filter(model =>
-    !CURSOR_KNOWN_UNCALLABLE_MODEL_IDS.has(model.id)
-    && (
-      isCursorRouterModelId(model.id)
-      // Synthetic ultra rows ride their base model's account availability.
-      || isCursorModelAvailableForAccount(cursorUltraBaseModelId(model.id) ?? model.id, liveIds)
-    ),
-  );
+  return configured.filter(model => {
+    if (CURSOR_KNOWN_UNCALLABLE_MODEL_IDS.has(model.id)) return false;
+    if (isCursorRouterModelId(model.id)) return true;
+    const ultraBase = cursorUltraBaseModelId(model.id);
+    return isCursorModelAvailableForAccount(ultraBase ?? model.id, liveIds)
+      // Successful discovery is authoritative: synthetic ultra rows additionally require the
+      // account-specific Max Mode capability. Discovery failures bypass this filter and retain
+      // the static seed under the caller's existing degraded-catalog policy.
+      && (ultraBase === undefined || isCursorModelAvailableForAccount(ultraBase, maxModeLiveIds));
+  });
 }
 
 /**

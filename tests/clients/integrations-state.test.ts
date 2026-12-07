@@ -718,6 +718,23 @@ describe("ownership is scoped to recorded fragments", () => {
     expect(result).toEqual({ state: "current" });
   });
 
+  test("Kimi patches its TOML tables in place, so a sibling edit is not a conflict (#9152)", () => {
+    const contribution = { ...ownedContribution, clientId: "kimi" as const };
+    const result = classifyIntegration({
+      fileText: textWithExtra,
+      fileIsRegular: true,
+      parsed: documentWithExtra,
+      record: {
+        ...record,
+        clientId: "kimi",
+        configPath: "/tmp/kimi-config.toml",
+        blockFingerprint: fingerprint(canonicalContribution(contribution)),
+      },
+      contribution,
+    });
+    expect(result).toEqual({ state: "current" });
+  });
+
   // Re-serializing a whole document in these formats would drop any comments
   // the user keeps next to our block, so file-level drift stays a hard
   // conflict for every one of them — a regression that narrowed the condition
@@ -725,7 +742,6 @@ describe("ownership is scoped to recorded fragments", () => {
   for (const { clientId, configPath } of [
     { clientId: "gajae" as const, configPath: "/tmp/gajae-models.yaml" },
     { clientId: "openclaw" as const, configPath: "/tmp/openclaw.json5" },
-    { clientId: "kimi" as const, configPath: "/tmp/kimi-config.toml" },
   ]) {
     test(`${clientId} (comment-capable) still conflicts on an unrelated source edit`, () => {
       const contribution = { ...ownedContribution, clientId };
@@ -794,14 +810,31 @@ describe("installation detection is independent of config state", () => {
  * from. Rationale and the per-client table: 020 §1 amendment.
  */
 describe("the loopback-only set is one fact, read through one seam", () => {
-  test("omp, pi, kimi, gajae, dsh, mcode, zcode, prime, aside, raycast and omo are loopback-only and nobody else is", () => {
+  test("identifies exactly the registered loopback-only clients", () => {
     const loopbackOnly = INTEGRATION_CLIENT_IDS.filter(id => isLoopbackOnly(id));
-    expect(loopbackOnly).toEqual(["pi", "omp", "kimi", "gajae", "dsh", "mcode", "zcode", "prime", "aside", "raycast", "omo", "cline"]);
+    expect(loopbackOnly).toEqual(["qoder", "qoder-cn", "workbuddy", "workbuddy-ai", "pi", "omp", "kimi", "gajae", "dsh", "mcode", "zcode", "commandcode", "prime", "aside", "raycast", "omo", "cline", "droid", "gentle-shell", "t3code"]);
   });
 
   test("the registry restates nothing — it reads the export spec", () => {
     for (const id of INTEGRATION_CLIENT_IDS) {
       expect(isLoopbackOnly(id)).toBe(EXPORT_CLIENTS[id].loopbackOnly);
     }
+  });
+});
+
+describe("the managed file size bound", () => {
+  test("a config past the read bound classifies unsafe, never absent", () => {
+    mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+    const path = join(home, ".pi", "agent", "models.json");
+    writeFileSync(path, `{"pad":"${"x".repeat(4 * 1024 * 1024)}"}\n`);
+    const status = readIntegrationState(input());
+    /*
+     * Too large to read is a read failure like any other: the file reports
+     * unsafe rather than absent, so nothing mistakes it for an empty target
+     * a write could replace.
+     */
+    expect(status.state).toBe("unsafe");
+    expect(status.reason).toBe("unparseable");
+    expect(loadTarget(fileIO(), path)).toEqual({ ok: false, why: "read-failed" });
   });
 });

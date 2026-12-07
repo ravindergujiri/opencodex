@@ -1,4 +1,4 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { createKiroAdapter } from "../../src/adapters/kiro";
 import { ADAPTER_REGISTRY } from "../../src/adapters/registry";
 import { parseRequest } from "../../src/responses/parser";
@@ -6,8 +6,19 @@ import { bindTurnTerminationScope, rememberDeliveredFinalAnswer } from "../../sr
 import { conversationIdFromResponsesRequest } from "../../src/server/request-log-conversation";
 import type { OcxParsedRequest } from "../../src/types";
 import { recoverEncryptedAgentTask, resetAgentTaskRecoveryState, restoreCachedEncryptedAgentTasks } from "../../src/server/responses/agent-task-recovery";
-import { codexHeaders, encryptedInput, fakeChatGptJwt, FERNET_TASK, SECOND_FERNET_TASK, originalFetch, recoverySse, routedConfig } from "../helpers/agent-task-recovery";
+import { codexHeaders, encryptedInput, fakeChatGptJwt, FINAL_ANSWER_ENVELOPE, FERNET_TASK, SECOND_FERNET_TASK, originalFetch, recoverySse, routedConfig } from "../helpers/agent-task-recovery";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 afterEach(() => { globalThis.fetch = originalFetch; resetAgentTaskRecoveryState(); });
+
+// Direct handler dispatch never takes the writer lease that startServer would take, so it is refused.
+let releaseSpendHome: (() => void) | undefined;
+beforeEach(() => {
+  releaseSpendHome = acquireOwnedSpendHome();
+});
+afterEach(() => {
+  releaseSpendHome?.();
+  releaseSpendHome = undefined;
+});
 
 test("replay reuses admitted recovery after a tool result without another network call", async () => {
   let calls = 0;
@@ -164,7 +175,9 @@ test.each([true, false, undefined])("fresh recovery and cache-only reparse prese
       const observed = observations[index]!;
       expect(observed.cohort).toBe(cohort);
       expect(observed.thread).toBe(parentThread);
-      expect(observed.replay).toMatchObject({ clientThreadId: parentThread });
+      // A child's own thread-id owns its replay record (#8632); the parent header stays the
+      // routing/cohort identity above and remains the fallback when thread-id is absent.
+      expect(observed.replay).toMatchObject({ clientThreadId: "distinct-child-thread" });
       expect(observed.replay).toEqual(observations[0]!.replay);
       for (const body of [observed.raw, providerBodies[index]!]) {
         expect(body).toContain("Read the affinity assignment.");
@@ -176,6 +189,44 @@ test.each([true, false, undefined])("fresh recovery and cache-only reparse prese
     expect(recoveryBodies).toHaveLength(1);
     expect(recoveryBodies[0]).toContain(FERNET_TASK);
     expect(recoveryBodies[0]).not.toContain("promptCacheKeyIsSharedCohort");
+  } finally {
+    factory.mockRestore();
+  }
+});
+
+// #8787 review (PRRT_kwDOS-0Gi863ySFf): the recovery re-parse must keep Codex's own "new" turn
+// metadata, or a recovered first turn never starts a perMessageEffort history.
+test.each([true, false])("recovery re-parse keeps the Codex new-history receipt (%s)", async (isNew) => {
+  const { post, providerResponse } = await import("../helpers/agent-task-recovery");
+  let recoveries = 0;
+  globalThis.fetch = (async (url: unknown) => {
+    if (String(url).includes("chatgpt.com")) {
+      recoveries++;
+      return new Response(recoverySse("Read the receipt assignment."));
+    }
+    return providerResponse();
+  }) as typeof fetch;
+  const seen: Array<boolean | undefined> = [];
+  const createChat = ADAPTER_REGISTRY["openai-chat"].create;
+  const factory = spyOn(ADAPTER_REGISTRY["openai-chat"], "create").mockImplementation((provider, context) => {
+    const adapter = createChat(provider, context);
+    return {
+      ...adapter,
+      buildRequest(...[parsed, incoming]: Parameters<typeof adapter.buildRequest>) {
+        seen.push(parsed._codexNewHistory);
+        return adapter.buildRequest(parsed, incoming);
+      },
+    };
+  });
+  try {
+    const headers = codexHeaders("acct-caller", {
+      "x-codex-turn-metadata": JSON.stringify({ history_initialization: isNew ? "new" : "cold_resume" }),
+    });
+    const response = await post(routedConfig({ enabled: true }), "xai/grok-4.5", encryptedInput(), headers);
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(recoveries).toBe(1);
+    expect(seen).toEqual([isNew]);
   } finally {
     factory.mockRestore();
   }
@@ -262,6 +313,37 @@ test("MESSAGE cache remains isolated by message type, account, parent and sender
   const unknown = JSON.parse(JSON.stringify(encryptedMessage()).replace("Message Type: MESSAGE", "Message Type: UNKNOWN"));
   expect(await recoverEncryptedAgentTask(req, unknown, {}, config)).toBe(false);
   expect(calls).toBe(1);
+});
+
+test("FINAL_ANSWER cache stays isolated by structured recipient when the envelope names no task", async () => {
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls++;
+    return new Response(recoverySse(calls === 1 ? "Worker assignment." : "Other worker assignment."));
+  }) as typeof fetch;
+  const config = routedConfig({ enabled: true });
+  const req = new Request("http://localhost/v1/responses", { headers: codexHeaders() });
+  const scope = { parentThreadId: "parent" };
+  // Same ciphertext, sender, credentials, and Task-name-less header for both; only the
+  // structured recipient differs, so the header alone cannot separate these envelopes.
+  const finalAnswer = (recipient: string): unknown[] => [{
+    type: "agent_message",
+    author: "/root",
+    recipient,
+    content: [
+      { type: "input_text", text: FINAL_ANSWER_ENVELOPE },
+      { type: "encrypted_content", encrypted_content: FERNET_TASK },
+    ],
+  }];
+  expect(await recoverEncryptedAgentTask(req, finalAnswer("/root/worker"), {}, config, scope)).toBe(true);
+  expect(calls).toBe(1);
+  const other = finalAnswer("/root/other-worker");
+  expect(restoreCachedEncryptedAgentTasks(req, other, config, scope)).toBe(0);
+  expect(JSON.stringify(other)).toContain(FERNET_TASK);
+  expect(JSON.stringify(other)).not.toContain("Worker assignment.");
+  expect(await recoverEncryptedAgentTask(req, other, {}, config, scope)).toBe(true);
+  expect(calls).toBe(2);
+  expect(JSON.stringify(other)).toContain("Other worker assignment.");
 });
 
 

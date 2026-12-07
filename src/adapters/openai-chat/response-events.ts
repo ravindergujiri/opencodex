@@ -1,5 +1,7 @@
 import { diagnoseInvalidToolCalls, isRecord, type InvalidToolCallDiagnostic } from "./tool-call-validation";
-import type { AdapterEvent, OcxUsage } from "../../types";
+import { TranslatorBudgetExceededError, type TranslatorBudget } from "../../lib/translator-budget";
+import type { AdapterEvent, OcxProviderConfig, OcxUsage } from "../../types";
+import { createInlineThinkContentSplitter } from "../inline-think-tags";
 
 export function stopReasonFor(finishReason: unknown): "max_tokens" | "content_filter" | undefined {
   return finishReason === "length"
@@ -17,10 +19,70 @@ export function reasoningTextFrom(record: Record<string, unknown>): string | und
       : undefined;
 }
 
+type ChatContentEvent = Extract<AdapterEvent, { type: "text_delta" | "reasoning_raw_delta" | "error" }>;
+
+/** Mistral can mix typed blocks and strings in one response. Other destinations keep their parser. */
+export function chatContentEvents(content: unknown, baseUrl: string, usage?: OcxUsage, buffered = false): ChatContentEvent[] {
+  if (typeof content === "string") return content.length > 0 || buffered ? [{ type: "text_delta", text: content }] : [];
+  if (!Array.isArray(content)) return [];
+  let host: string;
+  try { host = new URL(baseUrl).hostname; } catch { return []; }
+  if (host !== "api.mistral.ai") return [];
+  const invalid = (): ChatContentEvent[] => [{
+    type: "error", status: 502, errorType: "upstream_error",
+    message: "unsupported Mistral content block", ...(usage ? { usage } : {}),
+  }];
+  const events: ChatContentEvent[] = [];
+  for (const block of content) {
+    if (!isRecord(block)) return invalid();
+    if (block.type === "text" && typeof block.text === "string") {
+      if (block.text.length > 0 || buffered) events.push({ type: "text_delta", text: block.text });
+    } else if (block.type === "thinking" && Array.isArray(block.thinking)) {
+      for (const inner of block.thinking) {
+        if (!isRecord(inner) || inner.type !== "text" || typeof inner.text !== "string") return invalid();
+        if (inner.text.length > 0) events.push({ type: "reasoning_raw_delta", text: inner.text });
+      }
+    } else return invalid();
+  }
+  return events;
+}
+
+/** Keep adjacent text together; typed reasoning flushes and resets inline-tag parsing. */
+export function createChatContentSplitter(provider: OcxProviderConfig, modelId: string | undefined, budget: TranslatorBudget) {
+  let splitter = createInlineThinkContentSplitter(provider.inlineThinkTagModels, modelId, budget);
+  return {
+    feed(event: ChatContentEvent): AdapterEvent[] {
+      if (event.type === "error") return [event];
+      if (event.type === "text_delta") return splitter.feed(event.text);
+      const pending = splitter.flush();
+      splitter.dispose();
+      splitter = createInlineThinkContentSplitter(provider.inlineThinkTagModels, modelId, budget);
+      return [...pending, event];
+    },
+    flush: () => splitter.flush(),
+    dispose: () => splitter.dispose(),
+  };
+}
+
+/** Split a buffered answer with the same typed-reasoning boundaries as a stream. */
+export function splitChatContentEvents(content: unknown, provider: OcxProviderConfig, modelId: string | undefined, budget: TranslatorBudget, usage?: OcxUsage): AdapterEvent[] {
+  const events = chatContentEvents(content, provider.baseUrl, usage, true);
+  if (events.some(event => event.type === "error")) return events;
+  const splitter = createChatContentSplitter(provider, modelId, budget);
+  try {
+    return [...events.flatMap(event => splitter.feed(event)), ...splitter.flush()];
+  } finally {
+    splitter.dispose();
+  }
+}
+
 export interface ReasoningDetailSegment {
   key: string;
   text: string;
 }
+
+const MAX_REASONING_DETAIL_KEY_BYTES = 1024;
+const MAX_REASONING_DETAIL_SEGMENTS = 1024;
 
 /**
  * Structured `reasoning_details` array (MiniMax M-series with `reasoning_split`).
@@ -35,6 +97,11 @@ export function reasoningDetailSegmentsFrom(record: Record<string, unknown>): Re
     const item: unknown = raw[i];
     if (!isRecord(item)) continue;
     if (typeof item.text !== "string" || item.text.length === 0) continue;
+    // Parsing retains nothing, so it rejects nothing. The non-streaming
+    // parseResponse path shares this function and reads only `text`; failing a
+    // whole valid response there because an opaque upstream id is long would be
+    // a new rejection unrelated to the retention bound. The key cap lives with
+    // the map that holds the key; see the tracker below.
     const key = typeof item.id === "string" && item.id.length > 0
       ? `id:${item.id}`
       : typeof item.index === "number"
@@ -43,6 +110,58 @@ export function reasoningDetailSegmentsFrom(record: Record<string, unknown>): Re
     segments.push({ key, text: item.text });
   }
   return segments;
+}
+
+/**
+ * Per-stream cumulative-snapshot store for structured `reasoning_details`. Each stream chunk
+ * repeats a detail's full text-so-far, so deltas are derived by prefix-diffing per segment key;
+ * a piece that does not extend the previous snapshot is appended whole, which keeps incremental
+ * senders parseable on the same path. Retained key+text bytes are charged to the translator
+ * budget under the `reasoning` kind, and both the key length and the segment count are capped
+ * here, where the map actually retains them, so a hostile upstream cannot grow it without bound.
+ */
+export function createReasoningDetailSnapshotTracker(budget: TranslatorBudget): {
+  ingest(segment: ReasoningDetailSegment): string | null;
+  release(): void;
+} {
+  const snapshots = new Map<string, string>();
+  const encoder = new TextEncoder();
+  let retainedBytes = 0;
+  return {
+    ingest(segment) {
+      const existing = snapshots.get(segment.key);
+      if (existing === undefined && encoder.encode(segment.key).byteLength > MAX_REASONING_DETAIL_KEY_BYTES) {
+        throw new TranslatorBudgetExceededError("reasoning", MAX_REASONING_DETAIL_KEY_BYTES);
+      }
+      if (existing === undefined && snapshots.size >= MAX_REASONING_DETAIL_SEGMENTS) {
+        throw new TranslatorBudgetExceededError("reasoning", MAX_REASONING_DETAIL_SEGMENTS);
+      }
+      const prev = existing ?? "";
+      if (segment.text === prev) return null;
+      const extendsPrev = segment.text.startsWith(prev);
+      const next = extendsPrev ? segment.text : prev + segment.text;
+      const previousBytes = existing === undefined
+        ? 0
+        : encoder.encode(segment.key).byteLength + encoder.encode(prev).byteLength;
+      const nextBytes = encoder.encode(segment.key).byteLength + encoder.encode(next).byteLength;
+      const reservation = budget.reserveTransient(nextBytes, { kind: "reasoning" });
+      try {
+        snapshots.set(segment.key, next);
+        reservation.commitRetained();
+        budget.releaseRetained(previousBytes, { kind: "reasoning" });
+        retainedBytes += nextBytes - previousBytes;
+      } catch (error) {
+        reservation.release();
+        throw error;
+      }
+      return extendsPrev ? segment.text.slice(prev.length) : segment.text;
+    },
+    release() {
+      budget.releaseRetained(retainedBytes, { kind: "reasoning" });
+      retainedBytes = 0;
+      snapshots.clear();
+    },
+  };
 }
 
 /** Single-segment `reasoning_details` entry for replaying preserved reasoning (MiniMax wire shape). */
@@ -104,14 +223,40 @@ export function unnamedToolCallEvent(usage?: OcxUsage): Extract<AdapterEvent, { 
   };
 }
 
+function usageDetail(details: unknown, key: string): unknown {
+  return details && typeof details === "object" ? (details as Record<string, unknown>)[key] : undefined;
+}
+
+/** The Chat value when it is a number (zero included), else a numeric Responses-style alias. */
+function chatOrAlias(chat: unknown, alias: unknown): number | undefined {
+  if (typeof chat === "number") return chat;
+  return typeof alias === "number" ? alias : undefined;
+}
+
+/** Details keep their historical pass-through of any defined Chat value when no number exists. */
+function chatDetailOrAlias(chat: unknown, alias: unknown): number | undefined {
+  return chatOrAlias(chat, alias) ?? (chat !== undefined ? chat as number : undefined);
+}
+
+/**
+ * Some Chat Completions gateways report usage with Responses field names (`input_tokens`,
+ * `output_tokens`, and their `*_details`), which used to record zero tokens (#9306). The
+ * standard Chat field wins whenever it carries a number, so a reported zero is kept.
+ */
 export function usageFromOpenAIChat(usage: Record<string, unknown> | undefined): OcxUsage | undefined {
   if (!usage) return undefined;
-  const promptDetails = usage.prompt_tokens_details as Record<string, number> | undefined;
-  const completionDetails = usage.completion_tokens_details as Record<string, number> | undefined;
+  const cached = chatDetailOrAlias(
+    usageDetail(usage.prompt_tokens_details, "cached_tokens"),
+    usageDetail(usage.input_tokens_details, "cached_tokens"),
+  );
+  const reasoning = chatDetailOrAlias(
+    usageDetail(usage.completion_tokens_details, "reasoning_tokens"),
+    usageDetail(usage.output_tokens_details, "reasoning_tokens"),
+  );
   return {
-    inputTokens: typeof usage.prompt_tokens === "number" ? usage.prompt_tokens : 0,
-    outputTokens: typeof usage.completion_tokens === "number" ? usage.completion_tokens : 0,
-    ...(promptDetails?.cached_tokens !== undefined ? { cachedInputTokens: promptDetails.cached_tokens } : {}),
-    ...(completionDetails?.reasoning_tokens !== undefined ? { reasoningOutputTokens: completionDetails.reasoning_tokens } : {}),
+    inputTokens: chatOrAlias(usage.prompt_tokens, usage.input_tokens) ?? 0,
+    outputTokens: chatOrAlias(usage.completion_tokens, usage.output_tokens) ?? 0,
+    ...(cached !== undefined ? { cachedInputTokens: cached } : {}),
+    ...(reasoning !== undefined ? { reasoningOutputTokens: reasoning } : {}),
   };
 }

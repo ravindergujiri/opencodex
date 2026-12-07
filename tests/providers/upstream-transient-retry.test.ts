@@ -5,10 +5,12 @@ import {
   isNonReplayableUpstreamCode,
   isTransientUpstreamStatus,
   markResponseNonReplayable,
+  markAuthoritativePreOutputRefusal,
 } from "../../src/lib/upstream-retry";
 import { transientRetryPolicyFor } from "../../src/providers/key-failover";
 import { handleChatCompletions } from "../../src/server/chat-completions";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 
 function bodyResponse(status: number, headers?: Record<string, string>): Response {
   // ReadableStream body so cancel() is observable.
@@ -36,23 +38,56 @@ describe("transientRetryPolicyFor", () => {
   });
 
   test("a bare object opts in with defaults", () => {
-    expect(transientRetryPolicyFor({ ...base, transientRetryOn5xx: {} })).toEqual({ enabled: true, attempts: 3 });
-    expect(transientRetryPolicyFor({ ...base, transientRetryOn5xx: { attempts: 5 } })).toEqual({ enabled: true, attempts: 5 });
+    expect(transientRetryPolicyFor({ ...base, transientRetryOn5xx: {} })).toEqual({ enabled: true, attempts: 3, holdMaxMs: 10_000 });
+    expect(transientRetryPolicyFor({ ...base, transientRetryOn5xx: { attempts: 5 } })).toEqual({ enabled: true, attempts: 5, holdMaxMs: 10_000 });
+    expect(transientRetryPolicyFor({ ...base, transientRetryOn5xx: { attempts: 5, holdMaxMs: 90_000 } }))
+      .toEqual({ enabled: true, attempts: 5, holdMaxMs: 90_000 });
   });
 
-  test("only key-auth openai-chat qualifies", () => {
+  test("key-auth adapters and canonical ChatGPT forward qualify", () => {
+    // The Responses passthrough lane reads this policy now, so a key-auth provider on that
+    // adapter can tune its own ladder. Before #4893 it was rejected here AND ignored there,
+    // so the option was inert in both directions while the same provider on `openai-chat`
+    // honoured it.
+    expect(transientRetryPolicyFor({
+      ...base,
+      adapter: "openai-responses",
+      transientRetryOn5xx: { attempts: 1 },
+    } as unknown as OcxProviderConfig)).toEqual({ enabled: true, attempts: 1, holdMaxMs: 10_000 });
     // The adapter gate is the accepted scope, not an incidental detail: without it any
     // generic key-auth provider would inherit the policy.
-    for (const adapter of ["openai-responses", "anthropic", "google"]) {
+    for (const adapter of ["anthropic", "google"]) {
       expect(transientRetryPolicyFor({ ...base, adapter, transientRetryOn5xx: {} } as unknown as OcxProviderConfig)).toBeNull();
     }
-    // Fail closed on credential shape: OAuth/forward/local are never replayed here.
-    for (const authMode of ["oauth", "forward", "local"]) {
-      expect(transientRetryPolicyFor({ ...base, authMode, transientRetryOn5xx: {} } as unknown as OcxProviderConfig)).toBeNull();
+    expect(transientRetryPolicyFor({
+      ...base, adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com/backend-api/codex",
+      transientRetryOn5xx: { attempts: 6 },
+    })).toEqual({ enabled: true, attempts: 6, holdMaxMs: 10_000 });
+    expect(transientRetryPolicyFor({
+      ...base, adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com/backend-api/codex",
+      transientRetryOn5xx: { enabled: true },
+    })).toBeNull();
+    // A custom forward destination does not gain an opt-in retry ladder.
+    for (const adapter of ["openai-chat", "openai-responses"]) {
+      for (const authMode of ["oauth", "forward", "local"]) {
+        expect(transientRetryPolicyFor({
+          ...base, adapter, authMode, baseUrl: "https://custom.example/v1", transientRetryOn5xx: {},
+        } as unknown as OcxProviderConfig)).toBeNull();
+      }
     }
     // An omitted authMode is the documented key-auth default for custom providers.
     expect(transientRetryPolicyFor({ adapter: "openai-chat", transientRetryOn5xx: {} } as unknown as OcxProviderConfig))
-      .toEqual({ enabled: true, attempts: 3 });
+      .toEqual({ enabled: true, attempts: 3, holdMaxMs: 10_000 });
+  });
+
+  test("extended overload waits require an enabled, explicitly budgeted canonical subscription", () => {
+    const canonical = { ...base, adapter: "openai-responses", authMode: "forward",
+      baseUrl: "https://chatgpt.com/backend-api/codex" } as const;
+    const policy = { attempts: 3, overloadBackoff: "extended" } as const;
+    expect(transientRetryPolicyFor({ ...canonical, transientRetryOn5xx: policy })).toEqual({ ...policy, enabled: true, holdMaxMs: 10_000 });
+    expect(transientRetryPolicyFor({ ...canonical, transientRetryOn5xx: { overloadBackoff: "extended" } })).toBeNull();
+    expect(transientRetryPolicyFor({ ...canonical, transientRetryOn5xx: { ...policy, enabled: false } })).toBeNull();
+    expect(transientRetryPolicyFor({ ...base, transientRetryOn5xx: policy })).toEqual({ enabled: true, attempts: 3, holdMaxMs: 10_000 });
   });
 });
 
@@ -194,6 +229,25 @@ describe("fetchWithTransientRetry", () => {
     expect(first.__wasCancelled()).toBe(true);
   });
 
+  test("a slow attempt is returned, unless it is an authoritative pre-output refusal", async () => {
+    const slow = async () => { await new Promise(resolve => setTimeout(resolve, 150)); return bodyResponse(503); };
+    let calls = 0;
+    const slowSend = async () => { calls++; return slow(); };
+    const returned = await fetchWithTransientRetry(slowSend, { attempts: 5, slowAttemptMs: 50 });
+    expect(returned.status).toBe(503);
+    expect(calls).toBe(1);
+
+    calls = 0;
+    const retried = await fetchWithTransientRetry(async () => {
+      calls++;
+      const response = await slow();
+      if (calls === 1) markAuthoritativePreOutputRefusal(response);
+      return response;
+    }, { attempts: 5, slowAttemptMs: 50 });
+    expect(retried.status).toBe(503);
+    expect(calls).toBe(2);
+  });
+
   test("exhausts attempts on persistent 502 and returns the final 502 with body intact", async () => {
     let calls = 0;
     const res = await fetchWithTransientRetry(async () => { calls++; return bodyResponse(502); }, { slowAttemptMs: 60_000 });
@@ -275,24 +329,31 @@ describe("native Chat completions and the replay refusal", () => {
       },
     } as unknown as OcxConfig;
 
-    const response = await handleChatCompletions(
-      new Request("http://localhost/v1/chat/completions", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          model: "replay-refusal-fixture/model",
-          messages: [{ role: "user", content: "ping" }],
+    // Taken after the inherited test home is in effect so native Chat can record its send.
+    const releaseSpendHome = acquireOwnedSpendHome();
+    try {
+      const response = await handleChatCompletions(
+        new Request("http://localhost/v1/chat/completions", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "replay-refusal-fixture/model",
+            messages: [{ role: "user", content: "ping" }],
+          }),
         }),
-      }),
-      config,
-      { model: "", provider: "" },
-    );
+        config,
+        { model: "", provider: "" },
+      );
 
-    expect(sends).toBe(1);
-    expect(response.status).toBe(429);
-    expect(response.headers.get("Retry-After")).toBeNull();
-    expect(await response.json()).toMatchObject({
-      error: { code: "upstream_reset_replay_refused" },
-    });
+      expect(sends).toBe(1);
+      expect(response.status).toBe(429);
+      expect(response.headers.get("Retry-After")).toBeNull();
+      expect(await response.json()).toMatchObject({
+        error: { code: "upstream_reset_replay_refused" },
+      });
+    } finally {
+      // Released after the response body is consumed so no stream retains the ledger owner.
+      releaseSpendHome();
+    }
   });
 });

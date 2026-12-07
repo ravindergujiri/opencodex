@@ -4,6 +4,49 @@ The remote hub lets one machine hold the models and credentials while other mach
 and browsers use them. Four questions come up constantly, and three of them have
 answers that are easy to guess wrong.
 
+## Discover locally, manage the intended machine
+
+`ocx help connect`, `ocx help hub` and the
+[access/remote chapter](01_surface_access-remote.md) are offline discovery.
+`ocx connect status --json` reports the local connection. Before live management,
+run readiness and version checks on the machine serving the management API.
+A connected Hub client can relay allowlisted account, cached quota and usage reads. The
+local admin token admits the CLI read, and the Hub verifies the enrolled relay credential.
+The relayed dashboard can sign out its own Hub GUI session. Use the Hub dashboard
+directly for other management writes and reads outside the allowlist.
+Local config and local Lab commands still refer to this machine's files.
+`ocx config show --source` explains the local config load. Check `source`,
+`error`, and `warnings` rather than treating exit 0 as validation success;
+it is not a dump of effective live settings on the Home. Use the feature's own
+read command on the intended management host for that question.
+
+Read connection status again after an authorized connect, rotation or disconnect.
+A saved connection, completed catalog transfer, client-file rewrite and healthy
+remote service are separate observations; retain partial/refused outcomes.
+
+### Usage targets and companion views
+
+`ocx usage` on a connected client uses its enrolled data key for the Hub's
+self-scoped `/v1/usage` report. It does not expose account breakdowns or other
+clients' records. Exact provider/model filters and custom windows retain that
+scope; `--search` selects model rows locally after the scoped read and leaves
+its totals intact. `--api-key-id` is refused on connected clients; use the Hub's
+management host for an authorized selected-key report.
+
+`ocx companion usage --json` is a management read of saved companion settings
+and today's/30-day usage on one pinned runtime. It applies that runtime's saved
+model selection and provider exclusions. This is distinct from connected-client
+self usage and from the inference-only loopback companion listener below.
+It neither relays management through a connected client nor falls back to local
+usage. Inspect each range's availability, `partial`, and settings fallback flags;
+the three reads do not form an atomic snapshot. See [the recipe](03_recipes.md#29-read-the-saved-companion-usage-view).
+
+`ocx remote-workspace hub status`, `runtimes` and `sessions` inspect the serving
+runtime's Hub inventory. They can invoke its existing discovery/probe work.
+Available empty inventory differs from unavailable/nonzero. Remote browser
+navigation, browser-session controls and paired-session SSH/link flows remain
+with their owning UI; an inventory read does not grant their authority.
+
 ## One port, and what runs on it
 
 A hub's data plane is one port. Remote machines dial `hostname:port` with their own
@@ -25,6 +68,11 @@ credential, through the **loopback companion listener**:
 has to learn a new port. Setting a `port` (`{ "enabled": true, "port": 10104 }`) still
 works and puts the two surfaces on separate ports; local integrations then follow the
 listener's port.
+
+This listener is unauthenticated: every process and OS user on the hub machine can spend
+its provider credentials and quota, and can exhaust the shared turn capacity remote
+clients depend on. Enable it only on a dedicated single-tenant host — on a shared or
+multi-tenant host, omit `unauthenticatedLoopbackListener` entirely.
 
 The port-less form is refused on a loopback or wildcard `hostname` — `127.0.0.1`,
 `localhost`, `0.0.0.0`, `::` — because the public listener already holds that loopback
@@ -272,6 +320,87 @@ protocol version, API key id, selected clients, and three health fields worth ch
 | `Key rotation` | `recovery-required` means a rotation was interrupted. Re-run `connect rotate` to commit or abort it. |
 | `Catalog` | `unsafe` means the catalog bytes are not the ones this connection wrote. |
 
+To sync only while that reading still holds, pass what you read back to sync:
+`ocx sync --expect-link <link.linkId>` on a Remote Link Child, or
+`ocx sync --expect-hub-key <apiKeyId>` on a hub client. If the machine was disconnected or
+relinked in between, the sync changes nothing and exits 5 with a JSON `phase` line on stderr
+([04_failure_semantics.md](04_failure_semantics.md#a-pinned-sync-that-refuses-exit-5)).
+
+On the Home, `ocx sync` fans out only after it commits a current catalog. Use `--local-only`
+to suppress propagation, `--json` to inspect Home and Child results, and `--child <linkId>`
+(repeatable) to fan out only to those links (the others read `not-selected`). Fan-out asks a Child to
+restart Codex only with `--restart-children` (app-servers) or `--restart-children=codex --yes`: each
+Child is synced first, and its restart, never its sync, is skipped while it relays a model request
+(`restart-skipped:link-active`), on Windows and on `ocx-child`, with exit 6. A Child held by a Child
+operation is skipped as `child-busy`. Its pinned sync can still restart its own OpenCodex client runtime after applying changed Home settings.
+A Child sync already running can continue after the Home times out its local SSH process.
+
+### Checking Children from the Home (`ocx link check`)
+
+`ocx link check --link-id <id>` (repeatable) or `ocx link check --all` runs one observe job on the
+Home: one SSH call per Home-initiated Child, up to 60 s, three at a time. It runs the Child's gated
+`ocx update --plan`, which only computes, so it changes no install. A POSIX Child older than 2.97.0
+answers with a refusal and costs one more read-only call for its version (item `owner-action`,
+reason `legacy-ocx`); a Windows Child that old reports the version it sent over the link instead.
+Client-initiated links and `ocx-child` Children are reported without SSH. The command polls the job
+every 2 s and prints the final `ocx.link.child-job/1` document
+([02_json_shapes.md](02_json_shapes.md#remote-link-child-block-and-job-document)); `--no-wait` prints the
+queued job. One operation runs per link on a running Home: a single-link request for a link another job
+holds answers 409, and in a multi-link job that link's item ends `busy` (`link-operation-in-progress`).
+
+`ocx link status` asks the Home for each row's `child` block: installed and running versions, the
+update route from the last check, whether the Child last pulled the Home's current catalog, and whether
+a relayed model request is running. An older Home omits the block.
+
+### Operating Children from the Home (`ocx link sync|restart-codex|update`)
+
+Three more verbs run on Home-initiated Children over the same pinned SSH trust and print the same
+`ocx.link.child-job/1` document as `check`. Pick the smallest one that fixes what the operator sees:
+
+- `ocx link sync --link-id <id>` (repeatable, or `--all`) runs the pinned `sync --expect-link` the
+  `ocx sync` fan-out runs, from 2.93.0. Use it when a Child's catalog or settings are behind.
+- `ocx link restart-codex --link-id <id> --yes` restarts the Child's Codex app-servers so a running
+  Codex reloads the catalog (the about-258k context symptom); `--scope codex` also quits and relaunches the
+  desktop app. `ocx link sync --link-id <id> --restart-app-server-only` does the sync and the restart together;
+  `--restart-codex` there needs `--yes`. A restart names exactly one link; `--all` is refused.
+- `ocx link update --link-id <id> --yes` (or `--all --yes`) updates the Child's OpenCodex to the Home's
+  version through the Child's own updater, one Child at a time, then resyncs. It needs a Child at
+  2.97.0 or later; older Children report `owner-action` `legacy-ocx` and receive no update command.
+
+`--yes` confirms that running work on the Child ends: a restart ends the Codex turns there, and an update
+restarts the Child's OpenCodex and ends the turns relayed for it. Never pass `--yes` or run
+`ocx link update --all` on your own initiative; ask the operator first, because an update cannot be
+taken back from the Home. A restart is withheld while the Home is relaying a model request for that
+Child (`restart-skipped:link-active`, exit 6); try again when the Child is idle. A Child older than 2.69
+is seen as busy only once its response starts for a non-streaming request, so a restart sent while such
+a request is still running can end it.
+
+A link Responses WebSocket that closed while Codex was busy, or a Home that stopped uncleanly, can leave the Child
+held: `ocx link status` shows `child.holds` with each hold's reasons, and restarts are withheld the same way.
+`--ignore-activity` on a one-link `ocx link sync ... --restart-*` or `ocx link restart-codex` restarts past
+that check and ends the running work; `ocx link activity clear --link-id <id>` forgets one link's holds. Both are
+the operator's decision: never pass them on your own initiative, and nothing applies them automatically.
+
+Windows Children take `sync` only: restarts are `unsupported` (`windows-restart`) and orchestrated updates
+`unsupported` (`windows-apply`). `ocx-child` Children report restart and update `unsupported`. The CLI
+verbs need a Home bound to loopback; on any other Home they exit 1, these operations are not available
+there, and the dashboard has no controls for them. While a job holds a link, `ocx link revoke` on it is refused with 409 `link_operation_in_progress` (it does not wait); while a revoke runs, a job for that link is refused the same way, or its item ends `busy`.
+
+### Automatic catalog fan-out and the Child policy (`ocx link policy`)
+
+On a Home with links, a Home catalog change reaches each eligible Child without anyone running
+`ocx sync`: about 60 s after the change settles, the Home runs the same pinned sync as `ocx link sync`
+(no Codex restart unless `childCodexRestart` enables one) on every connected, Home-initiated Child whose last Home-run sync predates the change. A
+busy Child is synced only when its Codex settings already match the Home and its runtime restarted after that apply; failures back off from 5
+minutes to 6 hours. Automatic jobs show `trigger: "auto"` in the job document.
+
+`ocx link policy` (no flags) reads the knobs: `catalogFanout` (`auto` default, or `manual`),
+`childCodexRestart` (`never` default, or `app-server-when-idle`), `updates` (`auto-when-idle`
+default, `notify`, `off`) and `idleAfterMs` (`--idle-after-minutes <1-60>`, default 10). Changing the
+Child policy needs the operator's request; reading it does not. A `warning: "policy-file-invalid"`
+means fan-out and updates are off; a save keeps unnamed settings off, so re-enabling needs `--catalog-fanout auto` and an `--updates` mode. The fan-out fixes the Child's
+catalog file; a Codex app-server already running there keeps its old list until restarted. This release stores `updates` but starts no automatic update yet.
+
 ## Key rotation is a two-step commit
 
 Starting a rotation issues the new key while **the old key stays valid**. The dashboard
@@ -314,6 +443,16 @@ A remote browser logging itself out (`/api/session/logout`) is a third, separate
 It ends a browser session; it does not disconnect a client or revoke a key.
 
 ### When `disconnect` refuses, that is the safety property
+
+When the operator has explicitly authorized recovery of a disconnected installation with a
+leftover token, `ocx disconnect --orphaned-token --yes` preserves the service-token files in a
+private backup. It refuses pending or connected client state, a Hub, admission-token use,
+installed or unverified service definitions, and live or unverified client runtimes. Inspect the
+bind, API keys, token environment and `ocx service status`; manage a Hub credential through the
+Hub service. It does not prove the tokens belonged to a link or restore lost connection settings.
+Report the printed backup location; to restore, stop OpenCodex and move the saved files back only
+if their original names are absent. Never read or print their contents. Do not add `--yes` without
+the operator's explicit authorization.
 
 Do not work around these. Each one means unwinding would damage state that
 `disconnect` cannot prove is safe to touch.

@@ -8,7 +8,10 @@ import { afterEach, beforeEach, describe, expect, setDefaultTimeout, spyOn, test
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { saveConfig } from "../../src/config";
+import * as proxyEnv from "../../src/lib/proxy-env";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
+import { setRelayPlatformForTests } from "../../src/server/responses/passthrough-delivery";
 import {
   clearAccountQuota,
   updateAccountQuota,
@@ -28,7 +31,7 @@ import {
   resetSubagentModelFallbackStateForTests,
   setSubagentQuotaPrimeForTests,
 } from "../../src/codex/subagent-model-fallback";
-import { resetCodexModelEntitlementCacheForTests } from "../../src/codex/model-entitlements";
+import { resetCodexModelEntitlementCacheForTests, resolveCodexModelEntitlements } from "../../src/codex/model-entitlements";
 import { getMainAccountPlan, setMainAccountPlan } from "../../src/codex/main-account";
 import { resolveCodexAuthContext, type CodexAuthContext } from "../../src/codex/auth-context";
 import { handleResponses } from "../../src/server/responses";
@@ -43,6 +46,8 @@ import {
   encryptedInput as recoverableEncryptedInput,
   recoverySse,
 } from "../helpers/agent-task-recovery";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { daybreakAlias, daybreakBlueRow, daybreakEntitlements } from "../helpers/codex-daybreak-roster";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 setDefaultTimeout(30_000);
@@ -52,6 +57,8 @@ const originalNow = Date.now;
 let testDir: string;
 let previousOpencodexHome: string | undefined;
 let previousCodexHome: string | undefined;
+let releaseSpendHome: (() => void) | undefined;
+let poolFetchSpy: ReturnType<typeof spyOn> | undefined;
 
 beforeEach(() => {
   testDir = mkdtempSync(join(tmpdir(), "ocx-subagent-hr-"));
@@ -59,6 +66,8 @@ beforeEach(() => {
   previousCodexHome = process.env.CODEX_HOME;
   process.env.OPENCODEX_HOME = testDir;
   process.env.CODEX_HOME = testDir;
+  // Direct handler dispatches need the writer lease that startServer normally holds.
+  releaseSpendHome = acquireOwnedSpendHome();
   clearThreadAccountMap();
   clearCodexUpstreamHealth();
   clearAccountQuota();
@@ -71,6 +80,11 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  poolFetchSpy?.mockRestore();
+  poolFetchSpy = undefined;
+  // Release before home teardown to prevent Windows removal failures and a live unlinked database.
+  releaseSpendHome?.();
+  releaseSpendHome = undefined;
   globalThis.fetch = originalFetch;
   Date.now = originalNow;
   clearThreadAccountMap();
@@ -218,6 +232,27 @@ function codexRosterKey(headers: Headers): string {
   return headers.get("chatgpt-account-id") ?? headers.get("authorization") ?? "";
 }
 
+const blueModels = [daybreakAlias, daybreakBlueRow.slug];
+
+function blueRoster(): Response {
+  const models = [{ slug: daybreakAlias }, daybreakBlueRow].map(row => ({ ...row, supported_in_api: true, visibility: "list" }));
+  return Response.json({ models });
+}
+
+function mockPoolBlueRoster(config: OcxConfig, account: "a" | "b"): void {
+  // Stored credentials need the fixture home's account routing config even for /models.
+  saveConfig(config);
+  const otherFetch = globalThis.fetch;
+  globalThis.fetch = (async (input, init) => {
+    const headers = new Headers(init?.headers);
+    if (isCodexModelsFetch(input) && headers.get("chatgpt-account-id") === `pool_acc_${account}`) {
+      return headers.get("authorization") === `Bearer pool-${account}_token` ? blueRoster() : codexRosterResponse([]);
+    }
+    return otherFetch(input, init);
+  }) as typeof fetch;
+  poolFetchSpy = spyOn(proxyEnv, "configuredOutboundFetch").mockImplementation((input, init) => globalThis.fetch(input, init));
+}
+
 function installCodexRosterMock(rostersByCredential: Readonly<Record<string, readonly string[]>>): void {
   globalThis.fetch = (async (input, init) => {
     if (isCodexModelsFetch(input)) {
@@ -289,6 +324,7 @@ async function postDirectCodex(
   options: Parameters<typeof handleResponses>[3] = {},
   headers: HeadersInit = {},
 ): Promise<Response> {
+  mockPoolBlueRoster(config, "a");
   return handleResponses(
     new Request("http://localhost/v1/responses", {
       method: "POST",
@@ -315,12 +351,13 @@ function unsupportedCodexModelResponse(model: string): Response {
 }
 
 function entitlementSnapshot(grants: Readonly<Record<string, readonly string[]>>) {
+  const blueAccounts = Object.entries(grants).filter(([, models]) => models.includes(daybreakBlueRow.slug)).map(([id]) => id);
   return {
+    ...daybreakEntitlements(blueAccounts),
     modelsByAccount: new Map(
-      Object.entries(grants).map(([accountId, models]) => [accountId, new Set(models)]),
+      Object.entries(grants).map(([id, models]) => [id, new Set(models)]),
     ),
     confirmedAccountIds: new Set(Object.keys(grants)),
-    credentialIdentities: new Map<string, string>(),
   };
 }
 
@@ -827,27 +864,14 @@ describe("native fallback account preview", () => {
     // Make a stale account choice observable at the fallback boundary: preview must
     // apply the first snapshot and move to pool-b before checking model health.
     noteSubagentModelFailure("gpt-daybreak-blue-latest", "429", cfg, "pool-a", now);
-    const previewSnapshot = {
-      modelsByAccount: new Map([
-        ["pool-a", new Set(["gpt-5.6-sol"])],
-        ["pool-b", new Set(["gpt-5.6-sol", "gpt-daybreak-blue-latest"])],
-      ]),
-      confirmedAccountIds: new Set(["pool-a", "pool-b"]),
-      credentialIdentities: new Map<string, string>(),
-    };
-    const finalSnapshot = {
-      modelsByAccount: new Map([
-        ["pool-a", new Set(["gpt-5.6-sol", "gpt-daybreak-blue-latest"])],
-        ["pool-b", new Set(["gpt-5.6-sol"])],
-      ]),
-      confirmedAccountIds: new Set(["pool-a", "pool-b"]),
-      credentialIdentities: new Map<string, string>(),
-    };
+    const previewSnapshot = entitlementSnapshot({ "pool-a": ["gpt-5.6-sol"], "pool-b": ["gpt-5.6-sol", ...blueModels] });
+    const finalSnapshot = entitlementSnapshot({ "pool-a": ["gpt-5.6-sol", ...blueModels], "pool-b": ["gpt-5.6-sol"] });
     let entitlementCalls = 0;
     let finalAuth: CodexAuthContext | undefined;
     const logCtx: RequestLogContext = { model: "", provider: "" };
     const capture = { urls: [] as string[], bodies: [] as string[], auths: [] as Array<string | null> };
     mockUpstream(capture);
+    mockPoolBlueRoster(cfg, "a");
 
     const response = await postSpawn(
       cfg,
@@ -866,9 +890,13 @@ describe("native fallback account preview", () => {
     expect(entitlementCalls).toBe(2);
     // Final auth is authoritative and sees the second snapshot, not the preview snapshot.
     expect(finalAuth).toMatchObject({ kind: "pool", accountId: "pool-a" });
+    if (finalAuth?.kind === "pool") expect(finalAuth.accessToken).toBe("pool-a_token");
     expect((logCtx as unknown as Record<string, unknown>).subagentModelFallbackTo)
       .toBe("gpt-daybreak-blue-latest");
-    expect(capture.auths[0]).toContain("pool-a_token");
+    // A pool quota prime can reach /wham/usage before or after the response send.
+    // Only the response wire proves that final-route auth used the second snapshot.
+    expect(capture.urls.flatMap((url, index) => url.endsWith("/codex/responses")
+      ? [capture.auths[index]] : [])).toEqual(["Bearer pool-a_token"]);
   });
 
   test("pending preview entitlement errors release admission after preserving the original path", async () => {
@@ -1081,14 +1109,7 @@ describe("native fallback account preview", () => {
       now,
       resetAt: Math.floor((now + 60 * 60_000) / 1_000),
     });
-    const entitlementSnapshot = {
-      modelsByAccount: new Map([
-        ["__main__", new Set(["gpt-daybreak-blue-latest"])],
-        ["pool-b", new Set(["gpt-daybreak-blue-latest"])],
-      ]),
-      confirmedAccountIds: new Set(["__main__", "pool-b"]),
-      credentialIdentities: new Map<string, string>(),
-    };
+    const entitlementSnapshot = daybreakEntitlements(["__main__", "pool-b"]);
     const mainExclusions: boolean[] = [];
     let selectionReleases = 0;
     let claimCalls = 0;
@@ -1105,6 +1126,7 @@ describe("native fallback account preview", () => {
     let finalAuth: CodexAuthContext | undefined;
     const capture = { urls: [] as string[], bodies: [] as string[], auths: [] as Array<string | null> };
     mockUpstream(capture);
+    mockPoolBlueRoster(cfg, "b");
 
     const response = await postSpawn(
       cfg,
@@ -1756,12 +1778,12 @@ describe("account-gated retry entitlement boundary", () => {
     let fetchCalls = 0;
     globalThis.fetch = (async () => {
       fetchCalls += 1;
-      if (fetchCalls <= 2) return unsupportedCodexModelResponse(model);
+      if (fetchCalls <= 2) return unsupportedCodexModelResponse(daybreakBlueRow.slug);
       return Response.json({
         id: "resp_retry_fenced",
         object: "response",
         status: "completed",
-        model,
+        model: daybreakBlueRow.slug,
         output: [],
       });
     }) as typeof fetch;
@@ -1771,9 +1793,9 @@ describe("account-gated retry entitlement boundary", () => {
       { model, input: "hello", stream: false },
       {
         turnAdmissionLease,
-        resolveCodexModelEntitlements: async (_config, resolveOptions) => {
+        resolveCodexModelEntitlements: async (config, resolveOptions) => {
           mainExclusions.push(resolveOptions?.excludeAccountIds?.has("__main__") === true);
-          return entitlementSnapshot({ "pool-a": [model] });
+          return resolveCodexModelEntitlements(config, resolveOptions);
         },
       },
     );
@@ -1799,16 +1821,14 @@ describe("account-gated retry entitlement boundary", () => {
         callerRosterReads += 1;
         expect(headers.get("authorization")).toBe("Bearer caller-codex-token");
         expect(headers.get("chatgpt-account-id")).toBe("caller-main-account");
-        return Response.json({
-          models: [{ slug: model, supported_in_api: true, visibility: "list" }],
-        });
+        return blueRoster();
       }
       observed.push({
         authorization: headers.get("authorization"),
         accountId: headers.get("chatgpt-account-id"),
       });
       return observed.length === 1
-        ? unsupportedCodexModelResponse(model)
+        ? unsupportedCodexModelResponse(daybreakBlueRow.slug)
         : Response.json({ id: "caller-main-success", status: "completed", output: [] });
     }) as typeof fetch;
 
@@ -1819,7 +1839,7 @@ describe("account-gated retry entitlement boundary", () => {
         resolveCodexModelEntitlements: async () => {
           entitlementCalls += 1;
           return entitlementCalls === 1
-            ? entitlementSnapshot({ "pool-a": [model] })
+            ? entitlementSnapshot({ "pool-a": blueModels })
             : entitlementSnapshot({ "pool-a": ["gpt-5.6-sol"] });
         },
       },
@@ -1849,17 +1869,17 @@ describe("account-gated retry entitlement boundary", () => {
       const headers = new Headers(init?.headers);
       if (new URL(String(input)).pathname.endsWith("/models")) {
         callerRosterReads += 1;
-        return Response.json({ models: [{ slug: model, supported_in_api: true, visibility: "list" }] });
+        return blueRoster();
       }
       observed.push({ authorization: headers.get("authorization"), accountId: headers.get("chatgpt-account-id") });
-      return observed.length === 1 ? unsupportedCodexModelResponse(model)
+      return observed.length === 1 ? unsupportedCodexModelResponse(daybreakBlueRow.slug)
         : Response.json({ id: "unexpected-source-credential-retry", status: "completed", output: [] });
     }) as typeof fetch;
     const response = await postDirectCodex(cfg, { model: "gpt-5.6-luna", input: "hello", stream: false }, {
       admission: { kind: "environment", source: "dedicated" },
       resolveCodexModelEntitlements: async () => {
         entitlementCalls += 1;
-        return entitlementCalls === 1 ? entitlementSnapshot({ "pool-a": [model] })
+        return entitlementCalls === 1 ? entitlementSnapshot({ "pool-a": blueModels })
           : entitlementSnapshot({ "pool-a": ["gpt-5.6-sol"] });
       },
     }, {
@@ -1889,7 +1909,7 @@ describe("account-gated retry entitlement boundary", () => {
     let firstAuth: CodexAuthContext | undefined;
     const upstreamResponses: Response[] = [];
     globalThis.fetch = (async () => {
-      const response = unsupportedCodexModelResponse(model);
+      const response = unsupportedCodexModelResponse(daybreakBlueRow.slug);
       upstreamResponses.push(response);
       return response;
     }) as typeof fetch;
@@ -1901,7 +1921,7 @@ describe("account-gated retry entitlement boundary", () => {
         onCodexAuthContextResolved: (ctx) => { firstAuth ??= ctx; },
         resolveCodexModelEntitlements: async () => {
           entitlementCalls += 1;
-          if (entitlementCalls === 1) return entitlementSnapshot({ "pool-a": [model] });
+          if (entitlementCalls === 1) return entitlementSnapshot({ "pool-a": blueModels });
           throw new TypeError("first-refresh programmer sentinel");
         },
       },
@@ -1915,7 +1935,7 @@ describe("account-gated retry entitlement boundary", () => {
     Date.now = () => probeAt + CODEX_QUOTA_PROBE_INTERVAL_MS;
     const nextProbe = await resolveCodexAuthContext(new Headers(), cfg, "pool", {
       modelId: model,
-      resolveCodexModelEntitlements: async () => entitlementSnapshot({ "pool-a": [model] }),
+      resolveCodexModelEntitlements: async () => entitlementSnapshot({ "pool-a": blueModels }),
     });
     expect((nextProbe as { probeLeaseId?: string }).probeLeaseId).toBeTruthy();
     expect((nextProbe as { probeLeaseId?: string }).probeLeaseId).not.toBe(firstProbeLeaseId);
@@ -1938,7 +1958,7 @@ describe("account-gated retry entitlement boundary", () => {
     let firstAuth: CodexAuthContext | undefined;
     const upstreamResponses: Response[] = [];
     globalThis.fetch = (async () => {
-      const response = unsupportedCodexModelResponse(model);
+      const response = unsupportedCodexModelResponse(daybreakBlueRow.slug);
       upstreamResponses.push(response);
       return response;
     }) as typeof fetch;
@@ -1952,14 +1972,14 @@ describe("account-gated retry entitlement boundary", () => {
           entitlementCalls += 1;
           if (entitlementCalls === 1) {
             return entitlementSnapshot({
-              "pool-a": [model],
+              "pool-a": blueModels,
               "pool-b": ["gpt-5.6-sol"],
             });
           }
           if (entitlementCalls === 2) {
             return entitlementSnapshot({
               "pool-a": ["gpt-5.6-sol"],
-              "pool-b": [model],
+              "pool-b": blueModels,
             });
           }
           throw new TypeError("alternate programmer sentinel");
@@ -1976,7 +1996,7 @@ describe("account-gated retry entitlement boundary", () => {
     const nextProbe = await resolveCodexAuthContext(new Headers(), cfg, "pool", {
       modelId: model,
       resolveCodexModelEntitlements: async () => entitlementSnapshot({
-        "pool-a": [model],
+        "pool-a": blueModels,
         "pool-b": ["gpt-5.6-sol"],
       }),
     });
@@ -1994,7 +2014,7 @@ describe("account-gated retry entitlement boundary", () => {
     const upstreamResponses: Response[] = [];
     globalThis.fetch = (async () => {
       fetchCalls += 1;
-      const response = unsupportedCodexModelResponse(model);
+      const response = unsupportedCodexModelResponse(daybreakBlueRow.slug);
       upstreamResponses.push(response);
       return response;
     }) as typeof fetch;
@@ -2005,7 +2025,7 @@ describe("account-gated retry entitlement boundary", () => {
       {
         resolveCodexModelEntitlements: async () => {
           entitlementCalls += 1;
-          if (entitlementCalls <= 2) return entitlementSnapshot({ "pool-a": [model] });
+          if (entitlementCalls <= 2) return entitlementSnapshot({ "pool-a": blueModels });
           throw new TypeError("retry programmer sentinel");
         },
       },
@@ -2150,9 +2170,16 @@ describe("native passthrough terminal finalization", () => {
     const terminals: ResponsesTerminalStatus[] = [];
     mockSseUpstream(sseBody);
 
-    const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
-    // Force win32 so eager-relay decision path is reachable via streamMode override.
-    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    // darwin, not win32, because this pair is about streamMode choosing the path. On win32 a
+    // turn that needs a client rewrite takes the eager relay unconditionally (#864), so the
+    // legacy half could never be legacy there and the marker assertion below would be a lie.
+    // darwin is the platform where the configured mode actually decides.
+    //
+    // The claim is also narrowed to the relay decision itself: overwriting process.platform
+    // globally redirects filesystem, ACL and state-directory identity too, and the spend-ledger
+    // owner lowercases its home on win32, which on a case-sensitive filesystem is a different
+    // directory. That made the send unreservable and the turn delivered no terminal at all.
+    setRelayPlatformForTests("darwin");
     try {
       const response = await postSpawn(
         cfg,
@@ -2161,6 +2188,12 @@ describe("native passthrough terminal finalization", () => {
           onNativePassthroughTerminal: (status) => terminals.push(status),
         },
       );
+      // Asserted before the callback is inspected, so a turn that never delivered says so
+      // instead of presenting as a missing callback.
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toContain("text/event-stream");
+      // The relay path this case exists to exercise, proven rather than assumed.
+      expect(isEagerRelaySseResponse(response)).toBe(streamMode === "eager-relay");
       const responseText = await response.text();
       // Allow inspection consumer microtasks to settle.
       await Bun.sleep(20);
@@ -2170,7 +2203,7 @@ describe("native passthrough terminal finalization", () => {
         responseText,
       };
     } finally {
-      if (platformDescriptor) Object.defineProperty(process, "platform", platformDescriptor);
+      setRelayPlatformForTests(undefined);
     }
   }
 

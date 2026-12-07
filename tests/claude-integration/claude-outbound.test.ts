@@ -1,4 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { saveConfig } from "../../src/config";
+import { startServer } from "../../src/server";
+import type { OcxConfig } from "../../src/types";
+import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
+import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { redirectCanonicalCodexTo } from "../helpers/pool-retry-harness";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   anthropicErrorBody,
   anthropicErrorType,
@@ -20,7 +29,7 @@ const streamBudgets = new WeakMap<ReadableStream<Uint8Array>, TranslatorBudget>(
 function responsesSseToAnthropicSse(
   upstream: ReadableStream<Uint8Array>,
   model: string,
-  opts: { pingIntervalMs?: number; translatorBudget?: TranslatorBudget } = {},
+  opts: { pingIntervalMs?: number; translatorBudget?: TranslatorBudget; inputTokenFloor?: number } = {},
 ): ReadableStream<Uint8Array> {
   const translatorBudget = opts.translatorBudget ?? createTestTranslatorBudget();
   const stream = responsesSseToAnthropicSseProduction(upstream, model, {
@@ -233,6 +242,44 @@ describe("claude outbound SSE", () => {
       cache_read_input_tokens: 100,
       cache_creation_input_tokens: 5,
     });
+   expect(events.find(event => event.name === "message_delta")!.data.usage).toEqual({
+     input_tokens: 15,
+     output_tokens: 30,
+     cache_read_input_tokens: 100,
+     cache_creation_input_tokens: 5,
+   });
+ });
+
+  test("a caller-counted prompt reaches message_start when the upstream reports none early", async () => {
+    // The path this report came from: the internal bridge attaches usage: null to its lifecycle
+    // frames, so #4891 has nothing to publish and the first frame used to claim an empty prompt.
+    const upstream = [
+      sse("response.created", { response: { id: "resp_floor", status: "in_progress", usage: null } }),
+      sse("response.in_progress", { response: { id: "resp_floor", status: "in_progress", usage: null } }),
+      sse("response.output_text.delta", { delta: "ready" }),
+      sse("response.completed", {
+        response: {
+          status: "completed",
+          usage: {
+            input_tokens: 120,
+            output_tokens: 30,
+            input_tokens_details: { cached_tokens: 100, cache_write_tokens: 5 },
+          },
+        },
+      }),
+    ].join("");
+
+    const events = await collectEvents(responsesSseToAnthropicSse(
+      streamFrom(upstream),
+      "claude-ocx-test",
+      { inputTokenFloor: 97_000 },
+    ));
+    expect(events.find(event => event.name === "message_start")!.data.message.usage).toEqual({
+      input_tokens: 97_000,
+      output_tokens: 0,
+    });
+    // The floor is a first-frame courtesy, never a claim about the upstream tokenizer: the
+    // terminal frame is still the authoritative count and is untouched by it.
     expect(events.find(event => event.name === "message_delta")!.data.usage).toEqual({
       input_tokens: 15,
       output_tokens: 30,
@@ -241,7 +288,63 @@ describe("claude outbound SSE", () => {
     });
   });
 
-  test("message_start documents unknown pre-content usage as zero while terminal usage stays authoritative", async () => {
+  test("confirmed early usage outranks the caller floor", async () => {
+    // An upstream measurement beats the proxy counting its own outbound prompt, always. The
+    // floor exists for the destinations that report nothing before content, not beside them.
+    const earlyUsage = {
+      input_tokens: 120,
+      output_tokens: 0,
+      input_tokens_details: { cached_tokens: 100, cache_write_tokens: 5 },
+    };
+    const upstream = [
+      sse("response.in_progress", { response: { id: "resp_both", status: "in_progress", usage: earlyUsage } }),
+      sse("response.output_text.delta", { delta: "ready" }),
+      sse("response.completed", { response: { status: "completed", usage: { ...earlyUsage, output_tokens: 30 } } }),
+    ].join("");
+
+    const events = await collectEvents(responsesSseToAnthropicSse(
+      streamFrom(upstream),
+      "claude-ocx-test",
+      { inputTokenFloor: 97_000 },
+    ));
+    expect(events.find(event => event.name === "message_start")!.data.message.usage).toEqual({
+      input_tokens: 15,
+      output_tokens: 0,
+      cache_read_input_tokens: 100,
+      cache_creation_input_tokens: 5,
+    });
+  });
+
+  test("a floor that measures nothing is not published", async () => {
+    // Zero and negative are not measurements of a prompt, and a fractional token is not a token.
+    // A caller that cannot count must not be able to turn that into a number on the wire.
+    const upstream = [
+      sse("response.created", { response: { id: "resp_no_floor", status: "in_progress", usage: null } }),
+      sse("response.output_text.delta", { delta: "ready" }),
+      sse("response.completed", { response: { status: "completed", usage: { input_tokens: 5, output_tokens: 1 } } }),
+    ].join("");
+
+    for (const inputTokenFloor of [0, -1, Number.NaN]) {
+      const events = await collectEvents(responsesSseToAnthropicSse(
+        streamFrom(upstream),
+        "claude-ocx-test",
+        { inputTokenFloor },
+      ));
+      expect({ inputTokenFloor, usage: events.find(event => event.name === "message_start")!.data.message.usage })
+        .toEqual({ inputTokenFloor, usage: { input_tokens: 0, output_tokens: 0 } });
+    }
+
+    const fractional = await collectEvents(responsesSseToAnthropicSse(
+      streamFrom(upstream),
+      "claude-ocx-test",
+      { inputTokenFloor: 12.7 },
+    ));
+    expect(fractional.find(event => event.name === "message_start")!.data.message.usage)
+      .toEqual({ input_tokens: 12, output_tokens: 0 });
+  });
+
+
+  test("message_start reports zero only when the caller supplies no measurement either", async () => {
     const upstream = [
       sse("response.created", { response: { id: "resp_terminal_usage", status: "in_progress", usage: null } }),
       sse("response.output_text.delta", { delta: "ready" }),
@@ -258,8 +361,17 @@ describe("claude outbound SSE", () => {
     ].join("");
 
     const events = await collectEvents(responsesSseToAnthropicSse(streamFrom(upstream), "claude-ocx-test"));
-    // Zero is the documented honest placeholder when no input measurement has arrived. Do not
-    // replace it with an estimate or delay the first content frame to await terminal usage.
+    // No caller floor and no early upstream usage: there is nothing to report, and the
+    // Anthropic schema makes the field required, so zero is what goes out. This is the case the
+    // Lab conformance executor exercises, and it is unchanged.
+    //
+    // This case used to read "zero is the documented honest placeholder ... do not replace it
+    // with an estimate", and the position narrowed rather than reversed. Zero is not honest
+    // about a prompt that exists: it asserts an empty one, which is what showed a Paseo context
+    // ring at a few hundred tokens for a turn whose own context command reported ~97k (#4857).
+    // When the caller HAS counted the prompt it forwarded, publishing that count beats
+    // publishing a false one -- see the three floor cases in this file. What survives from the
+    // old position is its second half: the first content frame is never delayed to await usage.
     expect(events.find(event => event.name === "message_start")!.data.message.usage).toEqual({
       input_tokens: 0,
       output_tokens: 0,
@@ -716,7 +828,7 @@ describe("claude outbound SSE", () => {
     const names = events.map(e => e.name);
     // open text block is closed before the error event
     expect(names).toEqual(["message_start", "ping", "content_block_start", "content_block_delta", "content_block_stop", "error"]);
-    expect(events.at(-1)!.data).toEqual({ type: "error", error: { type: "rate_limit_error", message: "rate limited" } });
+    expect(events.at(-1)!.data).toEqual({ type: "error", error: { type: "rate_limit_error", message: "The provider rate limit was reached; retry later." } });
   });
 
   test("incomplete(max_output_tokens) -> max_tokens; EOF w/o terminal fails closed", async () => {
@@ -746,7 +858,7 @@ describe("claude outbound SSE", () => {
       sse("response.failed", { response: { status: "failed", error: { status: 502, message: "bad gateway" } } }),
     ].join("");
     const events = await collectEvents(responsesSseToAnthropicSse(streamFrom(upstream), "m"));
-    expect(events.at(-1)!.data).toEqual({ type: "error", error: { type: "overloaded_error", message: "bad gateway" } });
+    expect(events.at(-1)!.data).toEqual({ type: "error", error: { type: "overloaded_error", message: "The provider failed to complete the request." } });
   });
 
   test("pre-output heartbeat stays transport-only before an initial error", async () => {
@@ -758,7 +870,7 @@ describe("claude outbound SSE", () => {
     const events = await collectEvents(responsesSseToAnthropicSse(streamFrom(upstream), "m", { pingIntervalMs: 0 }));
     expect(events.map(event => event.name)).toEqual(["ping", "error"]);
     expect(events.some(event => event.name === "message_start")).toBe(false);
-    expect(events.at(-1)!.data).toEqual({ type: "error", error: { type: "overloaded_error", message: "bad gateway" } });
+    expect(events.at(-1)!.data).toEqual({ type: "error", error: { type: "overloaded_error", message: "The provider failed to complete the request." } });
   });
 
   test("failed with NO status (relaySseWithFailedTail synthetic tail) -> default 500 -> overloaded_error", async () => {
@@ -769,7 +881,7 @@ describe("claude outbound SSE", () => {
     const events = await collectEvents(responsesSseToAnthropicSse(streamFrom(upstream), "m"));
     expect(events.at(-1)!.data).toEqual({
       type: "error",
-      error: { type: "overloaded_error", message: "Upstream stream terminated unexpectedly" },
+      error: { type: "overloaded_error", message: "The provider failed to complete the request." },
     });
   });
 
@@ -791,7 +903,7 @@ describe("claude outbound SSE", () => {
     const events = await collectEvents(responsesSseToAnthropicSse(streamFrom(upstream), "m"));
     expect(events.at(-1)!.data).toEqual({
       type: "error",
-      error: { type: "rate_limit_error", message: "Cursor rate limit exceeded: quota exhausted" },
+      error: { type: "rate_limit_error", message: "The provider rate limit was reached; retry later." },
     });
   });
 
@@ -808,7 +920,7 @@ describe("claude outbound SSE", () => {
     const events = await collectEvents(responsesSseToAnthropicSse(streamFrom(upstream), "m"));
     expect(events.at(-1)!.data).toEqual({
       type: "error",
-      error: { type: "authentication_error", message: "Cursor authentication failed: expired token" },
+      error: { type: "authentication_error", message: "The provider rejected the configured credentials." },
     });
   });
 
@@ -825,7 +937,7 @@ describe("claude outbound SSE", () => {
     const events = await collectEvents(responsesSseToAnthropicSse(streamFrom(upstream), "m"));
     expect(events.at(-1)!.data).toEqual({
       type: "error",
-      error: { type: "invalid_request_error", message: "Cursor context limit exceeded" },
+      error: { type: "invalid_request_error", message: "prompt is too long: The request exceeds the model's context window.", code: "context_length_exceeded" },
     });
   });
 
@@ -842,7 +954,7 @@ describe("claude outbound SSE", () => {
     const events = await collectEvents(responsesSseToAnthropicSse(streamFrom(upstream), "m"));
     expect(events.at(-1)!.data).toEqual({
       type: "error",
-      error: { type: "overloaded_error", message: "Cursor server overloaded: unavailable" },
+      error: { type: "overloaded_error", message: "The provider is temporarily unavailable; retry later." },
     });
   });
 
@@ -873,7 +985,7 @@ describe("claude outbound SSE", () => {
       type: "error",
       error: {
         type: "overloaded_error",
-        message: "upstream stream produced malformed tool call arguments",
+        message: "The provider failed to complete the request.",
       },
     });
   });
@@ -888,7 +1000,7 @@ describe("claude outbound SSE", () => {
       },
     });
     const events = await collectEvents(responsesSseToAnthropicSse(boom, "m"));
-    expect(events.at(-1)!.data).toMatchObject({ type: "error", error: { type: "api_error", message: "proxy-internal read failure" } });
+    expect(events.at(-1)!.data).toMatchObject({ type: "error", error: { type: "api_error", message: "The proxy could not reach or read the provider." } });
   });
 
   test("incomplete(content_filter) -> refusal stop_reason", async () => {
@@ -925,7 +1037,7 @@ describe("claude outbound SSE", () => {
         type: "error",
         error: {
           type: "overloaded_error",
-          message: "Kiro produced no final answer on its bounded completion retry",
+          message: "The provider stream ended before the request completed.",
         },
       },
     });
@@ -939,7 +1051,7 @@ describe("claude outbound SSE", () => {
       type: "error",
       error: {
         type: "overloaded_error",
-        message: "upstream response was incomplete (reasoning_only_kiro_fallback)",
+        message: "The provider stream ended before the request completed.",
       },
     });
   });
@@ -1073,6 +1185,18 @@ describe("claude outbound non-stream + helpers", () => {
   test("usage mapping tolerates missing fields", () => {
     expect(anthropicUsage(undefined)).toEqual({ input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 });
     expect(anthropicUsage({ input_tokens: 7, output_tokens: 2 })).toEqual({ input_tokens: 7, output_tokens: 2, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 });
+  });
+
+  test("a 1-hour cache write survives the Responses round trip as the cache_creation split", async () => {
+    const { responsesUsage } = await import("../../src/bridge/internal");
+    const wire = responsesUsage({
+      inputTokens: 160, outputTokens: 10, cachedInputTokens: 40, cacheReadInputTokens: 40,
+      cacheCreationInputTokens: 20, cacheCreation1hInputTokens: 15,
+    });
+    expect(anthropicUsage(wire)).toEqual({
+      input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 40, cache_creation_input_tokens: 20,
+      cache_creation: { ephemeral_5m_input_tokens: 5, ephemeral_1h_input_tokens: 15 },
+    });
   });
 });
 
@@ -1690,5 +1814,140 @@ describe("deferred Claude thinking order", () => {
       await reader.cancel();
       reader.releaseLock();
     }
+  });
+});
+
+describe("Messages ingress context errors", () => {
+  let home: string;
+  let previousHome: string | undefined;
+  let isolated: IsolatedCodexHome;
+  const originalFetch = globalThis.fetch;
+  const originalWebSocket = globalThis.WebSocket;
+
+  beforeEach(() => {
+    previousHome = process.env.OPENCODEX_HOME;
+    home = mkdtempSync(join(tmpdir(), "ocx-messages-context-"));
+    process.env.OPENCODEX_HOME = home;
+    isolated = installIsolatedCodexHome("ocx-messages-context-codex-");
+  });
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    globalThis.WebSocket = originalWebSocket;
+    isolated.restore();
+    if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
+    else process.env.OPENCODEX_HOME = previousHome;
+    removeTreeWithRetry(home);
+  });
+
+  const contextError = {
+    type: "invalid_request_error", code: "context_length_exceeded", message: "Synthetic input context limit exceeded",
+  };
+  function failedSse(error: Record<string, unknown>): Response {
+    const frame = { type: "response.failed", response: { status: "failed", error } };
+    return new Response(`event: response.failed\ndata: ${JSON.stringify(frame)}\n\n`, {
+      headers: { "Content-Type": "text/event-stream" },
+    });
+  }
+
+  async function withMessages(upstreamResponse: () => Response, stream: boolean, check: (response: Response, hits: () => number) => Promise<void>, canonical = false) {
+    let hits = 0;
+    const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() { hits++; return upstreamResponse(); } });
+    let server: ReturnType<typeof startServer> | undefined;
+    try {
+      let canonicalSends = 0;
+      const config = { port: 0, hostname: "127.0.0.1", defaultProvider: "native", providers: {
+        native: { adapter: "openai-responses", baseUrl: `${upstream.url.origin}/v1`, authMode: "forward", allowPrivateNetwork: true },
+      } } as OcxConfig;
+      if (canonical) {
+        config.providers.native!.baseUrl = "https://chatgpt.com/backend-api/codex";
+        // This fixture owns HTTP/SSE only; keep native WSS off the real service.
+        redirectCanonicalCodexTo(upstream.url.toString());
+        globalThis.fetch = ((input, init) => {
+          const url = input instanceof Request ? input.url : String(input);
+          if (url === "https://chatgpt.com/backend-api/codex/responses") {
+            canonicalSends++;
+            return originalFetch(new URL("/v1/responses", upstream.url), init);
+          }
+          // A fixture must never make an unmocked external call.
+          if (!url.startsWith("http://127.0.0.1:") && !url.startsWith("http://localhost:")) {
+            throw new Error("unexpected external request in context fixture");
+          }
+          return originalFetch(input, init);
+        }) as typeof fetch;
+      }
+      saveConfig(config);
+      server = startServer(0);
+      const response = await fetch(new URL("/v1/messages", server.url), {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "native/gpt-test", stream, max_tokens: 32, messages: [{ role: "user", content: "synthetic input" }] }),
+      });
+      await check(response, () => hits);
+      if (canonical) expect(canonicalSends).toBe(1);
+    } finally {
+      try { await server?.stop(true); }
+      finally { await upstream.stop(true); }
+    }
+  }
+
+  async function expectContext(response: Response, stream: boolean) {
+    expect(response.headers.has("retry-after")).toBe(false);
+    const text = await response.text();
+    expect(text).not.toContain("private-413-marker");
+    if (stream && response.headers.get("content-type")?.includes("text/event-stream")) {
+      expect(response.status).toBe(200);
+      const frames = text.split("\n\n").filter(frame => frame.includes("event: error"));
+      expect(frames).toHaveLength(1);
+      expect(text).not.toContain("event: message_start");
+      expect(text).not.toContain("event: message_stop");
+      const line = frames[0]!.split("\n").find(line => line.startsWith("data:"))!;
+      expect(JSON.parse(line.slice(5))).toMatchObject({ type: "error", error: { type: "invalid_request_error", code: "context_length_exceeded" } });
+    } else {
+      expect(response.status, text).toBe(400);
+      expect(JSON.parse(text)).toMatchObject({ type: "error", error: { type: "invalid_request_error", code: "context_length_exceeded" } });
+    }
+  }
+
+  describe("Messages context failures preserve terminal semantics", () => {
+    for (const stream of [false, true]) {
+      test(`canonical native terminal reaches the Messages wire (stream=${stream})`, async () => {
+        await withMessages(() => failedSse(contextError), stream, async (response, hits) => {
+          await expectContext(response, stream);
+          expect(hits()).toBe(1);
+        }, true);
+      });
+      test(`classified terminal SSE stays terminal (stream=${stream})`, async () => {
+        await withMessages(() => failedSse(contextError), stream, async (response, hits) => {
+          await expectContext(response, stream);
+          expect(hits()).toBe(1);
+        });
+      });
+      test(`provider 413 becomes a safe context error (stream=${stream})`, async () => {
+        await withMessages(() => Response.json({ message: "private-413-marker" }, { status: 413 }), stream, async (response, hits) => {
+          await expectContext(response, stream);
+          expect(hits()).toBe(1);
+        });
+      });
+      test(`non-2xx context error preserves code and suppresses retry hint (stream=${stream})`, async () => {
+        await withMessages(() => Response.json({ error: contextError }, { status: 400, headers: { "Retry-After": "7" } }), stream, async (response, hits) => {
+          await expectContext(response, stream);
+          expect(hits()).toBe(1);
+        });
+      });
+      test(`failed Responses JSON retains context identity (stream=${stream})`, async () => {
+        await withMessages(() => Response.json({ id: "resp_context", object: "response", status: "failed", error: contextError, output: [] }), stream, async (response, hits) => {
+          await expectContext(response, stream);
+          expect(hits()).toBe(1);
+        });
+      });
+    }
+    test("unknown collected failure remains 502 and does not gain context identity", async () => {
+      await withMessages(() => failedSse({ type: "server_error", code: "upstream_server_error", message: "synthetic upstream failure" }), false, async (response, hits) => {
+        expect(response.status).toBe(502);
+        const body = await response.json();
+        expect(body.error.type).toBe("overloaded_error");
+        expect(body.error.code).toBeUndefined();
+        expect(hits()).toBe(1);
+      });
+    });
   });
 });

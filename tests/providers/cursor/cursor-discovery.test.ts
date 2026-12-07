@@ -24,6 +24,8 @@ import {
   recordObservedCursorContextWindow,
   resetObservedCursorContextWindowsForTests,
 } from "../../../src/adapters/cursor/discovery";
+import { resolveCursorSelection } from "../../../src/adapters/cursor/catalog";
+import { getProviderRegistryEntry } from "../../../src/providers/registry";
 
 describe("Cursor discovery metadata", () => {
   test("no-vision list is a curated explicit subset of the static seed", () => {
@@ -76,12 +78,71 @@ describe("Cursor discovery metadata", () => {
     expect(ids).toContain("gpt-5.5-extra");
     expect(ids).toContain("grok-4.6");
     expect(ids).not.toContain("grok-4.6-fast");
+    expect(ids).toContain("grok-4.7");
+    expect(ids).not.toContain("grok-4.7-fast");
+    expect(cursorModelContextWindows(CURSOR_STATIC_MODELS)["grok-4.7"]).toBe(500_000);
     expect(ids).not.toContain("composer-2");
     // `auto` mirrors the jawcode SOT `default` entry (200k), not the generic fallback window.
     for (const id of CURSOR_ROUTER_MODEL_IDS) {
       expect(cursorModelContextWindows(CURSOR_STATIC_MODELS)[id]).toBe(200_000);
     }
     expect(cursorModelContextWindows(CURSOR_STATIC_MODELS)["composer-2.5-fast"]).toBe(200_000);
+  });
+
+  test("a live Muse Spark roster reaches the picker through its seed row (#4820)", () => {
+    // Live discovery filters the CONFIGURED roster; it never iterates a live-only id. A family
+    // absent from CURSOR_CAPABILITIES therefore stayed invisible no matter what GetUsableModels
+    // returned, which is why six advertised Muse variants produced no Cursor row.
+    const liveMuseIds = [
+      "muse-spark-1.3-minimal",
+      "muse-spark-1.3-low",
+      "muse-spark-1.3-medium",
+      "muse-spark-1.3-high",
+      "muse-spark-1.3-xhigh",
+      "muse-spark-1.3-max",
+    ];
+    const ids = cursorModelIds(CURSOR_STATIC_MODELS);
+
+    expect(ids).toContain("muse-spark-1.3");
+    expect(isCursorModelAvailableForAccount("muse-spark-1.3", liveMuseIds)).toBe(true);
+    expect(
+      filterCursorConfiguredModelsByLiveDiscovery(
+        CURSOR_STATIC_MODELS.filter(model => model.id === "muse-spark-1.3"),
+        liveMuseIds,
+      ).map(model => model.id),
+    ).toEqual(["muse-spark-1.3"]);
+    expect(cursorModelContextWindows(CURSOR_STATIC_MODELS)["muse-spark-1.3"]).toBe(1_048_576);
+    // The base row is one umbrella row, not six effort rows.
+    expect(ids.filter(id => id.startsWith("muse-spark"))).toEqual(["muse-spark-1.3"]);
+  });
+
+  test("Gemini 4 Hydrogen and Carbon are cataloged with Cursor's documented ladders (#8918)", () => {
+    const ids = cursorModelIds(CURSOR_STATIC_MODELS);
+    const efforts = cursorModelReasoningEfforts(CURSOR_STATIC_MODELS);
+    const windows = cursorModelContextWindows(CURSOR_STATIC_MODELS);
+    const cursor = getProviderRegistryEntry("cursor");
+    for (const [id, ladder, wireDefault] of [
+      ["gemini-4-hydrogen", ["low", "medium", "high", "xhigh"], "high"],
+      ["gemini-4-carbon", ["low", "medium", "high"], undefined],
+    ] as const) {
+      expect(ids).toContain(id);
+      expect(cursor?.models).toContain(id);
+      expect(efforts[id]).toEqual([...ladder]);
+      expect(windows[id]).toBe(1_048_576);
+      expect(cursor?.modelDefaultReasoningEfforts?.[id]).toBe(wireDefault);
+      for (const level of ladder) {
+        expect(resolveCursorSelection(id, level).wireId).toBe(`${id}-${level}`);
+        // Live discovery keeps the seed row when the account's roster lists any of its tiers.
+        expect(filterCursorConfiguredModelsByLiveDiscovery(
+          CURSOR_STATIC_MODELS.filter(model => model.id === id),
+          [`${id}-${level}`],
+        ).map(model => model.id)).toEqual([id]);
+      }
+      expect(isCursorModelAvailableForAccount(id, ["gemini-4-argon-high"])).toBe(false);
+      expect(ids.filter(row => row.startsWith(id))).toEqual([id]);
+    }
+    // Carbon has no xhigh rung: an xhigh request clamps to high rather than inventing a wire id.
+    expect(resolveCursorSelection("gemini-4-carbon", "xhigh").wireId).toBe("gemini-4-carbon-high");
   });
 
   test("auto is not activated by live GetUsableModels wire ids alone", () => {
@@ -112,6 +173,10 @@ describe("Cursor discovery metadata", () => {
     expect(isCursorModelAvailableForAccount("grok-4.6", ["cursor-grok-4.6-xhigh"])).toBe(true);
     expect(isCursorModelAvailableForAccount("grok-4.6-fast", ["cursor-grok-4.6-xhigh-fast"])).toBe(true);
     expect(isCursorModelAvailableForAccount("grok-4.6", ["cursor-grok-4.6-xhigh-fast"])).toBe(true);
+    expect(isCursorModelAvailableForAccount("grok-4.7", ["grok-4.7-xhigh"])).toBe(true);
+    expect(isCursorModelAvailableForAccount("grok-4.7-fast", ["grok-4.7-xhigh-fast"])).toBe(true);
+    expect(isCursorModelAvailableForAccount("grok-4.7", ["grok-4.7-xhigh-fast"])).toBe(true);
+    expect(isCursorModelAvailableForAccount("grok-4.7", ["cursor-grok-4.6-xhigh"])).toBe(false);
     expect(isCursorModelAvailableForAccount("gpt-5.4", ["cursor-gpt-5.4-high"])).toBe(true);
     // Prefixed sibling rejection: cursor- prefix must not bypass sibling-model checks.
     expect(isCursorModelAvailableForAccount("gpt-5.5", ["cursor-gpt-5.5-extra-high"])).toBe(false);
@@ -134,6 +199,12 @@ describe("Cursor discovery metadata", () => {
       ["cursor-grok-4.6-xhigh", "cursor-grok-4.6-xhigh-fast"],
     );
     expect(grok46.map(model => model.id)).toEqual(["grok-4.6", "grok-4.6-fast"]);
+
+    const grok47 = filterCursorConfiguredModelsByLiveDiscovery(
+      [{ id: "grok-4.7" }, { id: "grok-4.7-fast" }],
+      ["grok-4.7-xhigh", "grok-4.7-xhigh-fast"],
+    );
+    expect(grok47.map(model => model.id)).toEqual(["grok-4.7", "grok-4.7-fast"]);
   });
 
   test("live discovery filter always keeps all router levels when GetUsableModels omits them", () => {
@@ -179,6 +250,8 @@ describe("Cursor discovery metadata", () => {
     expect(inferCursorContextWindow("glm-5.2")).toBe(1_000_000);
     expect(inferCursorContextWindow("grok-4.3")).toBe(256_000);
     expect(inferCursorContextWindow("grok-4.6")).toBe(500_000);
+    expect(inferCursorContextWindow("grok-4.7")).toBe(500_000);
+    expect(inferCursorContextWindow("grok-4.7-xhigh-fast")).toBe(500_000);
     expect(inferCursorContextWindow("gpt-5.5")).toBe(272_000);
   });
 
@@ -199,6 +272,8 @@ describe("Cursor discovery metadata", () => {
       { id: "grok-4.3", supportsReasoningEffort: true },
       { id: "grok-4.6", supportsReasoningEffort: true },
       { id: "grok-4.6-fast", supportsReasoningEffort: true },
+      { id: "grok-4.7", supportsReasoningEffort: true },
+      { id: "grok-4.7-fast", supportsReasoningEffort: true },
       { id: "unknown-reasoning-model", supportsReasoningEffort: true },
       { id: "composer-2.5", supportsReasoningEffort: false },
     ]);
@@ -210,6 +285,8 @@ describe("Cursor discovery metadata", () => {
     expect(efforts["grok-4.3"]).toEqual([]);
     expect(efforts["grok-4.6"]).toEqual(["low", "medium", "high", "xhigh"]);
     expect(efforts["grok-4.6-fast"]).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(efforts["grok-4.7"]).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(efforts["grok-4.7-fast"]).toEqual(["low", "medium", "high", "xhigh"]);
     expect(efforts["unknown-reasoning-model"]).toEqual([]);
     expect(efforts["composer-2.5"]).toEqual([]);
   });
@@ -228,8 +305,8 @@ describe("Cursor discovery metadata", () => {
   test("routes composer-2.5 tool continuations through the external userMessageAction path", () => {
     expect(cursorNeedsExternalToolContinuation("composer-2.5")).toBe(true);
     expect(cursorNeedsExternalToolContinuation("cursor/composer-2.5")).toBe(true);
-    expect(cursorNeedsExternalToolContinuation("composer-2.5-fast")).toBe(false);
-    expect(cursorNeedsExternalToolContinuation("cursor/composer-2.5-fast")).toBe(false);
+    expect(cursorNeedsExternalToolContinuation("composer-2.5-fast")).toBe(true);
+    expect(cursorNeedsExternalToolContinuation("cursor/composer-2.5-fast")).toBe(true);
     expect(cursorNeedsExternalToolContinuation("auto")).toBe(false);
     expect(cursorNeedsExternalToolContinuation("gpt-5.6-sol")).toBe(true);
   });

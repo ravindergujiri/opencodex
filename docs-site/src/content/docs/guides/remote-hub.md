@@ -3,6 +3,8 @@ title: Remote Hub Deployment
 description: Run a one-port opencodex hub on Linux, macOS, or Docker with a loopback companion listener, a self-provisioned data token, ocx hub invite, a loopback-only management ingress, Tailscale Serve, and headless OAuth.
 ---
 
+For SSH machine links, see [Remote Link](/guides/remote-link/).
+
 An opencodex hub keeps provider credentials and usage state on one host while authenticated clients
 use its data plane remotely. The browser-facing management plane is separate: an optional listener
 binds only `127.0.0.1`, serves the dashboard and `/api/*`, and is intended to sit behind Tailscale
@@ -21,12 +23,25 @@ public-internet surface and is outside this deployment model.
 
 With management ingress enabled, the local dashboard command opens `http://127.0.0.1:<management port>` so the address matches the IPv4-only listener without resolving `localhost`.
 
+Client configurations exported or applied through that dashboard still target the inference
+listener, not the management port. Local clients use the configured loopback companion port
+(or the actual public listener port when the companion has no explicit port).
+
 ## Trust and consent boundaries
 
 - Provider and OAuth credentials stay on the hub. Never copy them into a client, image layer,
   service definition, support bundle, screenshot, or command line.
 - The data admission token is delivered through the owner-only `service-api-token` file or
   `OCX_API_TOKEN_FILE`. It is not a management credential.
+- A configured client's `allowedModels` must include both the executor and any separately billed
+  Advisor model used by managed native Anthropic Messages. Bare model IDs and the hub's configured
+  `provider/model` names are accepted. A disallowed or unnamed Advisor destination returns HTTP 403
+  before provider dispatch; provider-only and unrestricted keys retain their existing scope.
+- GitHub Copilot Auto rechecks the concrete model selected during negotiation and
+  renewal. A model outside the client's allowed scope ends the request with
+  `model_not_allowed_for_key` (HTTP 403 before streaming, or a terminal error in
+  an already-started stream). Credential rotation or a fallback target cannot
+  override that refusal.
 - A raw management admin token can perform ordinary administration, but it cannot mint a browser
   session or authorize consent-bearing actions such as starring the repository. Those actions
   require a server-issued `gui-session`, matching browser origin, and CSRF token.
@@ -45,7 +60,13 @@ Connect with exactly one transient authority source. The authority is read from 
 written to config or the token file:
 
 ```bash
-ocx connect https://hub-name.tailnet-name.ts.net --pairing-code-stdin
+# Bash only: if using zsh, run bash first in this terminal.
+# Bash: enter the one-time code without echoing it or putting it in shell history.
+read -r -s -p 'Pairing code: ' pairing_code; printf '\n'
+printf '%s\n' "$pairing_code" | ocx connect https://hub-name.tailnet-name.ts.net:8443 \
+  --management-url https://hub-name.tailnet-name.ts.net \
+  --pairing-code-stdin
+unset pairing_code
 ocx connect status
 ocx sync
 ```
@@ -60,13 +81,30 @@ The hub automatically issues a per-client key. The client writes it to the exist
 `service-api-token` file, never `config.json`. While connected, usage comes from the hub usage store
 filtered to that client's stable `apiKeyId`. After disconnect, usage comes from the local store.
 OpenCodex does not mirror usage between the two stores.
+`ocx service uninstall` removes the local service but preserves an existing key when the client is
+connected, its connection metadata is invalid or mismatched, or a pending connection marker matches
+the current key. A valid marker for an older key does not retain an unrelated service key.
+If a marker is unsafe, malformed, or unreadable, token cleanup cannot be verified;
+the command warns instead of claiming the key was kept. Use `ocx disconnect` to remove a connected
+client's local key and state.
+
+If a client saved a remote `http://` Hub URL before the secure transport rule, its Hub
+operations now return `insecure_http_refused`. Run `ocx disconnect` locally, then reconnect
+to the Hub with `https://` (or use loopback HTTP when both sides are on the same machine).
 
 Rotate a connected client with a fresh transient authority:
 
 ```bash
-ocx connect rotate --pairing-code-stdin
-# or, only over HTTPS:
-ocx connect rotate --admin-token-stdin
+# Bash only: if using zsh, run bash first in this terminal.
+# Bash: choose one authority source.
+read -r -s -p 'Pairing code: ' pairing_code; printf '\n'
+printf '%s\n' "$pairing_code" | ocx connect rotate --pairing-code-stdin
+unset pairing_code
+
+# Alternatively, only over HTTPS, use the management admin token:
+read -r -s -p 'Admin token: ' admin_token; printf '\n'
+printf '%s\n' "$admin_token" | ocx connect rotate --admin-token-stdin
+unset admin_token
 ```
 
 Rotation keeps the old and new data keys valid for at most ten minutes under the same `apiKeyId`.
@@ -76,7 +114,7 @@ authority; recovery probes both files before committing or restoring. Never dele
 recovery reports that both candidates were rejected.
 
 `ocx disconnect` is local and works while the hub is offline. It restores local client state and
-does not revoke the hub key. After disconnect, revoke that key from **Integrations → API Keys** on
+does not revoke the hub key. After disconnect, revoke that key from **Connect → API Keys** on
 the hub. `ocx connect revoke --admin-token-stdin` is available only while still connected and uses
 the persisted `apiKeyId`; it accepts no id override. Browser session logout/expiry is separate from
 data-key rotation, revocation, and disconnect.
@@ -99,17 +137,85 @@ same answer as `runtimeRole` plus a `remoteHub` block whose `stateSource` is `hu
 reports `unavailable` with an instruction to upgrade the hub rather than silently falling back to
 local login state, and `ocx config show` on a client prints a `_remoteHub` note saying the
 credentials and model availability live on the hub. The hub read uses the per-client data key
-only; no admin token and no provider secret ever reaches a client.
+only. Provider secrets stay on the Hub.
 
 `ocx status` makes a live hub-state request only when the saved connection still matches the
 status snapshot and the data-token file matches that connection. If either check fails, it skips
 the request and shows matching cached hub state, or `unavailable` if no matching cache exists.
+
+### Management reads from a connected client
+
+`ocx account list` authenticates to the client listener with the local admin token. The Hub
+issues a separate read credential during enrollment with a pairing code or an admin token.
+The client stores only the scoped credential in `hub-management-session.json`, with mode
+`0600` on POSIX or owner-only access on Windows. Each read also proves possession of the
+current enrolled data key. The Hub checks the exact method, path and query before serving
+cached or stored information. A cache miss does not start a provider probe or refresh.
+
+| Method | Local path | Allowed query keys |
+| --- | --- | --- |
+| GET, HEAD | `/api/codex-auth/accounts` | — |
+| GET, HEAD | `/api/codex-auth/active` | — |
+| GET, HEAD | `/api/oauth/providers` | — |
+| GET, HEAD | `/api/oauth/accounts` | `provider` (required) |
+| GET, HEAD | `/api/providers/keys` | `name` (required, positional key IDs and status) |
+| GET, HEAD | `/api/provider-quotas` | — |
+| GET, HEAD | `/api/quota-pool` | `refresh` (accepted and ignored) |
+| GET, HEAD | `/api/usage` | `range`, `surface`, `provider`, `model`, `since`, `until` |
+
+The key listing exposes the position, active state and paused state of each row. Use the Hub
+directly for durable account IDs, labels and key management. The quota pool serves the cached
+`ocx.quota-pool/1` contract used by GOAT.
+
+Usage through the stored credential returns the enrolled key's report without account breakdowns. The `ocx usage` command on
+a connected client continues to use the separate data-plane usage report described below.
+The dashboard relay applies the same read table and checks the local machine session, Host
+and Origin. It uses the caller's own Hub session, with its own pairing bootstrap at
+`/api/machine/hub-relay/opencodex-session`. Dashboard sign-out uses
+`POST /api/machine/hub-relay/api/session/logout` with the caller's machine and Hub GUI
+sessions and their CSRF tokens. The scoped read credential is barred from sign-out.
+Open the Hub dashboard directly for other writes and management routes. `ocx stop` targets the local runtime.
+
+Authenticated reads renew the Hub's five-minute idle lease. While the client runtime is
+running, it renews the lease once a minute with a passive read. Rotation replaces the credential and invalidates the old key generation on the
+Hub. Online `ocx disconnect` revokes the relay credential on the Hub and deletes the local file.
+If the Hub cannot confirm revocation, disconnect still completes locally and the Hub expires
+the credential five minutes after its last authenticated read. The enrolled data key has a
+separate revocation step, described above.
+
+`ocx connect status` reports the local file. If the lease expires or the Hub restarts, reads
+with the stored credential return `401`. Use a fresh pairing code with
+`ocx connect rotate --pairing-code-stdin` to provision a new credential. Pairing requires the
+client browser origin in the Hub's `corsAllowOrigins`.
 
 ## Linux systemd or macOS launchd
 
 Bind the data listener to the hub's Tailscale address, enable the loopback companion so the hub's
 own processes reach that same port without a credential, and publish management separately. The
 values below are examples:
+
+:::danger[Use a dedicated single-tenant host]
+The loopback companion is unauthenticated: every process and OS user on this machine can use the
+hub's provider credentials and account quota, and can exhaust the shared turn capacity that
+authenticated remote clients depend on. Do not enable it on a shared or multi-tenant host. If the
+host is shared, leave the `unauthenticatedLoopbackListener` setting disabled and do not run the hub's local
+integrations.
+
+Binding to `127.0.0.1` means the kernel refuses remote connections, but it does not stop a browser:
+a page you visit can make your browser connect to `127.0.0.1`. The listener therefore applies the
+same `Host` and `Origin` checks as an ordinary loopback bind.
+:::
+
+:::caution[Create the `hub` and `remoteGui` objects only when they are absent]
+`ocx config set hub '{…}'` and `ocx config set remoteGui '{…}'` replace the whole object, so on an
+existing installation they silently drop the settings already there. Check first: `ocx config get hub`
+and `ocx config get remoteGui` answer `config path not found` when the object is absent, and print it
+when it exists. Only then is the `'{}'` seed line below safe to run; when the object exists, skip it
+and use the nested `hub.<field>` form, which itself fails with `config parent path not found: hub`
+when a parent is genuinely missing. Setting a nested array or object field such as
+`hub.managementIngress` or `remoteGui.allowedTailscaleUsers` also replaces that field rather than
+merging into it, so read the current value before you overwrite one.
+:::
 
 ```bash
 ocx config set runtimeRole hub
@@ -143,11 +249,11 @@ ocx config set hub '{"managementPublicOrigin":"https://hub-name.tailnet-name.ts.
 ocx config set remoteGui '{"allowedTailscaleUsers":["operator@example.com"]}'
 ```
 
-Use that form only when the object does not exist yet. A whole-object set **replaces** the object
-rather than merging into it, so running the line above against a config that already had
-`hub.managementIngress` silently drops the ingress. When you are adapting an existing
-configuration, set one field at a time — the parent is already there, so the nested form works and
-touches nothing else.
+Use that form only when the object does not exist yet, as the `ocx config get` check above decides.
+A whole-object set **replaces** the object rather than merging into it, so running it against a
+config that already had `hub.managementIngress` silently drops the ingress. When you are adapting an
+existing configuration, set one field at a time — the parent is already there, so the nested form
+works and touches nothing else. Setting a nested array or object field replaces that field too.
 
 Two details that decide whether a line is accepted. The value is parsed as JSON first and falls
 back to the raw string, which is why a URL is written as `'"https://…"'`: objects, arrays, booleans
@@ -215,6 +321,9 @@ separate ports:
 ```bash
 ocx config set unauthenticatedLoopbackListener '{"enabled":true,"port":10104}'
 ```
+
+The ported form is the same unauthenticated surface: the dedicated-host warning above applies to
+this command too.
 
 With a `port` set, the local integrations follow the listener and write `http://127.0.0.1:10104`
 instead. The port must differ from the proxy port and is never OS-assigned: an ephemeral port would
@@ -292,13 +401,20 @@ a session. Verify both directions:
 # Negative: the loopback-only port must not be reachable through the node's tailnet address.
 curl --fail --connect-timeout 3 http://100.64.0.10:10101/ && echo "unexpected exposure"
 
-# Positive: the HTTPS dashboard loads through Serve from an allowed tailnet user.
+# Transport only: an identity-required dashboard may reject curl; verify it in an allowed user's browser.
 curl --fail --silent --show-error https://hub-name.tailnet-name.ts.net/ >/dev/null
 ```
 
 The positive browser test must use a real signed-in Tailscale session; a bare `curl` may not carry the
 identity headers needed for automatic session issuance. Pairing remains the fallback when the HTTPS
 frontend cannot provide trustworthy Tailscale identity.
+
+**Remember this device** works on this management origin: the hub's management listener is the
+trusted ingress, so a dashboard opened at `hub.managementPublicOrigin` can remember a device. A
+standalone instance behind its own TLS-terminating proxy has no such listener; it can remember devices
+only after you set `dashboardTrustedProxy` (see
+[Remember behind a reverse proxy](/guides/web-dashboard/#remember-behind-a-reverse-proxy)). A hub
+ignores that setting.
 
 ### Giving the data listener TLS
 
@@ -340,10 +456,13 @@ it is where `/readyz` and `/v1/catalog` are fetched — and `--management-url` i
 origin used for pairing and key issuance. They do not have to share a port:
 
 ```bash
-# This is exactly the line `ocx hub invite` prints, with the code filled in.
-echo '<pairing-code>' | ocx connect https://hub-name.tailnet-name.ts.net:8443 \
+# Bash only: if using zsh, run bash first in this terminal.
+# Bash: enter the one-time code without echoing it or putting it in shell history.
+read -r -s -p 'Pairing code: ' pairing_code; printf '\n'
+printf '%s\n' "$pairing_code" | ocx connect https://hub-name.tailnet-name.ts.net:8443 \
   --management-url https://hub-name.tailnet-name.ts.net \
   --pairing-code-stdin
+unset pairing_code
 ```
 
 Record those two origins on the hub as `hub.dataPublicOrigin` and `hub.managementPublicOrigin`, and
@@ -396,11 +515,15 @@ Run this on the hub rather than writing an `ocx connect` line by hand:
 ocx hub invite
 ```
 
-It mints a single-use, short-lived pairing code and prints the command to run on the other machine:
+It mints a single-use, short-lived pairing code and prints the command to run on the other machine.
+To keep the code out of shell history, read it silently and pass it through stdin:
 
-```text
-# Run on the other machine:
-echo '<code>' | ocx connect https://hub-name.tailnet-name.ts.net:8443 --management-url https://hub-name.tailnet-name.ts.net --pairing-code-stdin
+```bash
+# Bash only: if using zsh, run bash first in this terminal.
+# Bash, on the other machine:
+read -r -s -p 'Pairing code: ' pairing_code; printf '\n'
+printf '%s\n' "$pairing_code" | ocx connect https://hub-name.tailnet-name.ts.net:8443 --management-url https://hub-name.tailnet-name.ts.net --pairing-code-stdin
+unset pairing_code
 ```
 
 The data origin comes from `--data-url`, then `hub.dataPublicOrigin`, then the bind address. That
@@ -441,6 +564,11 @@ Use the port the **joining** machine's proxy listens on; `10100` is the default.
 above already sets it. A whole-array set replaces the array, so when the hub already has entries
 run the line `invite` prints — it carries the existing ones plus the new origin. `ocx config get
 corsAllowOrigins` shows what is there now.
+
+`invite` picks the origin from the config file, but a running hub checks it against the config it
+is running with: `hub.managementPublicOrigin` is applied only at start, and a `corsAllowOrigins` edit
+may not reach the running hub until it restarts. After changing either, restart the hub before
+inviting; `ocx config set` prints a reminder for both keys and for `hub.managementIngress`.
 
 `ocx hub invite --json` emits `{ code, expiresAt, dataUrl, managementUrl, command }` with `expiresAt`
 as ISO 8601. The code is a secret: single-use, five-minute lifetime, rate-limited at the hub, and not
@@ -483,6 +611,14 @@ healthy one.
 `ocx service start`, both still work and the error path names the first one as a fallback. Neither is
 the recommended route any more.
 
+Either verb also recovers a job you booted out by hand. `launchctl bootout` returns before the
+process exits, and while the old process drains `launchctl print` already reports the job absent —
+so an immediate re-bootstrap can still fail with `Bootstrap failed: 5`. The recovery round waits
+between a bounded number of attempts instead of retrying once, so
+`launchctl bootout gui/$(id -u)/com.opencodex.proxy` followed by a single `ocx service restart` or
+`ocx service repair` serves on the first call. A teardown that never finishes still reaches the
+diagnostic error rather than hanging.
+
 Linux and Windows never had this gap: `ocx service restart` there ends in `systemctl --user restart`
 and a stop-then-start of the scheduled task respectively, whichever verb asked.
 
@@ -513,6 +649,20 @@ ocx config set oauthOpenBrowser false
    dashboard/CLI. It sends `POST /api/oauth/login/code` with `{provider,input}`.
 4. Poll the existing status endpoint until complete, then make a routed model request.
 
+For ChatGPT/Codex pool accounts, a hub can require the device-code flow instead, so no localhost
+callback login is ever started:
+
+```bash
+ocx config set codexAuthMethod device-only
+```
+
+A running hub keeps the login method it started with, so restart it (`ocx restart`, or restart the
+pod) to apply the change; `ocx config set` says so. Adding or re-authenticating a pool account from the dashboard, or with
+`ocx account login openai [--id <account-id> --reauth]`, then shows a verification URL and a short
+code to enter on any other device. With `--json`, add `--no-wait`: the login returns the `url` and `deviceCode`
+at once, and a JSON wait is refused (and its flow cancelled) because it would print neither until the end; `--code` is
+refused the same way. Remove the setting with `ocx config unset codexAuthMethod`, then restart again.
+
 Never put the OAuth code in shell argv, logs, issue text, screenshots, or deployment evidence. The
 manual-code route keeps its existing unknown-provider, no-active-flow, invalid-code, and 4096-byte
 input checks.
@@ -520,9 +670,9 @@ input checks.
 ## Docker Compose
 
 opencodex does not publish an official container image. The repository does maintain a source-build
-[`Dockerfile`](https://github.com/lidge-jun/opencodex/blob/main/Dockerfile),
-[`compose.yaml`](https://github.com/lidge-jun/opencodex/blob/main/compose.yaml), and a narrow
-`.dockerignore`. The build pins the multi-platform Bun 1.4.0 image index by digest, runs the proxy as
+[`Dockerfile`](https://github.com/lidge-jun/opencodex/blob/dev/Dockerfile),
+[`compose.yaml`](https://github.com/lidge-jun/opencodex/blob/dev/compose.yaml), and a narrow
+`.dockerignore`. The build pins the multi-platform Bun 1.4.4 image index by digest, runs the proxy as
 the non-root `bun` user, keeps the root filesystem read-only, drops Linux capabilities, and publishes
 only the data listener on the host's `127.0.0.1:10100` by default. The foreground process uses
 `OCX_SERVICE=1`, so stopping or recreating the container preserves routed Codex state instead
@@ -574,26 +724,48 @@ its actual project-prefixed volume names:
 --mount type=volume,src=codex-state,dst=/home/bun/.codex
 ```
 
-Install Git and Bun on the host first. Before **every** image build, run the existing canonical
-generator from this Git checkout. It hashes Git-tracked working-tree sources (stage any newly
-added source files first), not an arbitrary directory scan. Do not change source files between
-generation and build. Only its untracked `src/generated/compatibility-version.json` artifact
-enters the image; `.git` remains outside the Docker context. Do not commit or hand-edit the
-manifest. The build rejects stale manifests: it verifies every recorded SHA-256 against the
-read-only build context and again against the copied runtime files. It requires `package.json`,
-`bun.lock`, and `scripts/model-metadata.source.json`; only that exact scripts artifact is
-included, not the rest of `scripts/`. Missing or mismatched files, extra source files absent
-from the manifest, and symlinks (including parent directories) fail the build. The only source
-file exempt from the inventory is the generated manifest itself. If validation fails, reconcile
-the tracked sources, remove unintended source files, and rerun the canonical generator.
+The host needs Git and Docker Compose for a local clone, or only Docker Compose for a remote Git
+context. Bun and a manual preparation step are not required. The build-only
+manifest stage derives the canonical inventory from the selected Git snapshot, writes the untracked
+`src/generated/compatibility-version.json`, and verifies every recorded SHA-256 against the read-only
+build context before source `COPY` instructions can dereference a symlink. The copied runtime files
+are verified again inside the image. Git metadata is admitted only for that bind mount; no `COPY`
+places `.git` in an image layer, and the Git executable remains confined to the manifest stage.
+
+"Git metadata" here means two files. The canonical inventory comes from `git ls-files`, which reads
+the index and never opens an object or a ref, so the build context admits only `.git/index` and
+`.git/HEAD` — about 1 MB, rather than the repository's full object store. The manifest stage copies
+them into a scratch Git directory it owns and supplies the empty `objects/` and `refs/` directories
+Git's repository check requires. A context with neither a manifest nor a Git index fails the build
+with a message naming both supported inputs; it never falls back to a placeholder.
+
+An existing host-generated manifest remains compatible: the build verifies and uses it instead of
+silently replacing it. Missing or mismatched files, extra source files absent from the manifest, and
+symlinks (including parent directories) fail the build. The inventory requires `package.json`,
+`bun.lock`, and `scripts/model-metadata.source.json`; the generated manifest itself is the only source
+file exempt from the inventory. Do not commit or hand-edit it.
 
 ```bash
 git clone https://github.com/lidge-jun/opencodex.git
 cd opencodex
-bun scripts/generate-compatibility-version.ts
 docker compose build
 openssl rand -hex 32 | docker compose run --rm -T hub bun run docker/bootstrap-token.ts
 docker compose up -d
+```
+
+For a remote Git context, set the BuildKit built-in argument that retains Git metadata. For example,
+replace the service's build block with:
+
+```yaml
+services:
+  hub:
+    pull_policy: build
+    build:
+      context: https://github.com/lidge-jun/opencodex.git#dev
+      dockerfile: Dockerfile
+      target: runtime
+      args:
+        BUILDKIT_CONTEXT_KEEP_GIT_DIR: "1"
 ```
 
 Set an alternate host port without changing the container's fixed `10100` listener:
@@ -606,18 +778,31 @@ Remote access is an explicit opt-in. Set `OPENCODEX_BIND_ADDRESS` to the host's 
 IP, or use `0.0.0.0` to publish on **all** host interfaces:
 
 ```bash
-OPENCODEX_BIND_ADDRESS=0.0.0.0 docker compose up -d
+OPENCODEX_PORT=10190 OPENCODEX_BIND_ADDRESS=0.0.0.0 docker compose up -d
 ```
 
 Use a firewall and an authenticated TLS/tailnet frontend before exposing the port. The bind
 override changes only the host publication; the container listener remains `0.0.0.0:10100`.
-Keep the same bind override on subsequent Compose invocations that recreate the hub. To update
-an existing deployment, regenerate the manifest, run `docker compose build`, and recreate the
-hub with `docker compose up -d`; do not repeat the one-time token initialization.
+Each of these variables applies only to the command that carries it, so keep both overrides on
+every later Compose invocation that recreates the hub — or persist them in the Compose
+environment — or the recreated service returns to the default port. To update
+an existing deployment, run `docker compose build` and recreate the hub with `docker compose up -d`;
+do not repeat the one-time token initialization.
 
 Configure providers with the dashboard through an operator-owned management frontend, or with
-one-shot CLI commands that share the state volume. The commands below show the existing Remote Hub
-settings; replace the example origin and identity before enabling them:
+one-shot CLI commands that share the state volume. The commands below distinguish first-run initialization from later field updates.
+Replace the example origins and identity before enabling them:
+
+**Fresh volume only:** the seed declares runtimeRole=hub, but has no `hub` or `remoteGui` object. The token bootstrap does not create them. The initial whole-object writes below **replace** those objects: do not run them on a configured volume, where they could erase `hub.managementIngress` or other saved settings. Replace both example origins and the allowed identity first; the CORS origin is the joining machine's local proxy port.
+
+```bash
+docker compose run --rm hub bun run src/cli/index.ts config set hub '{"managementPublicOrigin":"https://hub-name.tailnet-name.ts.net","dataPublicOrigin":"https://hub-name.tailnet-name.ts.net:8443","managementIngress":{"enabled":true,"port":10101}}'
+docker compose run --rm hub bun run src/cli/index.ts config set remoteGui '{"allowedTailscaleUsers":["operator@example.com"]}'
+docker compose run --rm hub bun run src/cli/index.ts config set corsAllowOrigins '["http://localhost:10100"]'
+docker compose restart hub
+```
+
+On an already configured volume, inspect the saved objects first and update only the intended fields instead. The nested writes preserve sibling fields; the allowed-user array replaces that array, so include every identity you intend to keep. If an object is absent, use the fresh-volume initializer for that absent object only. For an existing CORS list, retain its current entries and add the joining origin as described under [Inviting another machine](#inviting-another-machine).
 
 ```bash
 docker compose run --rm hub bun run src/cli/index.ts config set hub.managementPublicOrigin '"https://hub-name.tailnet-name.ts.net"'
@@ -626,13 +811,9 @@ docker compose run --rm hub bun run src/cli/index.ts config set remoteGui.allowe
 docker compose restart hub
 ```
 
-These nested sets work because the image seeds a first-run `hub` configuration, so the object
-already exists. On a fresh standalone install it does not, and the same lines fail until you create
-it — see [Linux systemd or macOS launchd](#linux-systemd-or-macos-launchd) above.
-
 The container listener binds `0.0.0.0`, so it is already reachable on the container's own loopback
 address and the companion form of `unauthenticatedLoopbackListener` does not apply there — it is
-refused on a wildcard bind. The token bootstrap below is the container equivalent of the service's
+refused on a wildcard bind. The token bootstrap above is the container equivalent of the service's
 own provisioning step, and it likewise runs once.
 
 Do not put a token in `ARG`, `ENV`, `COPY`, Compose YAML, image history, or command arguments. Do not
@@ -663,6 +844,27 @@ both named volumes and a synthetic catalog survive replacement. This check does 
 real provider account, OAuth callback, custom mount migration, or every CPU architecture; perform
 the authenticated routed-response check above for your deployment.
 
+### Restarts after an unclean exit
+
+A container runs the proxy as PID 1 on every start. After an unclean exit (an OOM kill, a crash, a
+node failure) the state volume can still hold `ocx.pid` and `runtime-port.json` naming PID 1, and
+the next start has to decide whether that owner is gone. It recovers on its own when the record was
+written by the same container in an earlier run, by an OpenCodex version that records where its
+owner runs: a Kubernetes container restarted inside its pod while the node stays up, or the same
+Docker or Podman container started again (`docker restart`, a restart policy, including after a
+host reboot) when its writable layer has a random id, as with Docker's `overlay2` storage driver
+and Podman. Docker's containerd image store numbers its layers instead, so a restart there refuses.
+
+Every other case refuses with `Proxy ownership is unverified; startup refused`, because the old
+owner could still be serving the same volume from another container: a replacement Kubernetes pod,
+a recreated Compose container, a pod that comes back after a node reboot, another node, or a record
+written by an older version (the first restart after an upgrade). Confirm that nothing else serves this state directory, then move
+`runtime-port.json` and `ocx.pid` aside once and start again. Run a single writer per state
+volume: a Kubernetes `Deployment` that shares a volume should use `strategy: Recreate` (or
+`maxSurge: 0`) so the old pod stops before the new one starts. Do not share one state volume between
+processes in one network namespace (host networking, sidecars, several WSL distros), between
+sandboxes restored from one VM snapshot, or between machines with the same host name.
+
 ## Rollback
 
 Inspect existing Serve mappings before changing them. `tailscale serve reset` removes every mapping
@@ -672,7 +874,7 @@ on the node; use a narrower supported removal command when unrelated mappings ex
 tailscale serve status
 tailscale serve reset
 ocx config set hub.managementIngress '{"enabled":false}'
-ocx service repair
+ocx service restart
 ```
 
 For a container rollback, retain both named state volumes and their mappings. An older image
@@ -698,6 +900,12 @@ For a service rollback, stop the branch service and repair the prior release aga
   loopback browser origin, so an origin-bound grant could never match. Nothing was minted. Run the
   `ocx config set corsAllowOrigins` line the error prints, with the joining machine's proxy port.
   See [Inviting another machine](#inviting-another-machine).
+- **`ocx hub invite` says `Minting a pairing code failed (origin-refused)`:** the running hub refused
+  the browser origin the invite names. It admits only the `hub.managementPublicOrigin` and
+  `corsAllowOrigins` it is running with, which can predate a recent `ocx config set`. Restart the hub
+  (the error prints the restart command for this install) and invite again. `(rate-limited)` means
+  the hub is limiting new codes (eight a minute, and a cap on unused ones); wait for earlier codes to
+  be used or expire (five minutes), then invite again. `(rejected)` is any other refusal.
 - **`ocx hub invite` says the advertised data origin would be this machine's own loopback:** the
   bind is loopback-only or a wildcard and `hub.dataPublicOrigin` is unset, so there is no address
   to advertise and nothing guesses a tailnet or LAN one. Nothing was minted. Set
@@ -735,13 +943,19 @@ For a service rollback, stop the branch service and repair the prior release aga
   bound to loopback behind a TLS frontend. See [Giving the data listener TLS](#giving-the-data-listener-tls).
 - **Remote session ended:** sign in or pair again. Logout and expiry invalidate only the browser
   session, not a client data key.
-- **Outstanding revocation after disconnect:** use the hub dashboard's **Integrations → API Keys**
+- **Outstanding revocation after disconnect:** use the hub dashboard's **Connect → API Keys**
   page. It is the sole post-disconnect revocation path.
 ### Usage from a connected client
 
 `ocx usage` reads the connected hub with this client's enrolled data key. Human output identifies the hub source and client-key scope; `--json` returns the same scoped data. Range, surface, provider/model filters and custom `--since`/`--until` bounds remain available. Account breakdowns and other clients' records are not shared. An old or unavailable hub produces an explicit error instead of substituting local usage; upgrade the hub if it does not support this read.
 
 The read-only data-plane endpoint is `GET /v1/usage`, using `x-opencodex-api-key` with a configured client key. Environment-wide and admin keys are refused. It accepts `range`, `surface`, `provider`, `model`, `since`, and `until`; unknown/repeated options and caller-selected key IDs are rejected. Oversized skipped rows retain the explicit incomplete-history warning.
+
+Use `GET /v1/usage/windows` on the hub's data listener to read cached subscription quota for one upstream account. Send a configured client key in `x-opencodex-api-key` or `Authorization: Bearer`. Give the key exactly one allowed provider and leave its model allowlist empty. The route rejects other credentials with `401`, including the shared instance token and admin tokens. An eligible key gets `404 usage_windows_not_a_hub` on standalone and client installs.
+
+If a provider reaches account selection and has multiple registered accounts, the hub returns `403 usage_windows_account_scope_required`. Disabled providers and accounts without a reading verified for the current OAuth credential yield an empty `windows` list. Kiro quota readings expire after ten minutes. After a restart, a cached reading without ownership evidence stays hidden until a verified reading is available. Each row gives the used percentage, its own limit status and the reset time in epoch milliseconds. Anthropic monthly extra usage has no reported reset time, so it is omitted.
+
+The OpenAI provider can expose the sole registered ChatGPT pool account. Its labels are `ChatGPT Weekly`, `ChatGPT Monthly` and either `ChatGPT 5-hour` when the matching observation reports 18,000 seconds or `ChatGPT Short window` for other or unknown short durations. Remote Link serves `/v1/usage` and excludes `/v1/usage/windows`.
 
 Client usage credentials are sent only over HTTPS or loopback HTTP. Both the request and response disable caching.
 
@@ -751,4 +965,18 @@ Machine enrollment and browser authentication are separate. The pairing panel na
 
 While browser authentication is pending, the dashboard does not recommend restarting a healthy connected client. Completing pairing refreshes the dashboard data immediately, including a previously cached authentication failure. Session expiry returns to pairing; permission denial keeps its own access-settings guidance. Other failed refreshes may show the last received data with a stale-data notice and retry action.
 
+If the code was exchanged but Remote Link validation is temporarily unavailable, keep the page open and use **Retry validation**. This checks the pending browser session without spending another pairing code. Cloudflare challenge responses also keep the session pending for retry. Pairing exchange and validation requests each time out after 10 seconds, including reading the response body, so the form becomes usable again. A validation timeout keeps the installed session pending for **Retry validation**; an exchange response arriving after its timeout cannot install credentials. If the hub definitively rejects the session with HTTP 401 or 403, the dashboard restores the previous browser session only while the handoff still owns the current session state and no newer login, logout, or target change has superseded it; ask the hub operator for a fresh code for this browser origin. A pairing exchange captures the current session and target revision before sending the code; delayed responses cannot replace a session after that revision changes. Automatic discovery bootstrap and background recovery follow the same rule, including switching targets away and back; neither overrides logout. Pending and completed logout suppress automatic recovery until a new explicit login or target change. A recovery timeout reports an unavailable session only if its request is still current, uncancelled, and without credentials; late bootstrap results are discarded.
+
 If an auxiliary listener cannot bind, startup names `unauthenticatedLoopbackListener` or `hub.managementIngress` and the actual address. Correct that listener or free its address; changing only the public proxy port does not repair a fixed auxiliary port. Malformed hand-edited listener blocks warn and remain disabled while unrelated settings are preserved.
+
+## Return a hub to standalone
+
+Run `ocx hub disable [--json]` on the hub to remove `hub`, `unauthenticatedLoopbackListener`, `runtimeRole` and `hostname` together in one validated write. Provider settings, the port and saved API keys are retained. A client or standalone configuration is refused without changes.
+
+Keys do not carry a verified enrollment origin and names are editable. To revoke client keys, first inspect IDs with `ocx access key list --json`, then explicitly select each ID:
+
+```sh
+ocx hub disable --revoke-clients --client-key <client-key-id> --json
+```
+
+Repeat `--client-key` for several clients. With saved keys present, `--revoke-clients` without selected IDs refuses before changing settings. Unknown IDs also refuse. Only selected keys and their pending rotations are removed; output contains safe metadata rather than secrets. The command prints the restart step for the detected supervisor; it does not restart the proxy. Review `tailscale serve status` and other external frontends for mappings to old hub ports. Persisted settings and revocation apply to the running proxy after restart; Remote Link records and tunnels remain unchanged.

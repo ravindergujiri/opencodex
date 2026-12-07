@@ -21,10 +21,50 @@
 
 import {
   sharedSpendLedger,
+  spendCeilingsConfigured,
+  type SpendAdmissionPolicy,
   type SpendReservationLedger,
+  type SpendReservationProof,
   type SpendScope,
   type SpendUsage,
 } from "./spend-reservation-ledger";
+
+/**
+ * What a token-ceiling refusal has to be able to say.
+ *
+ * "Budget exhausted" on its own is the failure this repository keeps re-learning: a policy
+ * rejection wearing another error's clothing sends an operator to look at the provider. The
+ * scope says WHICH ceiling fired -- one task, one account, or the whole pool -- and the limit
+ * is the number they would otherwise have to read the journal to recover. The scope ID is
+ * deliberately not here: root ids are client thread headers and identity ids are credentials,
+ * and the ledger's rule is that neither is written down in the clear.
+ */
+export interface WorkflowSpendDenialDetail {
+  readonly scope: SpendScope;
+  readonly limit: number;
+  /** Tokens the refused reservation would have taken the scope to, where that is known. */
+  readonly projected?: number;
+  /** A pool ceiling also includes unknown-owner history conservatively charged to every pool. */
+  readonly includesUnboundPoolHistory?: boolean;
+}
+
+/** Operator-facing name for each scope. What an operator calls it, not what the type calls it. */
+const SPEND_SCOPE_LABEL: Record<SpendScope, string> = {
+  root: "task",
+  identity: "account",
+  pool: "provider pool",
+};
+
+/**
+ * Thousands separators, done here rather than by `toLocaleString`.
+ *
+ * A ceiling is an eight- or nine-digit number and an unseparated one is genuinely hard to read
+ * against the figure beside it. `toLocaleString` would do this too, but its output depends on
+ * the ICU data the runtime happens to carry, and a message a test pins must not differ between
+ * a developer's machine and a CI image.
+ */
+const formatTokenCount = (tokens: number): string =>
+  Math.trunc(tokens).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 
 export interface WorkflowBudgetPolicy {
   /** Children admitted concurrently under one root. */
@@ -54,8 +94,8 @@ export interface WorkflowBudgetPolicy {
    */
   readonly interactiveReserve: number;
   /**
-   * Roots tracked at once, as a hard bound rather than a hint. At the ceiling one idle,
-   * under-limit root is evicted to make room; when no root may be forgotten safely the new
+   * Roots tracked at once, as a hard bound rather than a hint. At the ceiling one idle root
+   * with no unexpired count history or exhausted spend is evicted; when none is safe the new
    * root is REFUSED with `workflow-tracking-exhausted`. Admitting it anyway is what made a
    * caller minting new ids able to grow this map past the number written here.
    */
@@ -152,15 +192,16 @@ export type WorkflowDenial =
   | "workflow-children-exhausted"
   | "workflow-spend-exhausted"
   /**
-   * The root table is full and every entry is active or exhausted, so admitting this root
-   * would mean evicting one whose ceiling has already fired. Refusing is the honest answer:
+   * The root table is full and every entry retains activity, unexpired counts or exhausted
+   * spend, so admitting this root would discard accounting. Refusing is the honest answer:
    * `maxTrackedRoots` is a bound, and inserting anyway made it a suggestion.
    */
   | "workflow-tracking-exhausted"
   /** This send id was already reserved once; a repeat buys no second dispatch. */
   | "workflow-send-replayed"
   /** The reservation could not be made durable, and a configured ceiling requires it. */
-  | "workflow-spend-undurable";
+  | "workflow-spend-undurable"
+  | "workflow-pool-history-unresolved";
 
 /**
  * The sentence an operator reads, plus the machine-readable name of the ceiling that fired.
@@ -169,10 +210,13 @@ export type WorkflowDenial =
  * accurate for exactly one of them. Worse, the wire cannot carry the distinction on its own:
  * `classifyError` rewrites every 429 to `rate_limit_error` / `rate_limit_exceeded`, so the body
  * of a refusal this proxy made is shaped exactly like a provider rate limit. Each sentence
- * therefore says which ceiling fired AND that no provider was contacted, because that is the
- * first thing an operator needs and the only place left to put it.
+ * therefore names which ceiling fired; send refusals describe the dispatch that was stopped
+ * without making claims about earlier attempts in the same request.
  */
-export function workflowDenialSummary(reason: WorkflowDenial): { code: string; message: string } {
+export function workflowDenialSummary(
+  reason: WorkflowDenial,
+  spend?: WorkflowSpendDenialDetail,
+): { code: string; message: string } {
   switch (reason) {
     case "workflow-sends-exhausted":
       return {
@@ -197,14 +241,32 @@ export function workflowDenialSummary(reason: WorkflowDenial): { code: string; m
     case "workflow-spend-exhausted":
       return {
         code: "workflow_spend_exhausted",
-        message: "This proxy refused the request locally: the task reached a configured token"
-          + " ceiling, so no provider was contacted.",
+        // With the denial in hand the sentence names the ceiling that fired and its number,
+        // because the alternative is an operator who can see that something refused and has
+        // no way to find out what. Without one -- a caller that knows only the reason -- the
+        // original sentence is kept unchanged.
+        message: spend && Object.hasOwn(SPEND_SCOPE_LABEL, spend.scope)
+          && Number.isSafeInteger(spend.limit) && spend.limit >= 0
+          && (spend.projected === undefined || (Number.isSafeInteger(spend.projected) && spend.projected >= 0))
+          ? "This proxy refused the request locally: the configured " + SPEND_SCOPE_LABEL[spend.scope]
+            + " token ceiling of " + formatTokenCount(spend.limit) + " is spent"
+            + (spend.projected !== undefined
+              ? " (this send would have taken it to " + formatTokenCount(spend.projected) + ")"
+              : "")
+            + (spend.includesUnboundPoolHistory
+              ? ". The total includes unassigned historical provider-pool balances, conservatively counted against every provider pool until verified mappings assign them; this can overrestrict otherwise unused pools"
+              : "")
+            + ", so this send was refused before contacting a provider. Spend is durable, so it does not roll forward"
+            + " with the send window: raise or remove spend." + spend.scope
+            + ".maxTokens in config.json to grant more."
+          : "This proxy refused the request locally: the task reached a configured token"
+            + " ceiling, so no provider was contacted.",
       };
     case "workflow-tracking-exhausted":
       return {
         code: "workflow_tracking_exhausted",
         message: "This proxy refused the request locally: it is already tracking as many tasks as"
-          + " it may, and every one of them is busy or over its own ceiling, so no provider was"
+          + " it may, and every one retains activity, unexpired counts or exhausted spend, so no provider was"
           + " contacted.",
       };
     case "workflow-send-replayed":
@@ -213,6 +275,8 @@ export function workflowDenialSummary(reason: WorkflowDenial): { code: string; m
         message: "This proxy refused the request locally: this send was already reserved once, and"
           + " a repeat buys no second dispatch.",
       };
+    case "workflow-pool-history-unresolved":
+      return { code: "workflow_pool_history_unresolved", message: "Historical provider-pool spend needs verified alias mappings before dispatch. No provider was contacted." };
     case "workflow-spend-undurable":
       return {
         code: "workflow_spend_undurable",
@@ -228,8 +292,8 @@ export function workflowDenialSummary(reason: WorkflowDenial): { code: string; m
  * It exists because the body cannot carry it: `classifyError` rewrites every 429 to
  * `rate_limit_error` / `rate_limit_exceeded`, so a local refusal and a provider rate limit are
  * byte-identical in shape. Changing that classification would change how every client retries,
- * so the name goes beside the body instead. No upstream sets this header, which is precisely
- * what makes its presence conclusive.
+ * so the name goes beside the body instead. Response projections require the in-process proxy
+ * marker before carrying this header, so an upstream response cannot forge local provenance.
  */
 export const WORKFLOW_LOCAL_REFUSAL_HEADER = "x-opencodex-local-refusal";
 
@@ -241,6 +305,12 @@ export interface WorkflowBudgetEvent {
   readonly rootId: string;
   /** The ceiling that fired. Present for `refused`, absent for `cleared`. */
   readonly reason?: WorkflowDenial;
+  /** Which token scope refused, on a spend denial. Absent on every count denial. */
+  readonly spendScope?: SpendScope;
+  /** That scope's ceiling, so the event is readable without the config open beside it. */
+  readonly spendLimit?: number;
+  /** The pool ceiling conservatively included unidentified historical pool balances. */
+  readonly spendIncludesUnboundPoolHistory?: boolean;
   /** Windowed sends at the moment of the event. */
   readonly sends: number;
   /** Windowed distinct children at the moment of the event. */
@@ -289,6 +359,7 @@ export function recordWorkflowRefusalEvent(
   rootId: string | undefined,
   reason: WorkflowDenial,
   now: number = Date.now(),
+  spend?: WorkflowSpendDenialDetail,
 ): void {
   if (!rootId) return;
   const state = roots.get(rootId);
@@ -297,6 +368,8 @@ export function recordWorkflowRefusalEvent(
     kind: "refused",
     rootId,
     reason,
+    ...(spend ? { spendScope: spend.scope, spendLimit: spend.limit } : {}),
+    ...(spend?.includesUnboundPoolHistory ? { spendIncludesUnboundPoolHistory: true } : {}),
     sends: state ? windowedSends(state, now) : 0,
     children: state ? windowedChildren(state, now) : 0,
   });
@@ -323,6 +396,12 @@ export type WorkflowDecision =
       rootId: string;
       /** Which spend scope refused, when the denial came from the token ledger. */
       spendScope?: SpendScope;
+      /** That scope's configured ceiling, so a caller can say what it was. */
+      spendLimit?: number;
+      /** Tokens the refused reservation would have taken the scope to, where known. */
+      spendProjected?: number;
+      /** A pool ceiling includes unbound historical balances for every candidate pool. */
+      spendIncludesUnboundPoolHistory?: boolean;
     };
 
 /**
@@ -378,19 +457,16 @@ const roots = new Map<string, WorkflowState>();
  * was active or exhausted -- which is precisely the fan-out this file exists to bound.
  */
 function evictOneRoot(
-  policy: WorkflowBudgetPolicy,
   spendLedger?: SpendReservationLedger,
   now: number = Date.now(),
 ): boolean {
   let oldestKey: string | undefined;
   let oldestAt = Number.POSITIVE_INFINITY;
   for (const [key, state] of roots) {
-    // An active root is never evicted: dropping it would hand its fan-out a fresh allowance,
-    // which is the exact laundering this ledger exists to prevent. The same holds for an
-    // EXHAUSTED-but-idle root -- count-exhausted or spend-exhausted -- because recreating it
-    // fresh under the same id resets the very ceiling that already fired.
+    // Dropping active or unexpired count state would hand the same root fresh allowances,
+    // even when it used only part of a ceiling. Durable spend remains independently protected.
     if (state.active > 0) continue;
-    if (windowedSends(state, now) >= policy.maxPhysicalSends) continue;
+    if (windowedSends(state, now) > 0 || windowedChildren(state, now) > 0) continue;
     if (spendLedger?.exhausted("root", key) === true) continue;
     if (state.lastSeenMs < oldestAt) { oldestAt = state.lastSeenMs; oldestKey = key; }
   }
@@ -424,30 +500,47 @@ export function admitWorkflowTurn(
 ): WorkflowDecision | undefined {
   if (!rootId) return undefined;
   // An explicit ledger is consulted even without a spend request, so root eviction can
-  // still see spend-exhausted entries. With neither, no token tracking is in play.
-  const ledger = spendLedger ?? (spend ? sharedSpendLedger() : undefined);
+  // still see spend-exhausted entries. The shared one is resolved whenever a ceiling is
+  // CONFIGURED, which is what lets admission refuse an already-spent scope before a body is
+  // parsed. An install that configured nothing resolves no ledger, opens no journal, and runs
+  // this function exactly as it did before -- the unconfigured path has to stay byte-identical
+  // because the ledger is on and journalling by default.
+  const ledger = spendLedger ?? (spend || spendCeilingsConfigured() ? sharedSpendLedger() : undefined);
   let state = roots.get(rootId);
   // Every refusal below goes on the record through this one seam. Recording at each return
   // site instead of at the HTTP caller is what makes the record complete: the spend denials
   // are decided inside the ledger branch and never surface as a distinct reason to the caller
   // that formats the response.
-  const refuse = (reason: WorkflowDenial, spendScope?: SpendScope): WorkflowDecision => {
+  const refuse = (reason: WorkflowDenial, denial?: WorkflowSpendDenialDetail): WorkflowDecision => {
     const current = roots.get(rootId);
     recordBudgetEvent({
       at: now,
       kind: "refused",
       rootId,
       reason,
+      ...(denial ? { spendScope: denial.scope, spendLimit: denial.limit } : {}),
       sends: current ? windowedSends(current, now) : 0,
       children: current ? windowedChildren(current, now) : 0,
     });
-    return { admitted: false, reason, rootId, ...(spendScope ? { spendScope } : {}) };
+    return {
+      admitted: false,
+      reason,
+      rootId,
+      ...(denial
+        ? {
+          spendScope: denial.scope,
+          spendLimit: denial.limit,
+          ...(denial.projected !== undefined ? { spendProjected: denial.projected } : {}),
+          ...(denial.includesUnboundPoolHistory ? { spendIncludesUnboundPoolHistory: true } : {}),
+        }
+        : {}),
+    };
   };
   if (!state) {
-    if (roots.size >= policy.maxTrackedRoots && !evictOneRoot(policy, ledger, now)) {
+    if (roots.size >= policy.maxTrackedRoots && !evictOneRoot(ledger, now)) {
       // Nothing may be forgotten, so the new root is refused instead of admitted over the
-      // bound. The alternative -- evicting an exhausted root -- resets the ceiling that
-      // already fired, and a caller minting fresh ids would get unlimited budget from it.
+      // bound. Evicting unexpired history would reset an existing allowance, and a caller
+      // minting fresh ids could repeatedly recover budget from the forgotten counts.
       return refuse("workflow-tracking-exhausted");
     }
     state = newWorkflowState(now, policy);
@@ -469,6 +562,26 @@ export function admitWorkflowTurn(
     return refuse("workflow-concurrency-exhausted");
   }
 
+  // The counts are checked first and the token ceiling second, and the order is deliberate
+  // rather than emergent. A count check reads two integers this process already holds; a token
+  // check may have to build the ledger and replay its journal. Checking the cheap bound first
+  // means the expensive one is never reached for a request the cheap one already refused.
+  //
+  // The two therefore CAN disagree, and the intersection is what is enforced: a request passes
+  // only when every count cap and every token ceiling admits it. A token denial happens before
+  // any count is charged, and a count denial happens before any reservation is booked, so
+  // neither leaves the other's accounting to unwind. Whichever refuses first is reported as
+  // itself -- one refusal is never relabelled as the other, because "sends exhausted" and
+  // "spend exhausted" send an operator to two different remedies.
+  //
+  // A scope whose ceiling is ALREADY spent is refused here rather than at the reservation. The
+  // reservation needs a token count, which is not known until the body is parsed and a route
+  // resolved; an exhausted scope needs neither and is the cheapest refusal available.
+  if (!spend && ledger) {
+    const reached = spentRootCeiling(rootId, ledger);
+    if (reached) return refuse("workflow-spend-exhausted", reached);
+  }
+
   if (spend && ledger) {
     const decision = ledger.reserve({
       sendId: spend.sendId,
@@ -484,6 +597,7 @@ export function admitWorkflowTurn(
       // an operator reading a 429 needs to know which of the three happened.
       const reason: WorkflowDenial = denial.reason === "duplicate-send-id"
         ? "workflow-send-replayed"
+        : denial.reason === "pool-history-unresolved" ? "workflow-pool-history-unresolved"
         : denial.reason === "reserve-not-durable" || denial.reason === "journal-corrupt"
           ? "workflow-spend-undurable"
           : denial.reason === "tracking-capacity-exhausted"
@@ -491,7 +605,14 @@ export function admitWorkflowTurn(
             : "workflow-spend-exhausted";
       return refuse(
         reason,
-        denial.reason === "spend-limit-exceeded" ? denial.scope : undefined,
+        denial.reason === "spend-limit-exceeded"
+          ? {
+            scope: denial.scope,
+            limit: denial.limit,
+            projected: denial.projected,
+            ...(denial.includesUnboundPoolHistory ? { includesUnboundPoolHistory: true } : {}),
+          }
+          : undefined,
       );
     }
   }
@@ -550,6 +671,28 @@ export function chargeWorkflowSends(
 }
 
 /**
+ * Atomically reserve one physical send under a root's live count ceiling.
+ *
+ * JavaScript runs this read-and-increment without an await, so concurrent request and retry
+ * ladders cannot all observe the same remaining slot. Call only at physical admission, after
+ * unused dispatch permits can be released; a claimed physical start remains counted.
+ */
+export function reserveWorkflowSend(
+  rootId: string | undefined,
+  policy: WorkflowBudgetPolicy = DEFAULT_WORKFLOW_BUDGET_POLICY,
+  now: number = Date.now(),
+): boolean {
+  if (!rootId) return true;
+  const state = roots.get(rootId);
+  if (!state) return true;
+  if (windowedSends(state, now) >= policy.maxPhysicalSends) return false;
+  state.sends += 1;
+  recordWindowedSends(state, now, 1);
+  state.lastSeenMs = now;
+  return true;
+}
+
+/**
  * Settle a send's reservation with the usage the response actually reported. Idempotent
  * per send id -- a second call returns false and books nothing. When the usage frame was
  * lost, call this never and let the lease's release move the reservation to unresolved
@@ -598,6 +741,63 @@ export function workflowSendCeilingReached(
   if (!rootId) return false;
   const state = roots.get(rootId);
   return state !== undefined && windowedSends(state, now) >= policy.maxPhysicalSends;
+}
+
+/**
+ * The root scope's ceiling when that scope is already spent, or undefined.
+ *
+ * Root only: identity and pool are not known until routing has picked an account, so those two
+ * refuse at the reservation itself. `exhausted` sums settled spend, open reservations and
+ * unresolved spend, which is the same total the reservation compares, so this answers the same
+ * question the reservation would -- just without needing the request's token count.
+ */
+function spentRootCeiling(
+  rootId: string,
+  ledger: SpendReservationLedger,
+  excludingSendId?: string,
+  admissionPolicy?: SpendAdmissionPolicy,
+): WorkflowSpendDenialDetail | undefined {
+  const limit = (admissionPolicy ?? ledger.policy).root.maxTokens;
+  if (limit === undefined) return undefined;
+  return ledger.exhausted("root", rootId, excludingSendId, admissionPolicy) ? { scope: "root", limit } : undefined;
+}
+
+/**
+ * A root or routed pool ceiling already spent, or undefined when neither is exhausted.
+ *
+ * The count-side twin of {@link workflowSendCeilingReached}, and the responses path calls both
+ * at the same seam for the same reason: a refusal decided before dispatch can be reported as
+ * ITSELF -- a named ceiling, a synthetic log row, a machine-readable header -- instead of
+ * surfacing later as a generic send-budget error from whichever leg happened to run out first.
+ *
+ * Returns undefined when no ceiling is configured, without resolving a ledger, so an install
+ * that never opted in neither pays for this check nor opens a journal because of it.
+ */
+export function workflowSpendCeilingReached(
+  rootId: string | undefined,
+  spendLedger?: SpendReservationLedger,
+  poolId?: string,
+  reservation?: SpendReservationProof,
+  admissionPolicy?: SpendAdmissionPolicy,
+): WorkflowSpendDenialDetail | undefined {
+  if (!rootId && !poolId) return undefined;
+  // An explicit empty snapshot belongs to an observe-only request, even if current config
+  // enables a ceiling. Conversely, old enforced requests still read totals after disable.
+  if (admissionPolicy && admissionPolicy.root.maxTokens === undefined && admissionPolicy.pool.maxTokens === undefined) return undefined;
+  const ledger = spendLedger ?? (admissionPolicy || spendCeilingsConfigured() ? sharedSpendLedger() : undefined);
+  if (!ledger) return undefined;
+  // This reads the current alias partition; it never publishes continuity metadata.
+  const excludingSendId = reservation?.ledger === ledger ? reservation.sendId : undefined;
+  const root = rootId ? spentRootCeiling(rootId, ledger, excludingSendId, admissionPolicy) : undefined;
+  if (root) return root;
+  const limit = (admissionPolicy ?? ledger.policy).pool.maxTokens;
+  return poolId && limit !== undefined && ledger.exhausted("pool", poolId, excludingSendId, admissionPolicy)
+    ? {
+      scope: "pool",
+      limit,
+      ...(ledger.hasUnboundPositivePoolHistory() ? { includesUnboundPoolHistory: true } : {}),
+    }
+    : undefined;
 }
 
 export interface WorkflowBudgetSnapshot {

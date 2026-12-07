@@ -1,20 +1,33 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ProviderAdapter, IncomingMeta } from "../../src/adapters/base";
-import type { AdapterEvent, OcxParsedRequest } from "../../src/types";
+import type { AdapterEvent, OcxParsedRequest, OcxUsage } from "../../src/types";
+import type { AttemptRecoveryKind } from "../../src/usage/log";
 import type { ImageBridgePlan, ImageCallResult } from "../../src/images/types";
 import type { ImageBridgeDeps } from "../../src/images/loop";
 import { createTestTranslatorBudget } from "../helpers/translator-budget";
-import { parseStreamWithProgress, type ParseStreamWithProgressOptions } from "../../src/web-search/progress-stream";
+import { PROVIDER_INPUT_TOO_LARGE_MESSAGE } from "../../src/server/responses/context-overflow";
+import { SendBudgetExhaustedError, markResponseNonReplayable } from "../../src/lib/upstream-retry";
+import { RequestPacingQueueOverloadError } from "../../src/providers/request-pacing";
+import { bridgeToResponsesSSE as realBridgeToResponsesSSE } from "../../src/bridge";
+import { parseStreamWithProgress, WebSearchConsumerInactivityError, type ParseStreamWithProgressOptions } from "../../src/web-search/progress-stream";
 import { TRANSLATOR_MAX_CALL_ARGUMENT_BYTES, TRANSLATOR_MAX_TURN_BYTES, translatorLiveBudgetCountForTests } from "../../src/lib/translator-budget";
 
 const realParseStreamWithProgress = parseStreamWithProgress;
+const originalBridgeToResponsesSSE = realBridgeToResponsesSSE;
 let useRealProgressStream = false;
 let fulfillCallCount = 0;
+let bridgeEvents: AdapterEvent[] = [];
 
 const PREV_HOME = process.env.OPENCODEX_HOME;
+// `mock.restore()` does not undo `mock.module`: Bun keeps both overrides below for every
+// file that runs after this one in the same process. Keep the real modules to put back,
+// and restore only the ones captured: a setup that failed partway must not install an empty module.
+let realProgressStream: Record<string, unknown> | undefined;
+let realFulfill: Record<string, unknown> | undefined;
+let realBridge: Record<string, unknown> | undefined;
 let runWithImageBridgeProduction: typeof import("../../src/images/loop")["runWithImageBridge"];
 let clampImageMaxRounds: typeof import("../../src/images/loop")["clampImageMaxRounds"];
 let DEFAULT_MAX_ROUNDS: typeof import("../../src/images/loop")["DEFAULT_MAX_ROUNDS"];
@@ -28,7 +41,18 @@ let fulfillResult: ImageCallResult = {
 beforeAll(async () => {
   process.env.OPENCODEX_HOME = join(tmpdir(), "ocx-test-" + randomUUID());
   mock.restore();
+  realProgressStream = { ...(await import("../../src/web-search/progress-stream")) };
+  realFulfill = { ...(await import("../../src/images/fulfill")) };
+  realBridge = { ...(await import("../../src/bridge")) };
+  mock.module("../../src/bridge", () => ({
+    ...realBridge,
+    bridgeToResponsesSSE: (events: AsyncIterable<AdapterEvent>, ...args: Parameters<typeof realBridgeToResponsesSSE> extends [unknown, ...infer R] ? R : never) =>
+      originalBridgeToResponsesSSE((async function* () {
+        for await (const event of events) { bridgeEvents.push(event); yield event; }
+      })(), ...args),
+  }));
   mock.module("../../src/web-search/progress-stream", () => ({
+    ...realProgressStream,
     parseStreamWithProgress: async function* (_resp: Response, parse: ProviderAdapter["parseStream"], opts: ParseStreamWithProgressOptions) {
       if (useRealProgressStream) yield* realParseStreamWithProgress(_resp, parse, opts);
       else for await (const e of parse(_resp, opts.translatorBudget)) yield e;
@@ -58,7 +82,13 @@ function runWithImageBridge(
     },
   });
 }
-afterAll(() => { if (PREV_HOME === undefined) delete process.env.OPENCODEX_HOME; else process.env.OPENCODEX_HOME = PREV_HOME; mock.restore(); });
+afterAll(() => {
+  if (PREV_HOME === undefined) delete process.env.OPENCODEX_HOME; else process.env.OPENCODEX_HOME = PREV_HOME;
+  mock.restore();
+  if (realProgressStream) { const real = realProgressStream; mock.module("../../src/web-search/progress-stream", () => real); }
+  if (realFulfill) { const real = realFulfill; mock.module("../../src/images/fulfill", () => real); }
+  if (realBridge) { const real = realBridge; mock.module("../../src/bridge", () => real); }
+});
 
 // --- Mock adapter: yields canned events per iteration from a queue ---
 let streamQueue: AdapterEvent[][] = [];
@@ -74,9 +104,42 @@ beforeEach(() => {
   fulfillResult = { ...defaultFulfillResult, files: [...defaultFulfillResult.files] };
   buildRequestCalls = 0;
   streamQueue = [];
+  bridgeEvents = [];
 });
 
 describe.each(["runTurn", "parseStream"] as const)("image-loop collection bounds — %s", mode => {
+  test("explicit zero media-bridge budgets arm no model deadlines", async () => {
+    useRealProgressStream = true;
+    const timer = spyOn(globalThis, "setTimeout");
+    const events: AdapterEvent[] = [{ type: "text_delta", text: "zero budget response" }, { type: "done" }];
+    let forwardedHeaderBudget: number | undefined;
+    const adapter: ProviderAdapter = {
+      ...mockAdapter,
+      ...(mode === "runTurn" ? {
+        runTurn: async (_parsed, _incoming, emit) => { for (const event of events) emit(event); },
+      } : {
+        fetchResponse: async (_request, options) => {
+          forwardedHeaderBudget = options?.timeoutMs;
+          return new Response("fixture body");
+        },
+        async *parseStream(response) {
+          await response.text();
+          yield* events;
+        },
+      }),
+    };
+    try {
+      const response = await runWithImageBridge({
+        parsed: makeParsed(), plan, adapter, connectTimeoutMs: 0, stallTimeoutSec: 0,
+      });
+      expect(await response.text()).toContain("zero budget response");
+      expect(timer.mock.calls.map(([, delay]) => delay).filter(delay => delay === 200_000)).toEqual([]);
+      if (mode === "parseStream") expect(forwardedHeaderBudget).toBe(0);
+    } finally {
+      timer.mockRestore();
+    }
+  });
+
   beforeEach(() => { useRealProgressStream = true; });
 
   function streamingAdapter(events: () => Generator<AdapterEvent>) {
@@ -261,7 +324,10 @@ describe.each(["runTurn", "parseStream"] as const)("image-loop collection bounds
 const mockAdapter: ProviderAdapter = {
   name: "test",
   buildRequest: async () => { buildRequestCalls++; return { url: "https://test/v1/chat", method: "POST", headers: {}, body: "{}" }; },
-  fetchResponse: async () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }),
+  fetchResponse: async (_request, ctx) => {
+    ctx?.onPhysicalSend?.({ ordinal: 1 });
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  },
   parseStream: async function* (): AsyncGenerator<AdapterEvent> {
     const events = streamQueue.shift();
     if (events) for (const e of events) yield e;
@@ -295,6 +361,88 @@ async function runAndGetSSE(streams: AdapterEvent[][], fulfill?: ImageCallResult
 }
 
 describe("runWithImageBridge", () => {
+  test("a stalled search-stream consumer reports a timeout in the terminal", async () => {
+    const error = new WebSearchConsumerInactivityError(123);
+    const response = await runWithImageBridge({
+      parsed: makeParsed(), plan,
+      adapter: { ...mockAdapter, parseStream: async function* () { throw error; } },
+    });
+    const sse = await response.text();
+    expect(bridgeEvents.find(event => event.type === "error")).toMatchObject({ type: "error", status: 504, message: error.message });
+    expect(sse).toContain("response.failed");
+    expect(sse).toContain(error.message);
+  });
+
+  // #7316: once the image turn is streaming, a later iteration's provider overflow must end as the
+  // main path's terminal context_length_exceeded rather than a generic upstream failure.
+  test("a later iteration's HTTP 413 ends as a terminal context_length_exceeded", async () => {
+    streamQueue = [[...imageCallEvents]];
+    let sends = 0;
+    const response = await runWithImageBridge({
+      parsed: makeParsed(), plan,
+      adapter: {
+        ...mockAdapter,
+        fetchResponse: async () => (sends++ === 0
+          ? new Response("{}", { status: 200, headers: { "content-type": "application/json" } })
+          : new Response("Request body exceeds the 8 MiB limit", { status: 413 })),
+      },
+    });
+    expect(response.status).toBe(200);
+    const sse = await response.text();
+    expect(sse).toContain("response.failed");
+    expect(sse).toContain('"code":"context_length_exceeded"');
+    expect(sse).toContain(PROVIDER_INPUT_TOO_LARGE_MESSAGE);
+    expect(sends).toBe(2);
+  });
+
+  // A non-replayable turn may already have run; neither the loop nor the bridge's wording
+  // heuristics may turn it into an overflow that invites a compacted resend.
+  test("a later iteration's worded non-replayable 413 keeps its own failure", async () => {
+    streamQueue = [[...imageCallEvents]];
+    let sends = 0;
+    const response = await runWithImageBridge({
+      parsed: makeParsed(), plan,
+      adapter: {
+        ...mockAdapter,
+        formatErrorBody: (_status, _headers, body) => body,
+        fetchResponse: async (_req, ctx) => {
+          ctx?.onPhysicalSend?.({ ordinal: 1 });
+          if (sends++ === 0) return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+          const failed = new Response("This model's maximum context length is 8192 tokens", { status: 413 });
+          markResponseNonReplayable(failed);
+          return failed;
+        },
+      },
+    });
+    const sse = await response.text();
+    expect(sse).toContain("response.failed");
+    expect(sse).not.toContain("context_length_exceeded");
+    expect(sends).toBe(2);
+  });
+
+  test("a runTurn adapter's own overflow verdict keeps context_length_exceeded", async () => {
+    const response = await runWithImageBridge({
+      parsed: makeParsed(), plan,
+      adapter: {
+        ...mockAdapter,
+        runTurn: async (_parsed: OcxParsedRequest, _incoming: IncomingMeta, emit: (event: AdapterEvent) => void) => {
+          emit({ type: "error", code: "context_length_exceeded", message: "adapter overflow" });
+        },
+      },
+    });
+    const sse = await response.text();
+    expect(sse).toContain('"code":"context_length_exceeded"');
+  });
+
+  test("a pacing-queue overload passes through instead of becoming 502 Provider unreachable", async () => {
+    const overload = new RequestPacingQueueOverloadError("image-test", "queue_full", 2);
+    const result = await runWithImageBridge({
+      parsed: makeParsed(), plan,
+      adapter: { ...mockAdapter, fetchResponse: () => Promise.reject(overload) },
+    }).then(response => response.status, (error: unknown) => error);
+    expect(result).toBe(overload);
+  });
+
   test.each([307, 308])("the direct image-loop send does not follow %i", async status => {
     let targetHits = 0;
     let originHits = 0;
@@ -438,7 +586,8 @@ describe("runWithImageBridge", () => {
     let retrySends = 0;
     const retryingAdapter: ProviderAdapter = {
       ...mockAdapter,
-      fetchResponse: async () => {
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
         sends += 1;
         if (sends === 1) {
           return new Response(JSON.stringify({ error: { message: "rate limited" } }), {
@@ -478,7 +627,8 @@ describe("runWithImageBridge", () => {
     let sends = 0;
     const retryingAdapter: ProviderAdapter = {
       ...mockAdapter,
-      fetchResponse: async () => {
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
         sends += 1;
         if (sends === 1) {
           return new Response(JSON.stringify({ error: { message: "rate limited" } }), {
@@ -588,7 +738,8 @@ describe("runWithImageBridge", () => {
     let rotations = 0;
     const retryingAdapter: ProviderAdapter = {
       ...mockAdapter,
-      fetchResponse: async () => {
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
         sends += 1;
         if (sends === 1 || sends === 3) {
           return new Response(JSON.stringify({ error: { message: "rate limited" } }), {
@@ -633,7 +784,8 @@ describe("runWithImageBridge", () => {
     let rotations = 0;
     const retryingAdapter: ProviderAdapter = {
       ...mockAdapter,
-      fetchResponse: async () => {
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
         sends += 1;
         return new Response(JSON.stringify({ error: { message: "rate limited" } }), {
           status: 429,
@@ -652,13 +804,17 @@ describe("runWithImageBridge", () => {
         // First rotation returns a new adapter that also 429s; the exhausted budget must not
         // re-arm for it. Second call returns null to terminate the pool.
         return rotations === 1
-          ? ({
-              ...mockAdapter,
-              fetchResponse: async () => {
-                sends += 1;
-                return new Response("{}", { status: 429 });
-              },
-            } as ProviderAdapter)
+          ? {
+              adapter: {
+                ...mockAdapter,
+                fetchResponse: async (_req, ctx) => {
+                  ctx?.onPhysicalSend?.({ ordinal: 1 });
+                  sends += 1;
+                  return new Response("{}", { status: 429 });
+                },
+              } as ProviderAdapter,
+              recoveryKind: "key-429" as const,
+            }
           : null;
       },
       onAttemptSend: recovery => {
@@ -876,14 +1032,40 @@ describe("runWithImageBridge", () => {
     expect(seen).toEqual({ inputTokens: 13, outputTokens: 6 });
   });
 
+  test.each([[2, 3, 5], [undefined, 3, -1], [2, undefined, -1]])(
+    "image continuation credits account for both dispatched legs (%s, %s)", async (first, second, total) => {
+      const reported: (OcxUsage | undefined)[] = [];
+      streamQueue = [
+        [
+          { type: "tool_call_start", id: "call_1", name: "image_gen" },
+          { type: "tool_call_delta", arguments: '{"prompt":"a cat"}' },
+          { type: "tool_call_end" },
+          { type: "done", usage: first === undefined ? undefined : { inputTokens: 10, outputTokens: 4, providerCredits: first } },
+        ],
+        [{ type: "text_delta", text: "ready" },
+          { type: "done", usage: second === undefined ? undefined : { inputTokens: 3, outputTokens: 2, providerCredits: second } }],
+      ];
+      const response = await runWithImageBridge({
+        parsed: makeParsed(), adapter: mockAdapter, plan, maxRounds: 1, onUsage: usage => reported.push(usage),
+      });
+      expect(await response.text()).toContain("response.completed");
+      expect(reported).toEqual([expect.objectContaining({ providerCredits: total })]);
+    },
+  );
+
   test("429 OAuth rotation awaits a refreshed adapter and retries the iteration", async () => {
     let fetchCalls = 0;
     let rotations = 0;
     let activeAdapter: ProviderAdapter | undefined;
+    let retryState: Pick<OcxParsedRequest, "_kiroAuthContext" | "_providerContinuation"> | undefined;
     const makeRotatingAdapter = (label: string): ProviderAdapter => ({
       name: label,
-      buildRequest: async () => ({ url: "https://test/v1/chat", method: "POST", headers: {}, body: "{}" }),
-      fetchResponse: async () => {
+      buildRequest: async requestParsed => {
+        if (label === "after-rotate") retryState = requestParsed;
+        return { url: "https://test/v1/chat", method: "POST", headers: {}, body: "{}" };
+      },
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
         fetchCalls++;
         if (fetchCalls === 1) return new Response("rate limited", { status: 429, headers: { "retry-after": "1" } });
         streamQueue = [[{ type: "text_delta", text: "after rotate" }, { type: "done" }]];
@@ -897,22 +1079,75 @@ describe("runWithImageBridge", () => {
     const firstAdapter = makeRotatingAdapter("before-rotate");
     const secondAdapter = makeRotatingAdapter("after-rotate");
     activeAdapter = firstAdapter;
+    const outerParsed = makeParsed();
+    outerParsed._kiroAuthContext = { apiRegion: "eu-west-1", profileArn: "account-a" };
+    outerParsed._providerContinuation = { kiro: { conversationId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" } };
     const response = await runWithImageBridge({
-      parsed: makeParsed(),
+      parsed: outerParsed,
       adapter: firstAdapter,
       plan,
-      on429: async () => {
+      on429: async (_retryAfter, _responseHeaders, retryParsed) => {
         rotations++;
         await Promise.resolve();
+        if (!retryParsed) throw new Error("the loop must pass the iteration request to on429");
+        retryParsed._kiroAuthContext = { apiRegion: "ap-southeast-2", profileArn: "account-b" };
+        delete retryParsed._providerContinuation;
         activeAdapter = secondAdapter;
-        return secondAdapter;
+        return { adapter: secondAdapter, recoveryKind: "key-429" };
       },
     });
     const sse = await response.text();
     expect(rotations).toBe(1);
     expect(fetchCalls).toBe(2);
     expect(activeAdapter).toBe(secondAdapter);
+    expect(retryState?._kiroAuthContext).toEqual({ apiRegion: "ap-southeast-2", profileArn: "account-b" });
+    expect(retryState?._providerContinuation).toBeUndefined();
     expect(sse).toContain("after rotate");
+  });
+
+  // An account rotation and a key rotation are different operator-facing events, and the
+  // rotated fetch's recovery kind is the only place the attempt row records which happened.
+  // The loop used to hardcode `key-429` for both.
+  test("429 rotation reports the rotator's recovery kind", async () => {
+    const recoveryKindsFor = async (
+      rotation: (next: ProviderAdapter) => { adapter: ProviderAdapter; recoveryKind: AttemptRecoveryKind },
+    ): Promise<(AttemptRecoveryKind | undefined)[]> => {
+      let fetchCalls = 0;
+      const sends: (AttemptRecoveryKind | undefined)[] = [];
+      const makeAdapter = (label: string): ProviderAdapter => ({
+        name: label,
+        buildRequest: async () => ({ url: "https://test/v1/chat", method: "POST", headers: {}, body: "{}" }),
+        fetchResponse: async (_req, ctx) => {
+          ctx?.onPhysicalSend?.({ ordinal: 1 });
+          fetchCalls++;
+          if (fetchCalls === 1) return new Response("rate limited", { status: 429, headers: { "retry-after": "1" } });
+          streamQueue = [[{ type: "text_delta", text: "after rotate" }, { type: "done" }]];
+          return new Response("{}", { status: 200 });
+        },
+        parseStream: async function* (): AsyncGenerator<AdapterEvent> {
+          const events = streamQueue.shift();
+          if (events) for (const e of events) yield e;
+        },
+      });
+      const secondAdapter = makeAdapter("after-rotate");
+      const response = await runWithImageBridge({
+        parsed: makeParsed(),
+        adapter: makeAdapter("before-rotate"),
+        plan,
+        onAttemptSend: recovery => { sends.push(recovery); },
+        on429: () => rotation(secondAdapter),
+      });
+      expect(await response.text()).toContain("after rotate");
+      return sends;
+    };
+
+    // A rotator that crossed accounts says so, and the rotated send carries that kind.
+    expect(await recoveryKindsFor(next => ({ adapter: next, recoveryKind: "oauth-account-429" })))
+      .toEqual([undefined, "oauth-account-429"]);
+    expect(await recoveryKindsFor(next => ({ adapter: next, recoveryKind: "anthropic-oauth-429" })))
+      .toEqual([undefined, "anthropic-oauth-429"]);
+    expect(await recoveryKindsFor(next => ({ adapter: next, recoveryKind: "key-429" })))
+      .toEqual([undefined, "key-429"]);
   });
 });
 
@@ -1192,4 +1427,154 @@ describe("runWithImageBridge — runTurn adapter", () => {
     expect(seenIds[1]).toBe("conv-from-first-turn");
     expect(parsed._cursorConversationId).toBe("conv-from-first-turn");
   });
+});
+
+describe.each(["runTurn", "parseStream"] as const)("image-loop provider identity — %s", mode => {
+  test("forwards the routed provider identity to every bridge iteration", async () => {
+    const seen: (string | undefined)[] = [];
+    let iteration = 0;
+    const eventsFor = (): AdapterEvent[] => iteration++ === 0
+      ? imageCallEvents
+      : [{ type: "text_delta", text: "finished" }, { type: "done" }];
+    const adapter: ProviderAdapter = {
+      name: "provider-identity-fixture",
+      buildRequest: async (_parsed, incoming) => {
+        seen.push(incoming.providerName);
+        return { url: "https://example.invalid/model", method: "POST", headers: {}, body: "{}" };
+      },
+      fetchResponse: mockAdapter.fetchResponse,
+      parseStream: async function* (): AsyncGenerator<AdapterEvent> { for (const e of eventsFor()) yield e; },
+      ...(mode === "runTurn" ? {
+        runTurn: async (_parsed: OcxParsedRequest, incoming: IncomingMeta, emit: (event: AdapterEvent) => void) => {
+          seen.push(incoming.providerName);
+          for (const e of eventsFor()) emit(e);
+        },
+      } : {}),
+    };
+    const response = await runWithImageBridge({
+      parsed: makeParsed(),
+      adapter,
+      plan,
+      incomingMeta: { headers: new Headers(), providerName: "github-copilot", translatorBudget: createTestTranslatorBudget() },
+    });
+    await response.text();
+    expect(seen.length).toBe(2);
+    expect(seen).toEqual(["github-copilot", "github-copilot"]);
+  });
+});
+
+describe("image-loop adapter error usage", () => {
+  const imageCall = (usage: { inputTokens: number; outputTokens: number }): AdapterEvent[] => [
+    { type: "tool_call_start", id: "call_1", name: "image_gen" },
+    { type: "tool_call_delta", arguments: '{"prompt":"a cat"}' },
+    { type: "tool_call_end" },
+    { type: "done", usage },
+  ];
+  const errored: AdapterEvent = { type: "error", message: "provider blew up", usage: { inputTokens: 3, outputTokens: 2 } };
+
+  test("parseStream: an errored iteration's usage is added to the hidden iterations'", async () => {
+    useRealProgressStream = true;
+    streamQueue = [imageCall({ inputTokens: 10, outputTokens: 4 }), [{ type: "text_delta", text: "partial" }, errored]];
+    let seen: unknown = "unset";
+    const response = await runWithImageBridge({ parsed: makeParsed(), adapter: mockAdapter, plan, onUsage: usage => { seen = usage; } });
+    const sse = await response.text();
+    expect(sse).toContain("Provider stream error: provider blew up");
+    expect(seen).toEqual({ inputTokens: 13, outputTokens: 6 });
+  });
+
+  test("runTurn: an errored iteration's usage is reported", async () => {
+    const queue = [imageCall({ inputTokens: 10, outputTokens: 4 }), [errored]];
+    const adapter: ProviderAdapter = {
+      ...mockAdapter,
+      runTurn: async (_parsed: OcxParsedRequest, _incoming: IncomingMeta, emit: (e: AdapterEvent) => void) => {
+        for (const e of queue.shift() ?? []) emit(e);
+      },
+    };
+    let seen: unknown = "unset";
+    const response = await runWithImageBridge({ parsed: makeParsed(), adapter, plan, onUsage: usage => { seen = usage; } });
+    const sse = await response.text();
+    expect(sse).toContain("provider blew up");
+    expect(seen).toEqual({ inputTokens: 13, outputTokens: 6 });
+  });
+});
+
+describe("image-loop rotated usage", () => {
+  // Hidden rounds before a 429 rotation were spent by the account the loop left. Once the caller
+  // bills them to that account's attempt, the final report must not bill them again; the client
+  // terminal still shows the whole turn.
+  test.each([true, false])("a rotation offers the hidden usage; accepted=%p", async accepted => {
+    streamQueue = [
+      [
+        { type: "tool_call_start", id: "call_1", name: "image_gen" },
+        { type: "tool_call_delta", arguments: '{"prompt":"a cat"}' },
+        { type: "tool_call_end" },
+        { type: "done", usage: { inputTokens: 10, outputTokens: 4 } },
+      ],
+      [{ type: "text_delta", text: "after rotate" }, { type: "done", usage: { inputTokens: 30, outputTokens: 3 } }],
+    ];
+    let sends = 0;
+    const adapter: ProviderAdapter = {
+      ...mockAdapter,
+      fetchResponse: async (_req, ctx) => {
+        ctx?.onPhysicalSend?.({ ordinal: 1 });
+        return ++sends === 2 ? new Response("rate limited", { status: 429 }) : new Response("{}");
+      },
+    };
+    const offered: unknown[] = [];
+    let reported: unknown;
+    const response = await runWithImageBridge({
+      parsed: makeParsed(), adapter, plan,
+      on429: async () => ({ adapter, recoveryKind: "oauth-account-429" }),
+      onRotatedUsage: usage => { offered.push(usage); return accepted; },
+      onUsage: usage => { reported = usage; },
+    });
+    const sse = await response.text();
+    expect(sends).toBe(3);
+    expect(offered).toEqual([{ inputTokens: 10, outputTokens: 4 }]);
+    expect(reported).toEqual(accepted ? { inputTokens: 30, outputTokens: 3 } : { inputTokens: 40, outputTokens: 7 });
+    expect(sse).toContain('"input_tokens":40');
+  });
+});
+
+test("a continuation refused before dispatch preserves image credits", async () => {
+  streamQueue = [[
+    { type: "tool_call_start", id: "call_1", name: "image_gen" },
+    { type: "tool_call_delta", arguments: '{"prompt":"a cat"}' },
+    { type: "tool_call_end" },
+    { type: "done", usage: { inputTokens: 10, outputTokens: 4, providerCredits: 2 } },
+  ]];
+  let calls = 0;
+  const reported: (OcxUsage | undefined)[] = [];
+  const response = await runWithImageBridge({
+    parsed: makeParsed(), plan, maxRounds: 1,
+    adapter: { ...mockAdapter, fetchResponse: async (request, ctx) => {
+      if (++calls === 2) throw new SendBudgetExhaustedError("fixture");
+      return mockAdapter.fetchResponse!(request, ctx);
+    } },
+    onUsage: usage => reported.push(usage),
+  });
+  expect(await response.text()).toContain("response.failed");
+  expect(calls).toBe(2);
+  expect(reported).toEqual([expect.objectContaining({ providerCredits: 2 })]);
+});
+
+test("rotation separates a usage-less image leg from the replacement reading", async () => {
+  streamQueue = [[{ type: "text_delta", text: "ready" },
+    { type: "done", usage: { inputTokens: 3, outputTokens: 2, providerCredits: 3 } }]];
+  const rotated: (OcxUsage | undefined)[] = [];
+  const reported: (OcxUsage | undefined)[] = [];
+  const response = await runWithImageBridge({
+    parsed: makeParsed(), plan,
+    adapter: { ...mockAdapter, fetchResponse: async (_request, ctx) => {
+      ctx?.onPhysicalSend?.({ ordinal: 1 });
+      return new Response("refused", { status: 429 });
+    } },
+    on429: async () => ({ adapter: mockAdapter }),
+    onRotatedUsage: usage => { rotated.push(usage); return true; },
+    onUsage: usage => reported.push(usage),
+  });
+  expect(await response.text()).toContain("response.completed");
+  expect(rotated).toEqual([undefined]);
+  expect(reported).toEqual([expect.objectContaining({ providerCredits: 3 })]);
+  expect(bridgeEvents.find(event => event.type === "done")).toMatchObject({ usage: { providerCredits: -1 } });
 });

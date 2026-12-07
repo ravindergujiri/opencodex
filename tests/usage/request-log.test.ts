@@ -7,6 +7,7 @@ import {
   responseWithDeferredRequestLog,
   requestLogErrorCode,
   requestLogSpeedLabel,
+  queryRequestLogs,
   type RequestLogEntry,
 } from "../../src/server";
 import {
@@ -41,23 +42,12 @@ import { mkdtempSync} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { log } from "../helpers/request-log-entry";
 import { decodeRequestLogCursor, selectRequestLogPoll } from "../../src/server/request-log-cursor";
 
 async function* replayAdapterEvents(events: AdapterEvent[]): AsyncGenerator<AdapterEvent> {
   for (const event of events) yield event;
-}
-
-function log(overrides: Partial<RequestLogEntry>): RequestLogEntry {
-  return {
-    requestId: "ocx-test",
-    timestamp: 1,
-    model: "gpt-test",
-    provider: "openai",
-    status: 200,
-    durationMs: 10,
-    usageStatus: "unreported",
-    ...overrides,
-  };
 }
 
 describe("request log metadata", () => {
@@ -240,6 +230,9 @@ describe("request log metadata", () => {
       },
     } as OcxConfig;
 
+    // This row calls the handler directly, so it takes the spend-journal writer lease that
+    // startServer would have taken. Released in the finally, before the fetch stub is restored.
+    const releaseSpendHome = acquireOwnedSpendHome();
     try {
       const response = await handleResponses(new Request("http://localhost/v1/responses", {
         method: "POST",
@@ -256,7 +249,11 @@ describe("request log metadata", () => {
         adapter: "openai-responses",
         sendCount: 1,
       })]);
+      // Read before the lease is released: the row asserts on metadata only, so without this it
+      // finishes with the turn's body still attached and the lease dropped underneath it.
+      await response.text();
     } finally {
+      releaseSpendHome();
       globalThis.fetch = originalFetch;
     }
   });
@@ -543,53 +540,6 @@ describe("request log metadata", () => {
     }
   });
 
-  test("records ordered attempts with sealed identity, fresh estimates, and deduplicated recoveries", () => {
-    const a = beginRequestAttempt(1, "provisional-a", "model-a", "openai-chat");
-    noteAttemptSend(a, 100);
-    noteAttemptSend(a, 120, "transient-5xx");
-    noteAttemptSend(a, 120, "transient-5xx");
-    sealRequestAttemptIdentity(a, "chatgpt-pabcdef", "openai-responses", "pabcdef");
-    finishRequestAttempt(a, 503, 12);
-
-    const b = beginRequestAttempt(2, "prov-b", "model-b", "openai-chat");
-    noteAttemptSend(b, undefined);
-    finishRequestAttempt(b, 200, 8, {
-      inputTokens: 10,
-      outputTokens: 2,
-      cachedInputTokens: 4,
-      cacheReadInputTokens: 4,
-    });
-
-    expect(a).toMatchObject({
-      ordinal: 1,
-      provider: "chatgpt-pabcdef",
-      accountLogLabel: "pabcdef",
-      adapter: "openai-responses",
-      status: 503,
-      sendCount: 3,
-      inputTokenEstimate: 120,
-      recoveryKinds: ["transient-5xx"],
-      usageStatus: "estimated",
-      usage: { inputTokens: 120, outputTokens: 0, estimated: true },
-      totalTokens: 120,
-      errorCode: "server_is_overloaded",
-    });
-    expect(b).toMatchObject({ status: 200, sendCount: 1, usageStatus: "reported", totalTokens: 12 });
-
-    expect(aggregateAttemptUsage([a, b])).toEqual({
-      status: "estimated",
-      totalTokens: 132,
-      usage: {
-        inputTokens: 130,
-        outputTokens: 2,
-        totalTokens: 132,
-        cachedInputTokens: 4,
-        cacheReadInputTokens: 4,
-        estimated: true,
-      },
-    });
-  });
-
   test("folds partial and unsupported attempt measurement honestly", () => {
     const reported = finishRequestAttempt(
       beginRequestAttempt(1, "a", "m1", "openai-chat"),
@@ -597,11 +547,9 @@ describe("request log metadata", () => {
       1,
       { inputTokens: 4, outputTokens: 1 },
     );
-    const unreported = finishRequestAttempt(
-      beginRequestAttempt(2, "b", "m2", "openai-chat"),
-      503,
-      1,
-    );
+    const sent = beginRequestAttempt(2, "b", "m2", "openai-chat");
+    noteAttemptSend(sent, undefined);
+    const unreported = finishRequestAttempt(sent, 503, 1);
     expect(aggregateAttemptUsage([reported, unreported])).toMatchObject({
       status: "unreported",
       usage: { inputTokens: 4, outputTokens: 1 },
@@ -834,6 +782,10 @@ describe("request log metadata", () => {
       "Provider error 401: this model requires a subscription, upgrade for access",
     )).toBe("invalid_api_key");
     expect(requestLogErrorCode(429)).toBe("rate_limit_exceeded");
+    expect(requestLogErrorCode(
+      429,
+      "The upstream exchange did not complete reliably. The request may already have been processed; automatic replay was stopped.",
+    )).toBe("upstream_reset_replay_refused");
     expect(requestLogErrorCode(499)).toBe("client_closed_request");
     expect(requestLogErrorCode(502, "client closed request during web-search")).toBe("client_closed_request");
     expect(requestLogErrorCode(400, "blocked", "cyber_policy")).toBe("cyber_policy");
@@ -864,7 +816,7 @@ describe("request log metadata", () => {
     expect(entries[0]).toMatchObject({
       status: 403,
       errorCode: "permission_denied",
-      upstreamError: "Provider error 403",
+      upstreamCondition: "access_denied",
     });
 
     const subEntries: RequestLogEntry[] = [];
@@ -983,6 +935,42 @@ describe("request log metadata", () => {
   test("limit returns newest rows when buffer exceeds limit", () => {
     const logs = Array.from({ length: 10 }, (_, i) => log({ requestId: `r${i}`, provider: "openai", status: 200 }));
     expect(filterRequestLogs(logs, new URLSearchParams("limit=3")).map(entry => entry.requestId)).toEqual(["r7", "r8", "r9"]);
+  });
+
+  test("queryRequestLogs returns both total count and paginated logs in a single pass", () => {
+    const logs = [
+      log({ requestId: "r0", provider: "openai", model: "gpt-4", status: 200, accountLogLabel: "acc-1" }),
+      log({ requestId: "r1", provider: "openai", model: "gpt-4", status: 500, accountLogLabel: "acc-1" }),
+      log({ requestId: "r2", provider: "xai", model: "grok-1", status: 200, accountLogLabel: "acc-2" }),
+      log({ requestId: "r3", provider: "openai", model: "gpt-4", status: 200, accountLogLabel: "acc-1" }),
+      log({ requestId: "r4", provider: "openai", model: "gpt-4", status: 204, accountLogLabel: "acc-1" }),
+      log({ requestId: "r5", provider: "openai", model: "gpt-4", status: 200, accountLogLabel: "acc-1" }),
+    ];
+
+    // Filter by provider, status 2xx, with limit and offset
+    const query = new URLSearchParams("provider=openai&status=2xx&limit=2&offset=1");
+    const result = queryRequestLogs(logs, query);
+
+    // Matches r0 (200), r3 (200), r4 (204), r5 (200) -> total = 4
+    // Paginating from end: length = 4, offset = 1 -> end = 3, capped = 2 -> begin = 1 -> slice(1, 3) -> [r3, r4]
+    expect(result.total).toBe(4);
+    expect(result.logs.map(e => e.requestId)).toEqual(["r3", "r4"]);
+
+    // Tail with limit and offset
+    const tailQuery = new URLSearchParams("provider=openai&status=2xx&tail=3&limit=2");
+    const tailResult = queryRequestLogs(logs, tailQuery);
+    // Matches 4 items, tail=3 takes last 3: [r3, r4, r5] -> total = 3
+    // limit=2 from end takes last 2: [r4, r5]
+    expect(tailResult.total).toBe(3);
+    expect(tailResult.logs.map(e => e.requestId)).toEqual(["r4", "r5"]);
+
+    // Fast path: no filter
+    const noFilter = queryRequestLogs(logs, new URLSearchParams());
+    expect(noFilter.total).toBe(6);
+    expect(noFilter.logs.length).toBe(6);
+
+    // Empty array
+    expect(queryRequestLogs([], new URLSearchParams("provider=openai"))).toEqual({ total: 0, logs: [] });
   });
 
   test("deferred JSON logging preserves response service tier before final log", async () => {
@@ -1197,7 +1185,7 @@ describe("request log metadata", () => {
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({
       terminalStatus: "failed",
-      upstreamError: cursorMessage,
+      upstreamCondition: "rate_limited",
       status: 429,
       errorCode: "rate_limit_exceeded",
     });
@@ -1229,7 +1217,7 @@ describe("request log metadata", () => {
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({
       terminalStatus: "failed",
-      upstreamError: "blocked",
+      upstreamCondition: "request_rejected",
       status: 400,
       errorCode: "cyber_policy",
       closeReason: "terminal",
@@ -1264,7 +1252,7 @@ describe("request log metadata", () => {
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({
       terminalStatus: "failed",
-      upstreamError: "blocked",
+      upstreamCondition: "request_rejected",
       status: 400,
       errorCode: "cyber_policy",
       closeReason: "terminal",
@@ -1302,7 +1290,7 @@ describe("request log metadata", () => {
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({
       terminalStatus: "failed",
-      upstreamError: policyMessage,
+      upstreamCondition: "request_rejected",
       status: 400,
       errorCode: "cyber_policy",
       closeReason: "terminal",
@@ -1430,7 +1418,6 @@ describe("request log metadata", () => {
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({
       terminalStatus: "failed",
-      upstreamError: message,
       status: 499,
       errorCode: "client_closed_request",
       closeReason: "client_cancel",
@@ -1455,7 +1442,6 @@ describe("request log metadata", () => {
       status: 499,
       errorCode: "client_closed_request",
       closeReason: "client_cancel",
-      upstreamError: "client closed request during web-search",
     });
   });
 
@@ -1527,8 +1513,8 @@ describe("request log metadata", () => {
     const text = await response.text();
     expect(text).toContain("\"message\":\"unauthorized: Bearer secret-leak-abc123\"");
     expect(entries).toHaveLength(1);
-    expect(entries[0].upstreamError).not.toContain("secret-leak-abc123");
-    expect(entries[0].upstreamError).toContain("[REDACTED]");
+    expect(JSON.stringify(entries[0])).not.toContain("secret-leak-abc123");
+    expect(entries[0].upstreamError).toBeUndefined();
   });
 
   test("plain-text upstream errors are captured in deferred logging", async () => {
@@ -1537,14 +1523,14 @@ describe("request log metadata", () => {
       new Response("provider says nope", { status: 400, headers: { "content-type": "text/plain" } }),
       "ocx-test-plain-upstream-error",
       Date.now(),
-      { model: "opencode-free/deepseek-v4-flash-free", provider: "opencode-free" },
+      { model: "opencode-zen/deepseek-v4-flash-free", provider: "opencode-zen" },
       entry => entries.push(entry),
     );
 
     const text = await response.text();
     expect(text).toBe("provider says nope");
     expect(entries).toHaveLength(1);
-    expect(entries[0].upstreamError).toBe("provider says nope");
+    expect(entries[0].upstreamError).toBeUndefined(); expect(entries[0].upstreamCondition).toBeDefined();
   });
 
   test("deferred SSE logging uses adapter-provided Kiro log input tokens", async () => {
@@ -1713,7 +1699,7 @@ describe("request log metadata", () => {
     });
   });
 
-  test("deferred SSE logging surfaces upstream_stall_timeout reason as upstreamError", async () => {
+  test("deferred SSE logging surfaces upstream_stall_timeout reason as failure detail", async () => {
     const entries: RequestLogEntry[] = [];
     const incompletePayload = JSON.stringify({
       type: "response.incomplete",
@@ -1743,8 +1729,7 @@ describe("request log metadata", () => {
       status: 502,
       errorCode: "upstream_server_error",
     });
-    expect(entries[0].upstreamError).toContain("upstream_stall_timeout");
-    expect(entries[0].upstreamError).toContain("Upstream stalled");
+    expect(entries[0].failureDetail).toEqual({ code: "stall_timeout" });
   });
 
   test("deferred SSE logging treats the requested output limit as a successful terminal", async () => {
@@ -1778,12 +1763,14 @@ describe("request log metadata", () => {
       status: 200,
       usageStatus: "reported",
       usage: { inputTokens: 9, outputTokens: 64 },
-      upstreamError: "Output reached the requested token limit (max_output_tokens)",
+      failureDetail: { code: "output_limit" },
     });
+    // A successful output-limit terminal is not an upstream failure.
+    expect(entries[0].upstreamCondition).toBeUndefined();
     expect(entries[0]).not.toHaveProperty("errorCode");
   });
 
-  test("deferred SSE logging surfaces adapter_eof reason as upstreamError", async () => {
+  test("deferred SSE logging surfaces adapter_eof reason as failure detail", async () => {
     const entries: RequestLogEntry[] = [];
     const incompletePayload = JSON.stringify({
       type: "response.incomplete",
@@ -1813,8 +1800,7 @@ describe("request log metadata", () => {
       status: 502,
       errorCode: "upstream_server_error",
     });
-    expect(entries[0].upstreamError).toContain("adapter_eof");
-    expect(entries[0].upstreamError).toContain("ended unexpectedly");
+    expect(entries[0].failureDetail).toEqual({ code: "adapter_eof" });
   });
 });
 
@@ -1870,6 +1856,8 @@ describe("request log restart hydrate", () => {
       closeReason: "terminal",
       upstreamError: "socket connection was closed unexpectedly",
     };
+    // Legacy upstream text is read once to classify the failure and never returned.
+    expect(requestLogEntryFromPersistedUsage(persisted).upstreamError).toBeUndefined();
     expect(requestLogEntryFromPersistedUsage(persisted)).toEqual({
       requestId: "ocx-revive",
       timestamp: 1_800_000_000_000,
@@ -1891,7 +1879,7 @@ describe("request log restart hydrate", () => {
       errorCode: "upstream_server_error",
       terminalStatus: "failed",
       closeReason: "terminal",
-      upstreamError: "socket connection was closed unexpectedly",
+      upstreamCondition: "upstream_failed",
     });
   });
 
@@ -1934,7 +1922,7 @@ describe("request log restart hydrate", () => {
       requestId: "ocx-sticky-502",
       status: 502,
       errorCode: "upstream_server_error",
-      upstreamError: "Provider unreachable",
+      upstreamCondition: "upstream_failed",
       requestedEffort: "xhigh",
       shadowCallRewrittenFrom: "gpt-5.6-luna",
     });

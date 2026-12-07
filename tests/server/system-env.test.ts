@@ -14,6 +14,10 @@ import {
   getShellEnvFilePath as shellEnvFilePath,
   installShellHook as shellInstallHook,
 } from "../../src/server/system-env-shell";
+import { claudeKeychainReader } from "../../src/oauth/claude-keychain-read";
+import { buildClaudeEnv } from "../../src/cli/claude";
+import * as catalog from "../../src/codex/catalog";
+import * as claudeVersion from "../../src/claude/subagent-force-status";
 
 const originalFetch = globalThis.fetch;
 const originalPlatform = process.platform;
@@ -26,6 +30,9 @@ const baseConfig = {
 } satisfies OcxConfig;
 
 let execSpy: ReturnType<typeof spyOn>;
+// The darwin-simulating cases must never reach the real Keychain: on a Mac they would spawn
+// `security` and could raise an unlock prompt. "unknown" is what a host without the item reports.
+let probeSpy: ReturnType<typeof spyOn>;
 let execFileSpy: ReturnType<typeof spyOn>;
 let readSpy: ReturnType<typeof spyOn>;
 let writeSpy: ReturnType<typeof spyOn>;
@@ -51,6 +58,7 @@ function launchctlCommands(): string[] {
 
 beforeEach(() => {
   setPlatform("darwin");
+  probeSpy = spyOn(claudeKeychainReader, "probe").mockResolvedValue("unknown");
   trackingFile = undefined;
   launchctlBaseUrl = undefined;
   launchctlEnvValues = {};
@@ -79,6 +87,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  probeSpy.mockRestore();
   execSpy.mockRestore();
   execFileSpy.mockRestore();
   readSpy.mockRestore();
@@ -102,6 +111,14 @@ describe("system environment injection", () => {
     expect(writePaths.some(p => p.includes("claude-env.sh"))).toBe(true);
     expect(writePaths.some(p => p.includes("system-env-port"))).toBe(true);
     expect(JSON.parse(trackingFile!)).toMatchObject({ pid: process.pid, port: 4567 });
+  });
+
+  // System env reaches every Claude client on the machine, including an `ocx claude` launch that
+  // goes through a hub, where the router decides. Unset tier slots stay empty here (#5755).
+  test("injectSystemEnv leaves unset tier slots empty on a subscription machine", async () => {
+    const config = { ...baseConfig, claudeCode: { systemEnv: true, authMode: "subscription" } } satisfies OcxConfig;
+    expect(await injectSystemEnv(4567, config)).toEqual({ injected: true });
+    expect(launchctlCommands().filter(command => command.includes("ANTHROPIC_DEFAULT_"))).toEqual([]);
   });
 
   test("injectSystemEnv invokes launchctl without a command shell", async () => {
@@ -145,6 +162,57 @@ describe("system environment injection", () => {
       reason: "user has custom ANTHROPIC_BASE_URL",
     });
     expect(launchctlCommands().some(command => command.includes("setenv"))).toBe(false);
+  });
+
+  test("injectSystemEnv removes the legacy owned first-party override on upgrade", async () => {
+    trackingFile = JSON.stringify({
+      pid: 123,
+      port: 4567,
+      injectedAt: "2026-07-11T00:00:00.000Z",
+      injectedKeys: [
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
+        "_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL",
+      ],
+    });
+    launchctlBaseUrl = "http://127.0.0.1:4567";
+    launchctlEnvValues["_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL"] = "1";
+
+    expect(await injectSystemEnv(4567, baseConfig)).toEqual({ injected: true });
+    expect(launchctlCommands()).toContain(
+      "launchctl unsetenv _CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL",
+    );
+    expect(JSON.parse(trackingFile!).injectedKeys).not.toContain(
+      "_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL",
+    );
+  });
+
+  test("injectSystemEnv clears the legacy first-party override absent from the record", async () => {
+    // Records written after the key left the tracking list no longer name it, so
+    // record membership cannot find the surviving launchctl value (#5792 review).
+    trackingFile = JSON.stringify({
+      pid: 123,
+      port: 4567,
+      injectedAt: "2026-07-11T00:00:00.000Z",
+      injectedKeys: ["ANTHROPIC_BASE_URL", "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"],
+    });
+    launchctlBaseUrl = "http://127.0.0.1:4567";
+    launchctlEnvValues["_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL"] = "1";
+
+    expect(await injectSystemEnv(4567, baseConfig)).toEqual({ injected: true });
+    expect(launchctlCommands()).toContain(
+      "launchctl unsetenv _CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL",
+    );
+  });
+
+  test("injectSystemEnv preserves a legacy first-party override that is not 1", async () => {
+    launchctlBaseUrl = "http://127.0.0.1:4567";
+    launchctlEnvValues["_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL"] = "custom";
+
+    expect(await injectSystemEnv(4567, baseConfig)).toEqual({ injected: true });
+    expect(launchctlCommands()).not.toContain(
+      "launchctl unsetenv _CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL",
+    );
   });
 
   test("injectSystemEnv includes the first configured API key", async () => {
@@ -553,16 +621,16 @@ describe("systemEnv lever keys (devlog 136 B6)", () => {
     expect(await injectSystemEnv(4096, leverConfig)).toEqual({ injected: true });
     const setCalls = launchctlCommands();
     expect(setCalls).toContain("launchctl setenv CLAUDE_CODE_MAX_CONTEXT_TOKENS 1000000");
-    expect(setCalls).toContain("launchctl setenv DISABLE_COMPACT 1");
+    expect(setCalls.some(c => c.includes("DISABLE_COMPACT"))).toBe(false);
     expect(setCalls).toContain("launchctl setenv CLAUDE_CODE_ALWAYS_ENABLE_EFFORT 1");
     const trackingWrite = writes.filter(w => w.path.includes("system-env-port")).at(-1);
     expect(JSON.parse(trackingWrite!.data).injectedKeys).toEqual(expect.arrayContaining([
-      "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "DISABLE_COMPACT", "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT",
+      "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT",
     ]));
     // Shell env file: lever keys are CONDITIONAL exports so a shell-only user value wins.
     const shellWrite = writes.find(w => w.path.includes("claude-env.sh"));
     expect(shellWrite!.data).toContain(`[ -z "\${CLAUDE_CODE_MAX_CONTEXT_TOKENS+x}" ] && export CLAUDE_CODE_MAX_CONTEXT_TOKENS='1000000'`);
-    expect(shellWrite!.data).toContain(`[ -z "\${DISABLE_COMPACT+x}" ] && export DISABLE_COMPACT='1'`);
+    expect(shellWrite!.data).not.toContain("DISABLE_COMPACT");
     expect(shellWrite!.data).toContain(`[ -z "\${CLAUDE_CODE_ALWAYS_ENABLE_EFFORT+x}" ] && export CLAUDE_CODE_ALWAYS_ENABLE_EFFORT='1'`);
   });
 
@@ -572,11 +640,59 @@ describe("systemEnv lever keys (devlog 136 B6)", () => {
     expect(await injectSystemEnv(4096, leverConfig)).toEqual({ injected: true });
     const setCalls = launchctlCommands();
     expect(setCalls).not.toContain("launchctl setenv CLAUDE_CODE_MAX_CONTEXT_TOKENS 1000000");
-    expect(setCalls).toContain("launchctl setenv DISABLE_COMPACT 1");
+    expect(setCalls.some(c => c.includes("DISABLE_COMPACT"))).toBe(false);
     const trackingWrite = writes.filter(w => w.path.includes("system-env-port")).at(-1);
     const keys = JSON.parse(trackingWrite!.data).injectedKeys as string[];
     expect(keys).not.toContain("CLAUDE_CODE_MAX_CONTEXT_TOKENS");
-    expect(keys).toContain("DISABLE_COMPACT");
+    expect(keys).not.toContain("DISABLE_COMPACT");
+  });
+
+  // An older release injected DISABLE_COMPACT=1 next to CLAUDE_CODE_MAX_CONTEXT_TOKENS and
+  // tracked it. A same-port restart keeps that record (this proxy already answers the stale
+  // probe), so without an explicit unset launchd would keep disabling compact after upgrade.
+  test("an upgrade unsets the DISABLE_COMPACT an older release injected and tracked", async () => {
+    const writes = capturedWrites();
+    trackingFile = JSON.stringify({
+      pid: 123,
+      port: 4096,
+      injectedAt: "2026-07-11T00:00:00.000Z",
+      injectedKeys: [
+        "ANTHROPIC_BASE_URL", "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
+        "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "DISABLE_COMPACT",
+      ],
+    });
+    launchctlBaseUrl = "http://127.0.0.1:4096";
+    launchctlEnvValues.DISABLE_COMPACT = "1";
+    expect(await injectSystemEnv(4096, leverConfig)).toEqual({ injected: true });
+    expect(launchctlCommands()).toContain("launchctl unsetenv DISABLE_COMPACT");
+    const trackingWrite = writes.filter(w => w.path.includes("system-env-port")).at(-1);
+    expect(JSON.parse(trackingWrite!.data).injectedKeys).not.toContain("DISABLE_COMPACT");
+  });
+
+  test("a tracked DISABLE_COMPACT the user changed by hand is released, not deleted", async () => {
+    const writes = capturedWrites();
+    trackingFile = JSON.stringify({
+      pid: 123,
+      port: 4096,
+      injectedAt: "2026-07-11T00:00:00.000Z",
+      injectedKeys: [
+        "ANTHROPIC_BASE_URL", "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
+        "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "DISABLE_COMPACT",
+      ],
+    });
+    launchctlBaseUrl = "http://127.0.0.1:4096";
+    launchctlEnvValues.DISABLE_COMPACT = "0";
+    expect(await injectSystemEnv(4096, leverConfig)).toEqual({ injected: true });
+    expect(launchctlCommands()).not.toContain("launchctl unsetenv DISABLE_COMPACT");
+    const trackingWrite = writes.filter(w => w.path.includes("system-env-port")).at(-1);
+    expect(JSON.parse(trackingWrite!.data).injectedKeys).not.toContain("DISABLE_COMPACT");
+  });
+
+  test("a DISABLE_COMPACT the user set in launchd is left alone", async () => {
+    capturedWrites();
+    launchctlEnvValues.DISABLE_COMPACT = "1";
+    expect(await injectSystemEnv(4096, leverConfig)).toEqual({ injected: true });
+    expect(launchctlCommands()).not.toContain("launchctl unsetenv DISABLE_COMPACT");
   });
 
   test("levers disabled: no lever keys injected or exported", async () => {
@@ -633,6 +749,155 @@ describe("systemEnv lever keys (devlog 136 B6)", () => {
     ]));
     const shellWrite = writes.find(w => w.path.includes("claude-env.sh"));
     expect(shellWrite!.data).toContain('[ -z "${ANTHROPIC_DEFAULT_OPUS_MODEL+x}" ] && export ANTHROPIC_DEFAULT_OPUS_MODEL=');
+  });
+
+  // A slot opencodex injected earlier is opencodex-owned (revertSystemEnv already unsets every
+  // tracked key regardless of its value). Re-injection must therefore refresh it and drop it once
+  // the config stops producing it; before this, the user-wins guard froze the old value in launchd
+  // until the proxy restarted.
+  function trackingWithLevers(keys: string[]): string {
+    return JSON.stringify({
+      pid: 123, port: 4096, injectedAt: "2026-07-11T00:00:00.000Z",
+      injectedKeys: ["ANTHROPIC_BASE_URL", "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", ...keys],
+    });
+  }
+
+  test("system-env defers automatic Fable to the launching CLI and sweeps a previously generated slot", async () => {
+    const fableSlot = "ANTHROPIC_DEFAULT_FABLE_MODEL";
+    const fable52 = "claude-fable-5-2[1m]";
+    const fable51 = "claude-fable-5-1[1m]";
+    const rows = ["claude-fable-5-1", "claude-fable-5-2", "claude-opus-5-5"]
+      .map(id => ({ id, provider: "anthropic", contextWindow: 1_000_000 }));
+    const gather = spyOn(catalog, "gatherRoutedModels").mockResolvedValue(rows);
+    const probe = spyOn(claudeVersion, "probeInstalledClaudeCodeVersion").mockResolvedValue("2.1.290");
+    const writes = capturedWrites();
+    trackingFile = trackingWithLevers([fableSlot]);
+    launchctlBaseUrl = "http://127.0.0.1:4096";
+    launchctlEnvValues[fableSlot] = fable52;
+    const config = { ...baseConfig, claudeCode: { systemEnv: true, authMode: "subscription" } } satisfies OcxConfig;
+    const windows = Object.fromEntries(rows.map(row => [row.id, row.contextWindow]));
+    const deps = { claudeCodeVersion: "2.1.280" };
+    try {
+      expect(await injectSystemEnv(4096, config)).toEqual({ injected: true });
+      const commands = launchctlCommands();
+      const inherited = commands.includes(`launchctl unsetenv ${fableSlot}`) ? {} : { [fableSlot]: fable52 };
+      expect(buildClaudeEnv(config, 4096, inherited, windows, deps)[fableSlot]).toBe(fable51);
+      const shell = writes.find(w => w.path.includes("claude-env.sh"))!.data;
+      expect(shell).not.toContain(fableSlot);
+      expect(commands).not.toContain(`launchctl setenv ${fableSlot} ${fable52}`);
+      expect(commands).toContain("launchctl setenv ANTHROPIC_DEFAULT_OPUS_MODEL claude-opus-5-5[1m]");
+      expect(probe).not.toHaveBeenCalled();
+      expect(buildClaudeEnv(config, 4096, { [fableSlot]: fable52 }, windows, deps)[fableSlot]).toBe(fable52);
+    } finally {
+      probe.mockRestore();
+      gather.mockRestore();
+    }
+  });
+
+  test("system-env exports an explicitly configured Fable 5.2 slot", async () => {
+    const writes = capturedWrites();
+    const config = {
+      ...baseConfig,
+      claudeCode: { systemEnv: true, tierModels: { fable: "claude-fable-5-2[1m]" } },
+    } satisfies OcxConfig;
+    expect(await injectSystemEnv(4096, config)).toEqual({ injected: true });
+    expect(launchctlCommands()).toContain("launchctl setenv ANTHROPIC_DEFAULT_FABLE_MODEL claude-fable-5-2[1m]");
+    expect(writes.find(w => w.path.includes("claude-env.sh"))!.data)
+      .toContain('export ANTHROPIC_DEFAULT_FABLE_MODEL=\'claude-fable-5-2[1m]\'');
+  });
+
+  test("re-inject refreshes a tracked slot whose configured value changed", async () => {
+    const writes = capturedWrites();
+    trackingFile = trackingWithLevers(["ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"]);
+    launchctlBaseUrl = "http://127.0.0.1:4096";
+    launchctlEnvValues.ANTHROPIC_DEFAULT_HAIKU_MODEL = "mock/old-small";
+    launchctlEnvValues.ANTHROPIC_SMALL_FAST_MODEL = "mock/old-small";
+    const config = { ...baseConfig, claudeCode: { systemEnv: true, smallFastModel: "mock/new-small" } } satisfies OcxConfig;
+    expect(await injectSystemEnv(4096, config)).toEqual({ injected: true });
+    const setCalls = launchctlCommands();
+    expect(setCalls).toContain("launchctl setenv ANTHROPIC_DEFAULT_HAIKU_MODEL mock/new-small");
+    expect(setCalls).toContain("launchctl setenv ANTHROPIC_SMALL_FAST_MODEL mock/new-small");
+    const keys = JSON.parse(writes.filter(w => w.path.includes("system-env-port")).at(-1)!.data).injectedKeys as string[];
+    expect(keys).toEqual(expect.arrayContaining(["ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"]));
+  });
+
+  test("re-inject unsets a tracked slot the config no longer produces", async () => {
+    const writes = capturedWrites();
+    trackingFile = trackingWithLevers(["ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"]);
+    launchctlBaseUrl = "http://127.0.0.1:4096";
+    launchctlEnvValues.ANTHROPIC_DEFAULT_HAIKU_MODEL = "mock/old-small";
+    launchctlEnvValues.ANTHROPIC_SMALL_FAST_MODEL = "mock/old-small";
+    expect(await injectSystemEnv(4096, baseConfig)).toEqual({ injected: true });
+    const setCalls = launchctlCommands();
+    expect(setCalls).toContain("launchctl unsetenv ANTHROPIC_DEFAULT_HAIKU_MODEL");
+    expect(setCalls).toContain("launchctl unsetenv ANTHROPIC_SMALL_FAST_MODEL");
+    const keys = JSON.parse(writes.filter(w => w.path.includes("system-env-port")).at(-1)!.data).injectedKeys as string[];
+    expect(keys).not.toContain("ANTHROPIC_DEFAULT_HAIKU_MODEL");
+    expect(keys).not.toContain("ANTHROPIC_SMALL_FAST_MODEL");
+    expect(keys).toEqual(expect.arrayContaining(["ANTHROPIC_BASE_URL", "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"]));
+  });
+
+  test("a tracked auto-compact value is refreshed, not read back as a user override", async () => {
+    capturedWrites();
+    trackingFile = trackingWithLevers(["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]);
+    launchctlBaseUrl = "http://127.0.0.1:4096";
+    launchctlEnvValues.CLAUDE_CODE_AUTO_COMPACT_WINDOW = "500000";
+    expect(await injectSystemEnv(4096, baseConfig)).toEqual({ injected: true });
+    expect(launchctlCommands()).toContain("launchctl setenv CLAUDE_CODE_AUTO_COMPACT_WINDOW 829800");
+  });
+
+  test("an untracked (user-owned) slot is neither overwritten nor unset on re-inject", async () => {
+    capturedWrites();
+    trackingFile = trackingWithLevers([]);
+    launchctlBaseUrl = "http://127.0.0.1:4096";
+    launchctlEnvValues.ANTHROPIC_DEFAULT_HAIKU_MODEL = "user/own-haiku";
+    const config = { ...baseConfig, claudeCode: { systemEnv: true, smallFastModel: "mock/new-small" } } satisfies OcxConfig;
+    expect(await injectSystemEnv(4096, config)).toEqual({ injected: true });
+    const haikuCalls = launchctlCommands().filter(c => c.includes("ANTHROPIC_DEFAULT_HAIKU_MODEL") && !c.includes("getenv"));
+    expect(haikuCalls).toEqual([]);
+  });
+
+  test("an alias tier slot gets its /model label in launchd and in the slot's own shell branch (#6926)", async () => {
+    const writes = capturedWrites();
+    const config = {
+      ...baseConfig,
+      claudeCode: { systemEnv: true, tierModels: { opus: "ocx-claude-native--gpt-6.1-sol", sonnet: "ocx-claude-p--it's" } },
+    } satisfies OcxConfig;
+    expect(await injectSystemEnv(4096, config)).toEqual({ injected: true });
+    const setCalls = launchctlCommands();
+    expect(setCalls).toContain("launchctl setenv ANTHROPIC_DEFAULT_OPUS_MODEL ocx-claude-native--gpt-6.1-sol");
+    expect(setCalls).toContain("launchctl setenv ANTHROPIC_DEFAULT_OPUS_MODEL_NAME gpt-6.1-sol (native)");
+    expect(setCalls).toContain("launchctl setenv ANTHROPIC_DEFAULT_SONNET_MODEL_NAME it's (p)");
+    const keys = JSON.parse(writes.filter(w => w.path.includes("system-env-port")).at(-1)!.data).injectedKeys as string[];
+    expect(keys).toEqual(expect.arrayContaining(["ANTHROPIC_DEFAULT_OPUS_MODEL_NAME", "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME"]));
+    const shell = writes.find(w => w.path.includes("claude-env.sh"))!.data;
+    expect(shell).toContain(`[ -z "\${ANTHROPIC_DEFAULT_OPUS_MODEL+x}" ] && export ANTHROPIC_DEFAULT_OPUS_MODEL='ocx-claude-native--gpt-6.1-sol' && [ -z "\${ANTHROPIC_DEFAULT_OPUS_MODEL_NAME+x}" ] && export ANTHROPIC_DEFAULT_OPUS_MODEL_NAME='gpt-6.1-sol (native)'`);
+    expect(shell).toContain(`export ANTHROPIC_DEFAULT_SONNET_MODEL='ocx-claude-p--it'\\''s' && [ -z "\${ANTHROPIC_DEFAULT_SONNET_MODEL_NAME+x}" ] && export ANTHROPIC_DEFAULT_SONNET_MODEL_NAME='it'\\''s (p)'`);
+    // A slot that is not an alias keeps its plain conditional line.
+    expect(shell).not.toContain("ANTHROPIC_SMALL_FAST_MODEL_NAME");
+  });
+
+  test("a user-owned launchd slot gets no generated label, and a label nothing produces is unset (#6926)", async () => {
+    const writes = capturedWrites();
+    trackingFile = trackingWithLevers(["ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME"]);
+    launchctlBaseUrl = "http://127.0.0.1:4096";
+    launchctlEnvValues.ANTHROPIC_DEFAULT_OPUS_MODEL = "ocx-claude-cursor--user-own";
+    launchctlEnvValues.ANTHROPIC_DEFAULT_HAIKU_MODEL = "ocx-claude-native--gpt-6-luna";
+    launchctlEnvValues.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME = "gpt-6-luna (native)";
+    const config = {
+      ...baseConfig,
+      claudeCode: { systemEnv: true, tierModels: { opus: "ocx-claude-native--gpt-6.1-sol", haiku: "claude-haiku-5-5" } },
+    } satisfies OcxConfig;
+    expect(await injectSystemEnv(4096, config)).toEqual({ injected: true });
+    const setCalls = launchctlCommands();
+    expect(setCalls.filter(c => c.includes("ANTHROPIC_DEFAULT_OPUS_MODEL") && !c.includes("getenv"))).toEqual([]);
+    // The tracked haiku slot now holds a first-party id, so its tracked label is withdrawn.
+    expect(setCalls).toContain("launchctl setenv ANTHROPIC_DEFAULT_HAIKU_MODEL claude-haiku-5-5");
+    expect(setCalls).toContain("launchctl unsetenv ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME");
+    const keys = JSON.parse(writes.filter(w => w.path.includes("system-env-port")).at(-1)!.data).injectedKeys as string[];
+    expect(keys).not.toContain("ANTHROPIC_DEFAULT_OPUS_MODEL_NAME");
+    expect(keys).not.toContain("ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME");
+    expect(keys).toContain("ANTHROPIC_DEFAULT_HAIKU_MODEL");
   });
 });
 

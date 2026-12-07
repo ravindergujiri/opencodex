@@ -23,9 +23,8 @@ import {
 import { EMPTY_EXEC_OUTPUT_MESSAGE, annotateCodeModeHostFailure, normalizeEmptyExecToolResultText } from "../exec-tool-result-normalize";
 import { identifyRoutedModel } from "../identity";
 import {
-  countKiroUninlinableImages,
   extractKiroImages,
-  kiroUninlinableImageMarker,
+  kiroImageOmissionMarker,
   type KiroImage,
 } from "../kiro-images";
 import { convertKiroToolContext } from "../kiro-tools";
@@ -40,10 +39,18 @@ import {
 } from "./conversation";
 import {
   injectKiroThinkingTags,
+  kiroEmulatesUnsupportedEffort,
   kiroNativeEffortField,
   kiroReasoningContent,
   KIRO_NATIVE_EFFORTS,
 } from "./reasoning";
+import {
+  kiroStructuredOutputInstructions,
+  kiroStructuredOutputRetryMessage,
+  kiroStructuredOutputSpec,
+  kiroStructuredOutputTool,
+  type KiroStructuredOutputSpec,
+} from "./structured-output";
 import { kiroPayloadMessages, userContentText } from "./usage";
 import {
   kiroToolWireNames,
@@ -105,6 +112,7 @@ export function kiroCompletionTool(): Record<string, unknown> {
   };
 }
 
+/** Build the Kiro wire request, retaining markers for images that cannot be inlined. */
 export function buildKiroPayload(
   parsed: OcxParsedRequest,
   profileArn: string | undefined,
@@ -115,6 +123,7 @@ export function buildKiroPayload(
   nameMap: Map<string, string>;
   conversationId: string;
   completionMode: KiroCompletionMode;
+  structuredOutput?: KiroStructuredOutputSpec;
 } {
   validateKiroCapabilities(parsed);
   const modelId = mapModelId(parsed.modelId);
@@ -132,11 +141,24 @@ export function buildKiroPayload(
   // happens before the turn list exists. `forcedCompletionMode` still wins: the fallback retry
   // passes "text_fallback" explicitly and must not be silently downgraded.
   const trailingDeliveredAnswer = hasTrailingDeliveredFinalAnswer(kiroPayloadMessages(parsed), parsed);
+  // Structured output replaces the completion tool as the turn's terminal channel, and it needs
+  // that channel even on a tool-free turn: ordinary text is never an acceptable final answer for a
+  // caller that asked for JSON, so the turn is always "required" and the stream validates whatever
+  // arrives. Both tools at once would offer the model a prose exit from the JSON contract.
+  //
+  // It does not yield to `trailingDeliveredAnswer` the way the completion contract does. The
+  // adapter's `localTerminal` already answers such a turn without sending anything, and a disabled
+  // mode here would relay unvalidated text if any caller ever built that payload directly.
+  const structuredOutput = kiroStructuredOutputSpec(parsed);
   const completionMode: KiroCompletionMode = forcedCompletionMode
-    ?? (ordinaryTools.length > 0 && !trailingDeliveredAnswer ? "required" : "disabled");
+    ?? (structuredOutput || (ordinaryTools.length > 0 && !trailingDeliveredAnswer) ? "required" : "disabled");
+  const terminalTool = structuredOutput ? kiroStructuredOutputTool(structuredOutput) : kiroCompletionTool();
+  const retryMessage = structuredOutput
+    ? kiroStructuredOutputRetryMessage(ordinaryTools.length > 0)
+    : KIRO_COMPLETION_RETRY_MESSAGE;
   const kiroTools = completionMode === "disabled"
     ? ordinaryTools
-    : [...ordinaryTools, kiroCompletionTool()];
+    : [...ordinaryTools, terminalTool];
   const nameMap = toolContext.nameMap;
   const systemParts: string[] = [];
   const injectedChars = { value: 0 };
@@ -176,15 +198,28 @@ export function buildKiroPayload(
   const codeModeExecName = emittedCodeModeExec && !emittedShellBridge
     ? emittedAlias(emittedCodeModeExec)
     : undefined;
-  const toolCatalogNudge = buildNonOpenAIToolCatalogNudgeFromNames(
-    kiroToolWireNames(kiroTools),
-    name => advertisedAlias.get(name) ?? name,
-    codeModeExecName,
-  );
+  // A tool-free structured-output turn advertises only its output channel. The catalog nudge is a
+  // work-tool contract (shell, file search, result counting) and would describe tools that do not
+  // exist, so it is reserved for turns that carry real tools. Claude Code and Claude Desktop send
+  // their own tool rules with the full catalog, so the Codex-oriented nudge only repeats it.
+  const toolCatalogNudge = (structuredOutput && ordinaryTools.length === 0) || parsed._anthropicInbound
+    ? undefined
+    : buildNonOpenAIToolCatalogNudgeFromNames(
+      kiroToolWireNames(kiroTools),
+      name => advertisedAlias.get(name) ?? name,
+      codeModeExecName,
+    );
   const boundedNudge = toolCatalogNudge ? boundedInjectedInstruction(toolCatalogNudge, injectedChars) : undefined;
   if (boundedNudge) systemParts.push(boundedNudge);
   if (completionMode !== "disabled") {
-    const boundedCompletion = boundedInjectedInstruction(KIRO_COMPLETION_INSTRUCTIONS, injectedChars);
+    const contract = structuredOutput
+      ? kiroStructuredOutputInstructions(
+        structuredOutput,
+        ordinaryTools.length > 0,
+        MAX_KIRO_INJECTED_INSTRUCTION_CHARS - injectedChars.value,
+      )
+      : KIRO_COMPLETION_INSTRUCTIONS;
+    const boundedCompletion = boundedInjectedInstruction(contract, injectedChars);
     if (boundedCompletion) systemParts.push(boundedCompletion);
   }
   const systemPrefix = systemParts.length > 0 ? `${systemParts.join("\n\n")}\n\n` : "";
@@ -245,9 +280,9 @@ export function buildKiroPayload(
     if (msg.role === "user" || msg.role === "developer") {
       const content = (msg as { content: string | OcxContentPart[] }).content;
       const images = extractKiroImages(content);
-      // Kiro inlines base64 bytes only. A remote reference used to vanish with neither
-      // bytes nor a trace; attach a bounded, URL-free marker so the loss is visible.
-      const marker = kiroUninlinableImageMarker(countKiroUninlinableImages(content));
+      // Kiro inlines base64 bytes only. Neither remote references nor malformed
+      // inline data URLs can be forwarded; leave a bounded, URL-free marker.
+      const marker = kiroImageOmissionMarker(content);
       const text = userContentText(content);
       pushUser(marker ? (text ? text + "\n" + marker : marker) : text, images);
     } else if (msg.role === "assistant") {
@@ -295,14 +330,14 @@ export function buildKiroPayload(
       const annotatedExecText = normalizedExecText === undefined && codeModeExecName !== undefined
         ? annotateCodeModeHostFailure(text, execOptions)
         : undefined;
-      const uninlinableMarker = kiroUninlinableImageMarker(countKiroUninlinableImages(tr.content));
+      const omittedImageMarker = kiroImageOmissionMarker(tr.content);
       // Appended to the SELECTED result text, not to `text`: when an exec normalization
       // fires, resultText below takes normalizedExecText/annotatedExecText instead, and
       // a marker attached to `text` would be dropped — reinstating the silent loss this
       // exists to remove.
       const chosenText = normalizedExecText ?? annotatedExecText ?? (text.trim() ? text : KIRO_EMPTY_TOOL_RESULT_MESSAGE);
-      const resultText = uninlinableMarker
-        ? (chosenText ? chosenText + "\n" + uninlinableMarker : uninlinableMarker)
+      const resultText = omittedImageMarker
+        ? (chosenText ? chosenText + "\n" + omittedImageMarker : omittedImageMarker)
         : chosenText;
       const images = extractKiroImages(tr.content);
       const toolUseId = normalizeToolId(tr.toolCallId);
@@ -315,8 +350,8 @@ export function buildKiroPayload(
         ? (annotatedExecText ?? text) : undefined;
       // The grouping path rebuilds a collapsed turn's content from these texts, so the
       // marker has to ride along here too or an adjacent-result turn loses it.
-      const rawGroupText = uninlinableMarker
-        ? (rawGroupBase ? rawGroupBase + "\n" + uninlinableMarker : uninlinableMarker)
+      const rawGroupText = omittedImageMarker
+        ? (rawGroupBase ? rawGroupBase + "\n" + omittedImageMarker : omittedImageMarker)
         : rawGroupBase;
       const last = turns.at(-1);
       if (
@@ -364,7 +399,7 @@ export function buildKiroPayload(
   // structurally valid, but carrying no instruction to resume.
   const trailing = turns.at(-1);
   if (trailing?.kind === "assistant") {
-    const resumeText = completionMode === "text_fallback" ? KIRO_COMPLETION_RETRY_MESSAGE : KIRO_CONTINUATION_MESSAGE;
+    const resumeText = completionMode === "text_fallback" ? retryMessage : KIRO_CONTINUATION_MESSAGE;
     turns.push({
       kind: "user",
       content: trailing.finalAnswer ? KIRO_ANSWER_DELIVERED_MESSAGE : resumeText,
@@ -412,6 +447,10 @@ export function buildKiroPayload(
   const history = turns.map(toEntry);
   const currentEntry = toEntry(currentTurn);
   const currentUim = currentEntry.userInputMessage!;
+  // Cache the conversation prefix up to this turn. Kiro meters uncached input as a full prompt
+  // read, so omitting the point made every turn of a long conversation re-bill the whole
+  // context; the adapters already read back the resulting cacheRead/cacheWrite token counts.
+  currentUim.cachePoint = { type: "default" };
 
   if (systemPrefix) {
     const firstUser = history.find(e => e.userInputMessage)?.userInputMessage;
@@ -425,8 +464,8 @@ export function buildKiroPayload(
     // Never append the retry instruction onto the answer-delivered acknowledgement: it exists
     // precisely to avoid asking a finished turn for another completion call, and appending here
     // would reinstate the loop it prevents.
-    if (currentUim.content !== KIRO_COMPLETION_RETRY_MESSAGE && !answerDeliveredAck) {
-      currentUim.content = appendTurnText(currentUim.content, KIRO_COMPLETION_RETRY_MESSAGE);
+    if (currentUim.content !== retryMessage && !answerDeliveredAck) {
+      currentUim.content = appendTurnText(currentUim.content, retryMessage);
     }
   } else if (
     !currentUim.userInputMessageContext?.toolResults
@@ -450,10 +489,11 @@ export function buildKiroPayload(
       ...(history.length > 0 ? { history } : {}),
     },
   };
-  const effort = parsed.options.reasoning;
   const effortField = kiroNativeEffortField(parsed.modelId);
+  const effort = effortField && parsed.options.reasoning === "ultra" && KIRO_NATIVE_EFFORTS.includes("max")
+    ? "max" : parsed.options.reasoning;
   if (effortField && effort && effort !== "none") {
-    if (!KIRO_NATIVE_EFFORTS.includes(effort)) {
+    if (!KIRO_NATIVE_EFFORTS.includes(effort) && !kiroEmulatesUnsupportedEffort(parsed.modelId, effort)) {
       throw new Error(`Kiro ${normalizeKiroModelId(parsed.modelId)} does not support reasoning effort ${JSON.stringify(effort)}`);
     }
     // Model eligibility still owns unsupported-effort validation above; wire eligibility
@@ -464,5 +504,5 @@ export function buildKiroPayload(
     }
   }
   if (profileArn) payload.profileArn = profileArn;
-  return { payload, nameMap, conversationId, completionMode };
+  return { payload, nameMap, conversationId, completionMode, ...(structuredOutput ? { structuredOutput } : {}) };
 }

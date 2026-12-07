@@ -16,9 +16,15 @@ export interface CodexAccount {
   chatgptAccountId?: string;
   logLabel?: string;
   isMain: boolean;
+  /** This account's own upstream route (proxy / noProxy); absent uses the provider's. */
+  egress?: import("./pool-account").PoolAccountEgress;
 }
 
 export interface CodexAccountCredentials {
+  /** Read-only Orca auth.json link; Orca exclusively owns OAuth refresh. */
+  sourceAuthPath?: string;
+  /** Bind the link to the originally imported OAuth subject. */
+  sourceSubject?: string;
   accessToken: string;
   refreshToken: string;
   expiresAt: number;
@@ -54,4 +60,25 @@ export interface CodexAccountCredentialRecord {
    * disproves "the grant was revoked", so the verdict must not outlive it.
    */
   lastCodexValidationTerminal?: boolean;
+}
+
+/** `codexAuthMethod`: "auto" keeps the caller's choice; "device-only" forces the device grant. */
+export type CodexAuthMethod = "auto" | "device-only";
+
+/**
+ * Codex pool login settings of `OcxConfig`, kept here because `config.ts` sits at its
+ * file-size cap.
+ */
+export interface CodexAccountLoginConfig {
+  /**
+   * How Codex (ChatGPT) pool account logins authorize.
+   *
+   * Absent and `"auto"` keep the historical behavior: a browser login with a
+   * localhost callback unless the caller explicitly asks for the device grant.
+   * `"device-only"` makes every pool add and reauthentication use the device
+   * grant, whatever the dashboard or CLI requested, so a headless hub never
+   * starts a localhost callback listener. Same-account checks for
+   * reauthentication are unchanged, and other providers are not affected.
+   */
+  codexAuthMethod?: CodexAuthMethod;
 }

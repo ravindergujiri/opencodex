@@ -7,7 +7,7 @@
  * PID-reuse and fail-closed reasoning from being re-derived three times, once per
  * operating system, with two of the three getting it subtly wrong.
  *
- * Design and audit history: `devlog/_plan/260913_cross_platform_desktop_app_restart/`.
+ * Design and audit history: `devlog/_fin/260913_cross_platform_desktop_app_restart/`.
  */
 import { sep } from "node:path";
 
@@ -15,6 +15,7 @@ import { sep } from "node:path";
 export interface DesktopAppExecOptions {
   timeout?: number;
   windowsHide?: boolean;
+  env?: NodeJS.ProcessEnv;
 }
 
 /** Returns stdout. Options are part of the seam so the timeout is testable. */
@@ -23,6 +24,11 @@ export type DesktopExec = (
   args: readonly string[],
   options?: DesktopAppExecOptions,
 ) => string;
+
+/** Runtime-owned probes keep serving their listeners while the exact child drains. */
+export type DesktopAsyncExec = (
+  file: string, args: readonly string[], options?: DesktopAppExecOptions & { signal?: AbortSignal },
+) => Promise<string>;
 
 /** One discovered installation of the Codex desktop app. */
 export interface DesktopAppInstall {
@@ -51,6 +57,8 @@ export interface DesktopProcess {
   createdAt: string;
   /** Absolute executable path, used for membership and the shell predicate. */
   executable: string;
+  /** Windows-only private launch context; never included in restart results or logs. */
+  commandLine?: string;
 }
 
 export interface DesktopAppAdapter {

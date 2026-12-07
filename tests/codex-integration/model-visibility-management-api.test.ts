@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { nativeModelRows } from "../../src/codex/catalog";
 import { loadConfig, saveConfig } from "../../src/config";
@@ -10,6 +10,11 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { ManagementRequest as Request } from "../helpers/management-auth";
 import { listManagementModelRows, type ManagementModelRow } from "../../src/server/management/model-rows";
 import { routedSlug } from "../../src/providers/slug-codec";
+import { clearModelCache } from "../../src/codex/model-cache";
+import { fetchAllModels } from "../../src/server/management/shared";
+import { modelRowPrice } from "../../src/server/management/model-row-price";
+import { refreshUserCostOverlays } from "../../src/usage/user-cost-overlays";
+import type { OcxConfig } from "../../src/types";
 
 const TEST_DIR = join(import.meta.dir, `.tmp-model-visibility-management-${process.pid}`);
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
@@ -486,6 +491,81 @@ test("manual models replace management rows with the same provider/id and deleti
   expect(restored.filter(row=>row.provider==="openai" && row.id==="gpt-5.5")).toEqual([
     expect.objectContaining({namespaced:"gpt-5.5",native:true}),
   ]);
+});
+
+test("an account-bound native row is priced as its underlying model", async () => {
+  const config = loadConfig();
+  const accountModel = "gpt-5.5-account-fixture";
+  config.providers.openai = {adapter:"openai-responses",authMode:"forward",baseUrl:"https://chatgpt.com/backend-api/codex",liveModels:false,
+    modelCosts: { [accountModel]: { input: 3, output: 7, cacheRead: 0, cacheWrite: 0 } }};
+  config.codexAccountNamespaces = { desktop: "@main" };
+  config.codexAccountPickerEnabled = true;
+  writeFileSync(join(isolatedCodexHome!.path, "models_cache.json"), JSON.stringify({
+    models: [{
+      slug: accountModel, supported_in_api: true, visibility: "list",
+      base_instructions: "You are Codex.", comp_hash: null, shell_type: "unified_exec",
+      supported_reasoning_levels: [{ effort: "medium" }], model_messages: {},
+    }],
+  }));
+  saveConfig(config);
+  refreshUserCostOverlays(config);
+  try {
+    const rows = await listManagementModelRows(config, { entitlementWaitMs: 0 });
+    const row = rows.find(candidate => candidate.id === `desktop/${accountModel}` && candidate.native);
+    expect(row?.price).toEqual(modelRowPrice("openai", accountModel));
+    expect(row?.price).toMatchObject({ source: "manual", input: 3, output: 7 });
+  } finally {
+    refreshUserCostOverlays({ port: 0, defaultProvider: "none", providers: {} } as OcxConfig);
+  }
+});
+
+test("drifted file-backed model reads project arrival disables without changing live config or disk", async () => {
+  const provider = "fixture-drift";
+  const upstream = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () =>
+    Response.json({ data: ["a", "b", "c"].map(id => ({ id })) }),
+  });
+  clearModelCache(provider);
+  try {
+    saveConfig({
+      port: 0, defaultProvider: provider,
+      providers: { [provider]: {
+        adapter: "openai-chat", baseUrl: new URL("/v1", upstream.url).href,
+        apiKey: "fixture-key", allowPrivateNetwork: true, liveModels: true,
+        models: ["a", "b"], newModelPolicy: "off",
+      } },
+      disabledModels: [`${provider}/b`],
+      modelDiscovery: { knownModels: {
+        [provider]: { ids: ["a", "b"], removed: [], updatedAt: "2026-01-01T00:00:00Z" },
+      } },
+    });
+    const config = loadConfig();
+    config.providers[provider]!.models!.push("local-extra");
+    const before = structuredClone(config);
+    const diskBefore = readFileSync(join(TEST_DIR, "config.json"), "utf8");
+    // The same inventory is publishable as a synthetic caller: provenance is the difference.
+    const syntheticRows = await listManagementModelRows(structuredClone(config), { entitlementWaitMs: 0 });
+    expect(syntheticRows.find(row => row.namespaced === `${provider}/c`)?.disabled).toBe(true);
+
+    for (let read = 0; read < 2; read++) {
+      const url = new URL("http://localhost/api/models");
+      const response = await handleManagementAPI(new Request(url), url, config);
+      expect(response?.status).toBe(200);
+      const rows = await response!.json() as ManagementModelRow[];
+      expect(rows.find(row => row.namespaced === `${provider}/a`)?.disabled).toBe(false);
+      expect(rows.find(row => row.namespaced === `${provider}/b`)?.disabled).toBe(true);
+      expect(rows.find(row => row.namespaced === `${provider}/c`)).toMatchObject({ disabled: true, fastRowAvailable: false });
+      expect(config).toEqual(before);
+      expect(readFileSync(join(TEST_DIR, "config.json"), "utf8")).toBe(diskBefore);
+    }
+    // Shared fetch consumers that cannot render the projection must never expose the arrival.
+    const publicRows = await fetchAllModels(config);
+    expect(publicRows.filter(row => row.provider === provider).map(row => row.id)).toEqual(["a"]);
+    expect(config).toEqual(before);
+    expect(readFileSync(join(TEST_DIR, "config.json"), "utf8")).toBe(diskBefore);
+  } finally {
+    clearModelCache(provider);
+    upstream.stop(true);
+  }
 });
 
 test("manual OpenAI visibility preserves the pending-selection error contract", async () => {

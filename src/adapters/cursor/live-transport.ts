@@ -1,7 +1,9 @@
+import { CursorForegroundShellOwner } from "./native-foreground-shell";
 import http2 from "node:http2";
 import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
 import { namespacedToolName, type OcxProviderConfig, type OcxUsage } from "../../types";
 import { CONNECT_FLAG_END_STREAM, ConnectFrameError, consumeConnectFrames, encodeConnectFrame } from "./framing";
+import { decompressConnectFramePayload } from "./connect-decompress";
 import {
   CURSOR_MAX_EFFECTIVE_CONNECT_PAYLOAD_BYTES,
   CURSOR_MAX_CONNECT_FRAME_BYTES,
@@ -15,6 +17,7 @@ import {
 import { activePromptText, prepareCursorRunRequest } from "./protobuf-request";
 import { prepareCursorRawMessages, resolveActiveCursorImages } from "./images";
 import { isCursorExternalWireModel } from "./discovery";
+import { cursorUsesPlainToolWording } from "./tool-wording";
 import { cursorRequestMessagesFromRaw } from "./request-builder";
 import {
   createCursorContextUsageTracker,
@@ -54,7 +57,8 @@ import {
 } from "./gen/agent_pb";
 import { debugProviderDiagnostic } from "../../lib/debug";
 import { classifyCursorError, CursorUnexpectedCancelError, isCursorAbortError, isCursorBenignCancelError, safeCursorErrorMessage } from "./cursor-errors";
-import { cursorPolicyErrorExplanation } from "./policy-error";
+import { decodeInteractionUpdateExtension, hasCursorTtftBreakdown } from "./wire-extensions";
+import { formatCursorConnectErrorObject, formatCursorGrpcTrailerError } from "./error-details";
 import { mcpArgsFromToolCall } from "./protobuf-events";
 import { OCX_RESPONSES_TOOL_PROVIDER } from "./tool-definitions";
 import {
@@ -87,7 +91,7 @@ import {
   type BackgroundShellTerminationReport,
 } from "./native-exec-shell";
 import type { CursorClientMessage, CursorRunRequest, CursorServerMessage } from "./types";
-import type { CursorTransport, CursorTransportFactoryInput } from "./transport";
+import type { CursorStreamHealthClock, CursorTransport, CursorTransportFactoryInput } from "./transport";
 import { CursorHttp1BidiConnection } from "./http1-bidi";
 import { isPinnedHttp1 } from "../../lib/upstream-http-version";
 
@@ -107,6 +111,16 @@ const CURSOR_STREAM_SILENCE_FAIL_MS = 30_000;
  * Reset on every decoded frame that is not liveness-only.
  */
 const CURSOR_STREAM_HEARTBEAT_ONLY_FAIL_MS = 90_000;
+/**
+ * The production T04 clock. The watchdog reads time and schedules its one timer through this
+ * object so a test can supply a clock it advances by hand; nothing else about the transport's
+ * timers moves with it.
+ */
+const REAL_STREAM_HEALTH_CLOCK: CursorStreamHealthClock = {
+  now: () => Date.now(),
+  setTimeout: (callback, ms) => setTimeout(callback, ms),
+  clearTimeout: timer => clearTimeout(timer),
+};
 /**
  * After `turnEnded` is decoded, the application turn is complete. A server that keeps
  * HTTP/2 open past this point cannot hold the turn hostage (senpi #1062): we close our side
@@ -210,10 +224,11 @@ export function resolveCursorToken(provider: OcxProviderConfig, headers?: Header
  */
 export function parseConnectEndStreamError(payload: Uint8Array): Error | null {
   try {
-    const parsed = JSON.parse(new TextDecoder().decode(payload)) as { error?: { code?: string; message?: string } };
+    const parsed = JSON.parse(new TextDecoder().decode(payload)) as {
+      error?: { code?: string; message?: string; details?: unknown };
+    };
     if (parsed?.error) {
-      const explanation = cursorPolicyErrorExplanation(parsed.error);
-      return new Error(`Cursor Connect error ${parsed.error.code ?? "unknown"}: ${explanation ?? parsed.error.message ?? "Unknown error"}`);
+      return formatCursorConnectErrorObject(parsed.error);
     }
     return null;
   } catch {
@@ -494,6 +509,8 @@ class LiveCursorTransport implements CursorTransport {
   private lastInboundFrameAt = 0;
   private lastMeaningfulFrameAt = 0;
   private streamHealthFail?: (error: Error) => void;
+  /** Time source for the T04 watchdog only; the globals unless a test injects one. */
+  private readonly streamHealthClock: CursorStreamHealthClock;
   private committed = false;
   private expectedClose = false;
   /**
@@ -519,6 +536,8 @@ class LiveCursorTransport implements CursorTransport {
   private mcpPrepared?: Promise<void>;
   private releaseMcpObservation?: () => void;
   private blobRequestScope?: CursorBlobRequestScopeToken;
+  private readonly foregroundShellOwner = new CursorForegroundShellOwner();
+  private requestSignal?: AbortSignal;
   private shellCleanup?: Promise<BackgroundShellTerminationReport>;
   // Per-turn diagnostic counters/timestamps when provider debug is on (`ocx debug provider on`). Stamped in open(), cleared on
   // close; safe to read after a stream failure because open() owns the only writer before run().
@@ -542,6 +561,7 @@ class LiveCursorTransport implements CursorTransport {
     // so the transport-level race test can drive it deterministically.
     this.clientToolFinalizeGraceMs = input.clientToolFinalizeGraceMs ?? CLIENT_TOOL_FINALIZE_GRACE_MS;
     this.activeClientToolFinalizeGraceMs = this.clientToolFinalizeGraceMs;
+    this.streamHealthClock = input.streamHealthClock ?? REAL_STREAM_HEALTH_CLOCK;
     // Desktop (computer-use / record-screen) executors are available even with no MCP servers.
     this.desktopDeps = desktopDepsFromConfig(input.provider.desktopExecutor);
     this.execContext = {
@@ -597,6 +617,7 @@ class LiveCursorTransport implements CursorTransport {
   }
 
   async *run(request: CursorRunRequest, signal?: AbortSignal): AsyncIterable<CursorServerMessage> {
+    this.requestSignal = signal;
     const queue: Array<{ message: CursorServerMessage; bytes: number }> = [];
     let notify: (() => void) | undefined;
     let done = false;
@@ -689,7 +710,7 @@ class LiveCursorTransport implements CursorTransport {
     const syntheticStructuredEditToolNames = new Set(
       (cursorVisibleTools ?? [])
         .filter(isCursorSyntheticStructuredEditTool)
-        .map(cursorToolWireName),
+        .map(tool => cursorToolWireName(tool, cursorVisibleTools)),
     );
     const freeformToolNames = new Set(
       (cursorVisibleTools ?? [])
@@ -701,12 +722,13 @@ class LiveCursorTransport implements CursorTransport {
       clientToolDefs,
       rejectNativeFileMutations: cursorRequestAdvertisesApplyPatch(request.tools, request.toolChoice),
       structuredEditAvailable: syntheticStructuredEditToolNames.size > 0,
-      nativeExecRedirectHint: cursorNativeExecRedirectHint(cursorVisibleTools, this.execContext.mcpToolDefs ?? []),
+      nativeExecRedirectHint: cursorNativeExecRedirectHint(cursorVisibleTools, this.execContext.mcpToolDefs ?? [], activeRequest.modelId),
+      plainToolWording: cursorUsesPlainToolWording(activeRequest.modelId),
     };
     const toolSchemas = new Map<string, unknown>();
     const cursorToolNameMap = new Map<string, string>();
     for (const tool of cursorVisibleTools ?? []) {
-      const cursorWireName = cursorToolWireName(tool);
+      const cursorWireName = cursorToolWireName(tool, cursorVisibleTools);
       // Normalize against Responses/Codex field names, not the Cursor advertisement schema.
       // Advertising `cmd` while also storing that schema here left `cmd` unmapped and Codex
       // rejected shell_command with "missing field `command`" (#399).
@@ -847,7 +869,7 @@ class LiveCursorTransport implements CursorTransport {
 
   private clearStreamHealthTimer(): void {
     if (this.streamHealthTimer) {
-      clearTimeout(this.streamHealthTimer);
+      this.streamHealthClock.clearTimeout(this.streamHealthTimer);
       this.streamHealthTimer = undefined;
     }
     this.streamHealthFail = undefined;
@@ -858,24 +880,28 @@ class LiveCursorTransport implements CursorTransport {
    * failAndClear; the timer owns nothing else. Never armed before the first decoded
    * frame (the first-frame timer covers dial + first response), and disarmed by
    * every settle / expected-close path alongside the other timers.
+   *
+   * Both clocks and the timer go through `streamHealthClock`, which is the globals in
+   * production. The `elapsedMs` diagnostic below deliberately stays on the wall clock,
+   * because `turnStartedAt` is stamped there and the pair has to subtract coherently.
    */
   private armStreamHealthTimer(fail: (error: Error) => void): void {
-    if (this.streamHealthTimer) clearTimeout(this.streamHealthTimer);
+    if (this.streamHealthTimer) this.streamHealthClock.clearTimeout(this.streamHealthTimer);
     if (this.expectedClose) return;
     this.streamHealthFail = fail;
     const silenceMs = this.input.streamSilenceFailMs ?? CURSOR_STREAM_SILENCE_FAIL_MS;
     const heartbeatOnlyMs = this.input.streamHeartbeatOnlyFailMs ?? CURSOR_STREAM_HEARTBEAT_ONLY_FAIL_MS;
-    const now = Date.now();
+    const now = this.streamHealthClock.now();
     const deadline = Math.min(
       this.lastInboundFrameAt + silenceMs,
       this.lastMeaningfulFrameAt + heartbeatOnlyMs,
     );
-    this.streamHealthTimer = setTimeout(() => {
+    this.streamHealthTimer = this.streamHealthClock.setTimeout(() => {
       this.streamHealthTimer = undefined;
       const failFn = this.streamHealthFail;
       if (!failFn || this.expectedClose) return;
-      const stalledFor = Date.now() - this.lastInboundFrameAt;
-      const meaningfulStalledFor = Date.now() - this.lastMeaningfulFrameAt;
+      const stalledFor = this.streamHealthClock.now() - this.lastInboundFrameAt;
+      const meaningfulStalledFor = this.streamHealthClock.now() - this.lastMeaningfulFrameAt;
       if (stalledFor < silenceMs && meaningfulStalledFor < heartbeatOnlyMs) {
         // A frame landed between arming and firing — re-arm for the fresh deadline.
         this.armStreamHealthTimer(failFn);
@@ -906,7 +932,7 @@ class LiveCursorTransport implements CursorTransport {
    * heartbeat-only threshold.
    */
   private noteInboundFrame(livenessOnly: boolean): void {
-    const now = Date.now();
+    const now = this.streamHealthClock.now();
     this.lastInboundFrameAt = now;
     if (!livenessOnly) this.lastMeaningfulFrameAt = now;
     if (this.streamHealthFail) this.armStreamHealthTimer(this.streamHealthFail);
@@ -930,10 +956,14 @@ class LiveCursorTransport implements CursorTransport {
   }
 
   private startShellCleanup(): Promise<BackgroundShellTerminationReport> {
-    return this.shellCleanup ??= terminateBackgroundShellsForSession(this.shellOwnerId);
+    return this.shellCleanup ??= Promise.all([
+      terminateBackgroundShellsForSession(this.shellOwnerId),
+      this.foregroundShellOwner.close(),
+    ]).then(([backgroundReport]) => backgroundReport);
   }
 
   async close(): Promise<void> {
+    const shellCleanup = this.startShellCleanup();
     if (this.heartbeat) clearInterval(this.heartbeat);
     if (this.turnEndedCloseTimer) clearTimeout(this.turnEndedCloseTimer);
     this.clearPendingFinalize();
@@ -946,10 +976,11 @@ class LiveCursorTransport implements CursorTransport {
     this.releaseMcpObservation?.();
     this.releaseMcpObservation = undefined;
     void this.mcpManager?.dispose();
-    await this.startShellCleanup();
+    await shellCleanup;
   }
 
   private cancelCursorRun(): void {
+    void this.startShellCleanup();
     this.expectedClose = true;
     this.clearPendingFinalize();
     if (this.heartbeat) clearInterval(this.heartbeat);
@@ -1112,6 +1143,7 @@ class LiveCursorTransport implements CursorTransport {
     let session: http2.ClientHttp2Session | undefined;
     let stream: http2.ClientHttp2Stream | undefined;
     if (!useHttp1) {
+      this.input.onRunDispatch?.();
       session = http2.connect(baseUrl);
       this.session = session;
       // The run request is buffered until the HTTP/2 session connects. Failures before `connect`
@@ -1143,10 +1175,15 @@ class LiveCursorTransport implements CursorTransport {
     // Single-shot terminal owner for this turn (createTerminalSettler): stream error, session
     // error, trailers, end, abort, and the first-frame timeout all race into it, and only the
     // first wins. The first-frame timer is cleared by any settlement so it can never leak.
+    let contentEncoding: string | undefined;
+    let detachAbortListener: (() => void) | undefined;
     const settler = createTerminalSettler({
       fail,
       finish,
       clearTimer: () => {
+        detachAbortListener?.();
+        detachAbortListener = undefined;
+        void this.startShellCleanup();
         this.clearFirstFrameTimer();
         this.clearStreamHealthTimer();
       },
@@ -1237,10 +1274,13 @@ class LiveCursorTransport implements CursorTransport {
     };
     const handleFrame = async (frame: ReturnType<typeof consumeConnectFrames>["frames"][number]) => {
       this.framesReceived++;
+      const framePayload = frame.compressed
+        ? decompressConnectFramePayload(frame.payload, contentEncoding, CURSOR_MAX_EFFECTIVE_CONNECT_PAYLOAD_BYTES)
+        : frame.payload;
       if ((frame.flags & CONNECT_FLAG_END_STREAM) === CONNECT_FLAG_END_STREAM) {
-        const endError = parseConnectEndStreamError(frame.payload);
+        const endError = parseConnectEndStreamError(framePayload);
         debugProviderDiagnostic("cursor", "connect-end-stream", endError ? {
-          code: cursorConnectErrorCode(frame.payload),
+          code: cursorConnectErrorCode(framePayload),
           message: redactCursorForLog(endError.message),
           classified: classifyCursorError(endError.message),
           framesReceived: this.framesReceived,
@@ -1281,14 +1321,14 @@ class LiveCursorTransport implements CursorTransport {
         settler.settleFinish();
         return;
       }
-      const decoded = fromBinary(AgentServerMessageSchema, frame.payload);
+      const decoded = fromBinary(AgentServerMessageSchema, framePayload);
       // T04: every decoded frame refreshes the silence clock; only non-liveness frames
       // refresh the progress clock. First decoded frame arms the watchdog (the first-frame
       // timer owned everything before this point).
       const decodedUpdate = decoded.message.case === "interactionUpdate" ? decoded.message.value.message?.case : undefined;
       const livenessOnly = decodedUpdate === "heartbeat" || decoded.message.case === "conversationCheckpointUpdate";
       if (!this.streamHealthFail) {
-        const now = Date.now();
+        const now = this.streamHealthClock.now();
         this.lastInboundFrameAt = now;
         this.lastMeaningfulFrameAt = now;
         this.streamHealthFail = failAndClear;
@@ -1364,7 +1404,9 @@ class LiveCursorTransport implements CursorTransport {
     const onTrailers = (trailers: http2.IncomingHttpHeaders) => {
       const status = trailers["grpc-status"];
       if (status !== undefined) debugProviderDiagnostic("cursor", "trailers", { grpcStatus: String(status) });
-      if (status && status !== "0") failAndClear(new Error(`Cursor gRPC error ${status}`));
+      if (status && status !== "0") {
+        failAndClear(formatCursorGrpcTrailerError(status, trailers["grpc-message"]));
+      }
     };
     const onStreamError = (err: unknown) => {
       const realErr = err instanceof Error ? err : new Error(String(err));
@@ -1386,6 +1428,8 @@ class LiveCursorTransport implements CursorTransport {
       failAndClear(realErr);
     };
     const onStreamEnd = () => {
+      // Native frameWork can be awaiting a shell; cancel before waiting for it to drain.
+      void this.startShellCleanup();
       this.clearFirstFrameTimer();
       debugProviderDiagnostic("cursor", "stream-end", {
         committed: this.committed,
@@ -1458,6 +1502,7 @@ class LiveCursorTransport implements CursorTransport {
         sessionId: this.sessionId,
         requestId,
         translatorBudget: this.translatorBudget,
+        onRunDispatch: this.input.onRunDispatch,
         callbacks: {
           onCommitted: () => {
             this.committed = true;
@@ -1465,6 +1510,9 @@ class LiveCursorTransport implements CursorTransport {
               transport: "http1.1",
               connectMs: Date.now() - this.turnStartedAt,
             });
+          },
+          onResponseHeaders: (headers) => {
+            contentEncoding = headers.get("connect-content-encoding") ?? undefined;
           },
           onData,
           onEnd: onStreamEnd,
@@ -1475,16 +1523,30 @@ class LiveCursorTransport implements CursorTransport {
       this.http1Connection.start();
     } else {
       session!.on("error", onSessionError);
+      session!.on("goaway", (errorCode: number, lastStreamID: number) => {
+        const streamId = stream?.id;
+        if (errorCode === 0 && streamId !== undefined && streamId <= lastStreamID) return;
+        failAndClear(new Error(`Cursor HTTP/2 session received GOAWAY (code ${errorCode}, lastStreamID ${lastStreamID})`));
+      });
+      stream!.on("response", (headers) => {
+        const enc = headers["connect-content-encoding"];
+        contentEncoding = Array.isArray(enc) ? enc[0] : enc;
+      });
       stream!.on("data", onData);
       stream!.on("trailers", onTrailers);
       stream!.on("error", onStreamError);
       stream!.on("end", onStreamEnd);
+      stream!.on("close", () => { void this.startShellCleanup(); });
     }
 
-    signal?.addEventListener("abort", () => {
+    const onAbort = () => {
       this.close();
       failAndClear(new Error("Cursor request was aborted"));
-    }, { once: true });
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+      detachAbortListener = () => signal.removeEventListener("abort", onAbort);
+    }
     // Close the race between the preflight above and listener installation. No request payload is
     // written until after this check.
     if (signal?.aborted) {
@@ -1552,7 +1614,9 @@ class LiveCursorTransport implements CursorTransport {
       // an eventual invalid_argument cannot cause the adapter's fresh-conversation fallback to
       // run the same local action twice.
       push({ type: "local_side_effect" });
-      const replies = await handleCursorNativeExec(message.message.value, this.execContext);
+      const replies = await handleCursorNativeExec(message.message.value, {
+        ...this.execContext, foregroundShellOwner: this.foregroundShellOwner, signal: this.requestSignal,
+      });
       for (const reply of replies) this.writeConnectFrame(encodeConnectFrame(reply));
       return;
     }
@@ -1655,10 +1719,11 @@ function attachPartialUsage(failure: Error, state: ReturnType<typeof createCurso
  * interactionUpdate/exec case and tool-call union case when present. No payload content is logged.
  */
 function describeCursorServerFrame(message: AgentServerMessage): Record<string, unknown> {
-  const out: Record<string, unknown> = { case: message.message.case ?? "unknown" };
+  const out: Record<string, unknown> = { case: message.message.case ?? (hasCursorTtftBreakdown(message) ? "ttftBreakdown" : "unknown") };
   if (message.message.case === "interactionUpdate") {
     const update = message.message.value.message;
-    out.update = update.case ?? "unknown";
+    const ext = update.case === undefined ? decodeInteractionUpdateExtension(message.message.value) : undefined;
+    out.update = update.case ?? ext?.kind ?? "unknown";
     if (update.case === "toolCallStarted" || update.case === "partialToolCall" || update.case === "toolCallCompleted") {
       out.toolCase = update.value.toolCall?.tool.case ?? "none";
       out.callId = update.value.callId;
@@ -1679,19 +1744,28 @@ function describeCursorServerFrame(message: AgentServerMessage): Record<string, 
 /**
  * True when a server frame represents real upstream progress that produced no outward Responses
  * event (so the bridge's stall watchdog would otherwise see silence). Covers tool-call assembly,
- * token/checkpoint accounting — the frames `mapCursorProtobufServerMessage` intentionally swallows.
+ * token/checkpoint accounting, lifecycle steps, and newer wire extensions that
+ * `mapCursorProtobufServerMessage` intentionally swallows.
  */
 function isCursorProgressFrame(message: AgentServerMessage): boolean {
   if (message.message.case === "conversationCheckpointUpdate") return true;
+  if (hasCursorTtftBreakdown(message)) return true;
   if (message.message.case !== "interactionUpdate") return false;
   switch (message.message.value.message.case) {
     case "toolCallStarted":
     case "partialToolCall":
     case "toolCallDelta":
     case "tokenDelta":
+    case "thinkingCompleted":
+    case "stepStarted":
+    case "stepCompleted":
+    case "summaryStarted":
+    case "summaryCompleted":
       return true;
-    default:
-      return false;
+    default: {
+      const ext = decodeInteractionUpdateExtension(message.message.value);
+      return ext !== undefined && ext.kind !== "thinkingNote";
+    }
   }
 }
 

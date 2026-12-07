@@ -5,10 +5,21 @@ import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { injectCodexConfig } from "../codex/inject";
 import { classifyOpenAiTierBackup, ConfigMutationLockError, getConfigPath, getDefaultConfig, initializePersistedConfigIfMissing, isValidProviderName, observeInitialConfigState, preserveOpenAiTierRollbackSnapshot } from "../config";
 import { InitialConfigPublicationError } from "../config/initialize";
+import { agyAcpConfigIssues, isAgyAcpProvider } from "../config/schema/agy-acp-references";
 import { redactUserPath } from "../lib/redact";
 import { enrichProviderFromCatalog } from "../oauth/key-providers";
 import { deriveInitProviders } from "../providers/derive";
+import { pinSponsorsWithinKind } from "../providers/sponsor-order";
+import { maybeShowTelemetryPrompt } from "./telemetry";
 import type { OcxConfig, OcxProviderConfig } from "../types";
+
+/** Parse a setup TCP port; only an empty answer selects the default. */
+export function parseInitPort(raw: string): number | null {
+  const text = raw.trim();
+  if (!text) return 10100;
+  const value = /^\d+$/.test(text) ? Number(text) : NaN;
+  return Number.isInteger(value) && value >= 1 && value <= 65535 ? value : null;
+}
 
 class InitCancelledError extends Error {
   constructor(readonly exitCode: 1 | 130) {
@@ -65,6 +76,7 @@ export interface InitProvider {
   adapter: string;
   baseUrl: string;
   kind: InitKind;
+  keyOptional?: boolean;
   dashboardUrl?: string;
   defaultModel?: string;
 }
@@ -110,6 +122,7 @@ export function cleanupOpenAiTierBackupAfterInit(configPath = getConfigPath()): 
   } catch { /* cleanup is best-effort; never block init on backup housekeeping */ }
 }
 
+/** Create a first configuration interactively, preserving existing files and refusing invalid input. */
 export async function runInit(): Promise<void> {
   const initial = observeInitialConfigState();
   if (initial === "exists") {
@@ -126,7 +139,7 @@ export async function runInit(): Promise<void> {
   try {
     console.log("\n🔧 opencodex (ocx) setup\n");
 
-    const providers = buildInitProviders();
+    const providers = pinSponsorsWithinKind(buildInitProviders());
     printMenu(providers);
 
     const choice = await prompt.ask("\nSelect default provider (number): ");
@@ -149,8 +162,13 @@ export async function runInit(): Promise<void> {
         providerConfig = { adapter: p.adapter, baseUrl: p.baseUrl, authMode: "oauth", ...(p.defaultModel ? { defaultModel: p.defaultModel } : {}) };
         oauthHint = true;
       } else {
-        // key + local: collect a key (local usually blank).
-        if (p.dashboardUrl) console.log(`   🔑 Get your key: ${p.dashboardUrl}`);
+        const isAgyAcp = isAgyAcpProvider(p.id, p);
+        if (isAgyAcp) {
+          console.log("   Sign in on the proxy host with: agy acp --login");
+          if (p.dashboardUrl) console.log(`   CLI setup: ${p.dashboardUrl}`);
+        } else if (p.dashboardUrl) {
+          console.log(`   🔑 Get your key: ${p.dashboardUrl}`);
+        }
         // Template URL with placeholders (e.g. Cloudflare's {account_id}) needs a resolved value.
         let baseUrl = p.baseUrl;
         if (/\{[^}]*\}/.test(baseUrl)) {
@@ -163,17 +181,26 @@ export async function runInit(): Promise<void> {
         }
         const env = envKeyFor(p.id);
         const hint = p.kind === "local" ? "API key (usually blank — press Enter): " : `API key (paste, or env var $${env}): `;
-        const apiKey = (await prompt.ask(`\n${hint}`)).trim();
+        const apiKey = isAgyAcp ? "" : (await prompt.ask(`\n${hint}`)).trim();
         const modelChoice = (await prompt.ask(`Default model${p.defaultModel ? ` [${p.defaultModel}]` : " (optional)"}: `)).trim();
         const defaultModel = modelChoice || p.defaultModel;
         providerConfig = {
           adapter: p.adapter,
           baseUrl,
-          ...(p.kind === "key" ? { apiKey: apiKey || `\${${env}}` } : apiKey ? { apiKey } : {}),
+          ...(p.kind === "key" && !isAgyAcp ? { apiKey: apiKey || `\${${env}}` } : apiKey ? { apiKey } : {}),
           ...(defaultModel ? { defaultModel } : {}),
         };
         // Apply the catalog's models / vision classification (same enrichment as the GUI).
         enrichProviderFromCatalog(p.id, providerConfig);
+        if (isAgyAcp) {
+          const issue = agyAcpConfigIssues({ providers: { [p.id]: providerConfig } })
+            .find(({ path }) => path[2] === "defaultModel");
+          if (issue) {
+            console.error(`\n❌ ${issue.path.join(".")}: ${issue.message}`);
+            process.exitCode = 1;
+            return;
+          }
+        }
       }
     } else {
       providerName = (await prompt.ask("Provider name: ")).trim();
@@ -193,8 +220,13 @@ export async function runInit(): Promise<void> {
       };
     }
 
-    const portStr = await prompt.ask("\nProxy port [10100]: ");
-    const port = parseInt(portStr, 10) || 10100;
+    // A mistyped port re-asks instead of discarding every earlier answer; EOF and SIGINT
+    // still reject the pending question with InitCancelledError.
+    let port: number | null;
+    do {
+      port = parseInitPort(await prompt.ask("\nProxy port [10100]: "));
+      if (port === null) console.error("Proxy port must be a whole decimal number from 1 to 65535. Please try again.");
+    } while (port === null);
 
     initializeProviderModelSelection(providerName, providerConfig);
     const config: OcxConfig = {
@@ -242,9 +274,9 @@ export async function runInit(): Promise<void> {
     prompt.throwIfCancelled();
     if (shimAnswer.trim().toLowerCase() !== "n") {
       try {
-        const { installCodexShim } = await import("../codex/shim");
+        const { installCodexShimAsync } = await import("../codex/shim");
         prompt.throwIfCancelled();
-        const result = installCodexShim();
+        const result = await installCodexShimAsync();
         console.log(result.installed ? `✅ ${result.message}` : `⚠️  ${result.message}`);
       } catch (err) {
         if (err instanceof InitCancelledError) throw err;
@@ -253,6 +285,14 @@ export async function runInit(): Promise<void> {
     }
 
     console.log(`\n🚀 Setup complete! Run 'ocx start' to start the proxy.`);
+    // Said after the autostart choice, because the choice is what decides whether it applies.
+    // Setup otherwise ends on a success line while leaving a restart dependency unmentioned.
+    try {
+      const { collectStartupHealth, injectedRoutingRestartWarningLines } = await import("../codex/autostart-health");
+      for (const line of injectedRoutingRestartWarningLines(collectStartupHealth(config))) console.log(line);
+    } catch {
+      // A diagnostic that cannot be computed must not fail a completed setup.
+    }
     for (const line of modelSelectionGuidance(providerName)) console.log(line);
   } catch (error) {
     if (error instanceof InitCancelledError) {
@@ -269,5 +309,8 @@ export async function runInit(): Promise<void> {
     }
   } finally {
     prompt.close();
+  }
+  if (configCreated && !process.exitCode) {
+    await maybeShowTelemetryPrompt();
   }
 }

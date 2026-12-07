@@ -13,6 +13,7 @@ import {
   isWindowsSchtasksCreateAccessDenied,
   resolveTrustedWindowsIcaclsExe,
   resolveTrustedWindowsPowerShellExe,
+  resolveTrustedWindowsRegExe,
   resolveTrustedWindowsSchtasksExe,
   schtasksOperationFromArgs,
   setTrustedWindowsElevationExecutablesForTests,
@@ -21,6 +22,18 @@ import {
   toWindowsSchtasksError,
   windowsCmdQuote,
 } from "../../src/lib/windows-elevation";
+import { buildWindowsSchtasksCreateArgsForXml } from "../../src/service/windows-taskxml";
+import { schtasks } from "../../src/service/windows-scheduler";
+
+function failedSchedulerCreate(args: string[], failure: unknown, freshRegistration?: boolean): WindowsSchtasksError {
+  try {
+    schtasks(args, { freshRegistration, run: () => { throw failure; } });
+  } catch (error) {
+    if (error instanceof WindowsSchtasksError) return error;
+    throw error;
+  }
+  throw new Error("Expected scheduler create failure");
+}
 
 describe("windows elevation helpers", () => {
   test("detects English and German access-denied text", () => {
@@ -122,6 +135,75 @@ describe("windows elevation helpers", () => {
     }
   });
 
+  test("fresh XML registration recognizes explicit child denial without emitting the legacy dashboard marker", () => {
+    const args = buildWindowsSchtasksCreateArgsForXml("staged task.xml", false);
+    for (const result of [
+      { status: 1, stderr: Buffer.from("ERROR: Access is denied.") },
+      // Captured from Korean schtasks in a Windows session reporting en-US.
+      { status: 1, stderr: Buffer.from("bfc0b7f93a20bed7bcbcbdbab0a120b0c5baceb5c7befabdc0b4cfb4d92e0d0d0a", "hex") },
+      { status: 1, stdout: "FEHLER: Zugriff verweigert" },
+      { status: 5, stderr: "" },
+    ]) {
+      const failure = Object.assign(new Error("Command failed"), result);
+      const error = failedSchedulerCreate(args, failure, true);
+      expect(error.operation).toBe("create");
+      expect(error.reason).toBe("access-denied");
+      expect(error.machineMarker).toBeNull();
+      expect(isWindowsSchtasksCreateAccessDenied(error.message)).toBe(false);
+      // Restoring a captured registration uses the same /create arguments but
+      // the ordinary schtasks adapter. Its raw error must not newly start UAC.
+      const restored = failedSchedulerCreate(args, failure);
+      expect(restored.reason).toBe("other");
+      expect(restored.machineMarker).toBeNull();
+      expect(isWindowsSchtasksCreateAccessDenied(restored.message)).toBe(false);
+    }
+  });
+
+  test("restoring a registration preserves an already classified scheduler failure", () => {
+    const args = buildWindowsSchtasksCreateArgsForXml("restored task.xml", false);
+    const denial = new WindowsSchtasksError("create", "access-denied", "checked scheduler denial");
+    expect(failedSchedulerCreate(args, denial)).toBe(denial);
+  });
+
+  test("fresh create exit 1, collision and unstructured errors cannot request elevation", () => {
+    const args = buildWindowsSchtasksCreateArgsForXml("C:\\Access Denied\\staged.xml", false);
+    setWindowsElevationProbeForTests(() => false);
+    try {
+      for (const failure of [
+        Object.assign(new Error(`Command failed: schtasks ${args.join(" ")}`), { status: 1, stderr: "" }),
+        Object.assign(new Error("Command failed"), { status: 1, stderr: "The specified task already exists." }),
+        Object.assign(new Error("Command failed"), { status: 1, stderr: Buffer.from("오류: 액세스가 거부되었습니다. (task.xml)") }),
+        Object.assign(new Error("Command failed"), { status: 2, stderr: Buffer.from("오류: 액세스가 거부되었습니다.") }),
+        new Error("Access is denied."),
+        "Access is denied.",
+      ]) {
+        const error = failedSchedulerCreate(args, failure, true);
+        expect(error.reason).toBe("other");
+        expect(error.machineMarker).toBeNull();
+        expect(isWindowsSchtasksCreateAccessDenied(error.message)).toBe(false);
+      }
+    } finally {
+      setWindowsElevationProbeForTests(null);
+    }
+  });
+
+  test("only the local owned XML-create shape accepts a child denial", () => {
+    const args = buildWindowsSchtasksCreateArgsForXml("task.xml", false);
+    const denied = Object.assign(new Error("Command failed"), { status: 1, stderr: "Access is denied." });
+    for (const unrelated of [
+      args.with(2, "someone-elses-task"),
+      args.with(4, ""),
+      args.with(4, "/f"),
+      [...args, "/s", "remote-host"],
+      [...args, "/f", "/s", "remote-host"],
+    ]) {
+      const error = failedSchedulerCreate(unrelated, denied, true);
+      expect(error.reason).toBe("other");
+      expect(error.machineMarker).toBeNull();
+      expect(isWindowsSchtasksCreateAccessDenied(error.message)).toBe(false);
+    }
+  });
+
   test("locale-independent elevation fallback is scoped and fails closed", () => {
     const error = Object.assign(new Error("Command failed"), {
       stderr: "unrecognized localized output",
@@ -220,6 +302,7 @@ describe("windows elevation helpers", () => {
     mkdirSync(join(trustedSystem32, "WindowsPowerShell", "v1.0"), { recursive: true });
     writeFileSync(join(trustedSystem32, "schtasks.exe"), "");
     writeFileSync(join(trustedSystem32, "icacls.exe"), "");
+    writeFileSync(join(trustedSystem32, "reg.exe"), "");
     writeFileSync(join(trustedSystem32, "WindowsPowerShell", "v1.0", "powershell.exe"), "");
 
     const evilRoot = mkdtempSync(join(tmpdir(), "ocx-evil-sys-"));
@@ -227,6 +310,7 @@ describe("windows elevation helpers", () => {
     mkdirSync(join(evilSystem32, "WindowsPowerShell", "v1.0"), { recursive: true });
     writeFileSync(join(evilSystem32, "schtasks.exe"), "evil");
     writeFileSync(join(evilSystem32, "icacls.exe"), "evil");
+    writeFileSync(join(evilSystem32, "reg.exe"), "evil");
     writeFileSync(join(evilSystem32, "WindowsPowerShell", "v1.0", "powershell.exe"), "evil");
 
     const previousSystemRoot = process.env.SystemRoot;
@@ -238,6 +322,7 @@ describe("windows elevation helpers", () => {
       setTrustedWindowsSystemDirectoryResolverForTests(() => trustedSystem32);
 
       const powershell = resolveTrustedWindowsPowerShellExe();
+      expect(resolveTrustedWindowsRegExe()).toBe(join(trustedSystem32, "reg.exe"));
       const schtasks = resolveTrustedWindowsSchtasksExe();
       const icacls = resolveTrustedWindowsIcaclsExe();
       expect(powershell.toLowerCase().includes("ocx-evil-sys")).toBe(false);

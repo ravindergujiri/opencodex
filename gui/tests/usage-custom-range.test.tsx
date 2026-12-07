@@ -4,12 +4,13 @@ import { resolve } from "node:path";
 import { act } from "react";
 import type { Root } from "react-dom/client";
 import { LanguageProvider } from "../src/i18n/provider";
+import { en } from "../src/i18n/en";
 import { clearClientResourceStoresForTests } from "../src/client-resource";
 import Usage from "../src/pages/Usage";
 
 const globals = ["document", "window", "navigator", "localStorage", "sessionStorage", "ResizeObserver", "IS_REACT_ACT_ENVIRONMENT"] as const;
 const originalFetch = globalThis.fetch;
-let previousGlobals: Record<(typeof globals)[number], unknown>;
+let previousGlobals: Record<(typeof globals)[number], PropertyDescriptor | undefined>;
 let testWindow: Window;
 let root: Root | undefined;
 let container: HTMLElement;
@@ -19,7 +20,7 @@ type RequestGate = { url: string; resolve: (response: Response) => void };
 let requests: RequestGate[];
 
 beforeEach(() => {
-  previousGlobals = Object.fromEntries(globals.map(key => [key, Reflect.get(globalThis, key)])) as typeof previousGlobals;
+  previousGlobals = Object.fromEntries(globals.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)])) as typeof previousGlobals;
   clearClientResourceStoresForTests();
   testWindow = new Window({ url: "http://localhost/" });
   testWindow.localStorage.setItem("ocx-lang", "en");
@@ -35,9 +36,12 @@ beforeEach(() => {
   // The page also has a held memory cache: each test gets a distinct report identity.
   apiBase = `http://usage-custom-${++sequence}`;
   requests = [];
-  globalThis.fetch = ((input: RequestInfo | URL) => new Promise<Response>(resolve => {
-    requests.push({ url: String(input), resolve });
-  })) as typeof fetch;
+  globalThis.fetch = ((input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("/api/usage/source-facets")) return Promise.resolve(new Response(null, { status: 503 }));
+    if (url.includes("/api/usage/devices")) return Promise.resolve(Response.json({ devices: [] }));
+    return new Promise<Response>(resolve => { requests.push({ url, resolve }); });
+  }) as typeof fetch;
 });
 
 afterEach(async () => {
@@ -46,7 +50,11 @@ afterEach(async () => {
   globalThis.fetch = originalFetch;
   clearClientResourceStoresForTests();
   testWindow.close();
-  for (const key of globals) Object.defineProperty(globalThis, key, { configurable: true, value: previousGlobals[key] });
+  for (const key of globals) {
+    const descriptor = previousGlobals[key];
+    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+    else Reflect.deleteProperty(globalThis, key);
+  }
 });
 
 async function mount(connected = false) {
@@ -56,7 +64,7 @@ async function mount(connected = false) {
   const { createRoot } = await import("react-dom/client");
   await act(async () => {
     root = createRoot(container);
-    root.render(<LanguageProvider><Usage apiBase={apiBase} connected={connected} apiKeyId={connected ? "machine/key + one" : undefined} /></LanguageProvider>);
+    root.render(<LanguageProvider><Usage apiBase={apiBase} connected={connected} topology={connected ? "hub" : "home"} apiKeyId={connected ? "machine/key + one" : undefined} /></LanguageProvider>);
   });
   expect(requests).toHaveLength(previousRequests + 1);
 }
@@ -66,6 +74,8 @@ function report(gate: RequestGate, marker: string, date = "2020-09-15") {
   const custom = query.has("since");
   return {
     range: query.get("range"), surface: query.get("surface"),
+    sourceFilter: { client: query.get("client"), device: query.get("device") === "key" ? { kind: "key", id: query.get("apiKeyId") } : { kind: query.get("device") } },
+    legacyUnclassifiedRequests: 0,
     since: custom ? Number(query.get("since")) : null,
     ...(custom ? { customWindow: true, until: Number(query.get("until")) } : {}),
     generatedAt: Date.now(),
@@ -81,22 +91,116 @@ function report(gate: RequestGate, marker: string, date = "2020-09-15") {
   };
 }
 
+test("Usage model table renders cache breakdown and marks unavailable telemetry", async () => {
+  await mount();
+  const data = report(requests[0], "cache-model");
+  data.models = [
+    {
+      ...data.models[0]!,
+      model: "cache-model",
+      totalTokens: 1_120,
+      inputTokens: 1_000,
+      outputTokens: 120,
+      cachedInputTokens: 600,
+      cacheReadInputTokens: 600,
+      cacheCreationInputTokens: 100,
+      cacheHitRate: 0.6,
+      cacheObservedInputTokens: 1_000,
+    },
+    {
+      ...data.models[0]!,
+      model: "partial-cache-model",
+      totalTokens: 1_000,
+      inputTokens: 1_000,
+      outputTokens: 0,
+      cachedInputTokens: 450,
+      cacheReadInputTokens: 450,
+      cacheCreationInputTokens: 0,
+      cacheHitRate: 0.9,
+      cacheObservedInputTokens: 500,
+    },
+    {
+      ...data.models[0]!,
+      model: "unknown-cache-model",
+      totalTokens: 110,
+      inputTokens: 100,
+      outputTokens: 10,
+    },
+  ];
+  await act(async () => { requests[0]!.resolve(Response.json(data)); });
+
+  const table = container.querySelector<HTMLElement>("#usage-section-models table");
+  expect(table).not.toBeNull();
+  // Header labels come from the catalog the page renders, so a copy change stays a
+  // one-place edit and this case keeps asserting the column ORDER it cares about --
+  // identity, the three comparison figures, then the per-request detail with the cache column
+  // last. Seven columns fit a 1500px window; each secondary figure is a second line in its cell.
+  expect([...table!.querySelectorAll("thead th")].map(cell => cell.textContent?.trim())).toEqual([
+    en["logs.col.model"], en["usage.col.tokens"], en["usage.col.apiListPrice"], en["usage.col.requests"],
+    "Input / output", en["usage.col.tokPerSec"], en["usage.col.cacheHitRate"],
+  ]);
+  const rows = table!.querySelectorAll("tbody tr");
+  expect(rows).toHaveLength(3);
+  const cell = (row: Element, index: number) => row.querySelectorAll("td")[index]!;
+  // The hit-rate cell carries the rate, the read/write detail and, when coverage is partial or
+  // absent, the same sentence twice over: a `title` for a pointer and an `sr-only` span for everyone else.
+  const hitRateCell = (row: Element) => cell(row, 6);
+  const hitRate = (row: Element) => hitRateCell(row).querySelector(".usage-hit-rate")?.textContent?.trim();
+  const cacheDetail = (row: Element) => hitRateCell(row).querySelector(".usage-cell-sub")?.textContent?.trim();
+  const coverageNote = (row: Element) => hitRateCell(row).querySelector(".sr-only")?.textContent ?? null;
+  expect(cell(rows[0]!, 4).textContent?.trim()).toBe("1000 / 120");
+  expect(cacheDetail(rows[0]!)).toBe("read 600 · write 100");
+  expect(hitRate(rows[0]!)).toBe("60%");
+  // A row whose cache detail covers its whole input needs no coverage caveat.
+  expect(hitRateCell(rows[0]!).getAttribute("title")).toBeNull();
+  expect(coverageNote(rows[0]!)).toBeNull();
+  // Half this row's input never reported cache detail. The rate is still an average over the
+  // half that did, so it is reported with its coverage rather than withheld.
+  const partialNote = en["usage.cacheHitRate.partial"].replace("{measured}", "500").replace("{total}", "1000");
+  expect(cacheDetail(rows[1]!)).toBe("read 450 · write 0");
+  expect(hitRate(rows[1]!)).toBe("90%");
+  expect(hitRateCell(rows[1]!).getAttribute("title")).toBe(partialNote);
+  expect(coverageNote(rows[1]!)).toBe(partialNote);
+  // Nothing in this row reported cache detail at all, which is the one case with no basis.
+  expect(cacheDetail(rows[2]!)).toBe("read — · write —");
+  expect(hitRate(rows[2]!)).toBe("—");
+  expect(hitRateCell(rows[2]!).getAttribute("title")).toBe(en["usage.cacheHitRate.unmeasured"]);
+  expect(coverageNote(rows[2]!)).toBe(en["usage.cacheHitRate.unmeasured"]);
+});
+
 async function respond(index: number, marker: string, date?: string) {
   await act(async () => { requests[index].resolve(Response.json(report(requests[index], marker, date))); });
 }
 
-test("incomplete usage notice survives held cache and remains visible with no readable rows", async () => {
+test("a connected read failure after remount does not resurrect a prior report", async () => {
+  await mount(true);
+  await respond(0, "last-readable-marker");
+  await act(async () => { root!.unmount(); });
+  root = undefined;
+  clearClientResourceStoresForTests();
+
+  await mount(true);
+  await act(async () => {
+    requests[1]!.resolve(Response.json({ error: "read_failed" }, { status: 500 }));
+  });
+
+  expect(container.textContent).not.toContain("last-readable-marker");
+  expect(container.textContent).toContain(en["usage.loadError"]);
+  expect(container.textContent).not.toContain(en["usage.hubOffline"]);
+});
+
+test("incomplete usage notice is shown after a fresh report with no readable rows", async () => {
   await mount();
   const partial = { ...report(requests[0], "readable-model"), usageIncomplete: true, usageIncompleteReason: "oversized_rows" };
   await act(async () => { requests[0].resolve(Response.json(partial)); });
   expect(container.textContent).toContain("Some usage records could not be included");
   expect(container.textContent).toContain("readable-model");
-  expect(sessionEntries().some(([, value]) => value?.includes('"usageIncomplete":true'))).toBe(true);
+  expect(sessionEntries()).toHaveLength(0);
   await act(async () => { root!.unmount(); });
   root = undefined;
   clearClientResourceStoresForTests();
   await mount();
-  expect(container.textContent).toContain("Some usage records could not be included");
+  expect(container.textContent).toContain("Loading usage data");
   await act(async () => { requests[1].resolve(Response.json({ ...partial,
     summary: { ...partial.summary, requests: 0, totalTokens: 0 }, days: [], models: [],
   })); });
@@ -227,18 +331,18 @@ test("America/Santiago midnight DST retains final-day activity and tooltip", asy
   if (process.env.OCX_USAGE_SANTIAGO_CHILD === "1") console.log("OCX_SANTIAGO_CASE_COMPLETED");
 }, process.env.OCX_USAGE_SANTIAGO_CHILD === "1" ? 10000 : 15000);
 
-test("Apply submits inclusive bounds once; Clear restores the held preset without custom cache entries", async () => {
+test("Apply submits inclusive bounds once; Clear refetches the preset without session cache entries", async () => {
   await mount();
-  expect(requests[0].url).toBe(`${apiBase}/api/usage?range=30d&surface=all`);
+  expect(requests[0].url).toBe(`${apiBase}/api/usage?client=all&device=all&range=30d&surface=all`);
   await respond(0, "preset-report-marker");
   const held = sessionEntries();
-  expect(held).toHaveLength(1);
+  expect(held).toHaveLength(0);
   await enter("2020-09-15T10:20", "2020-09-15T10:21");
   expect(requests).toHaveLength(1);
   expect(container.textContent).toContain("preset-report-marker");
   await apply();
   expect(requests).toHaveLength(2);
-  expect(requests[1].url).toBe(`${apiBase}/api/usage?range=30d&surface=all&${boundsQuery}`);
+  expect(requests[1].url).toBe(`${apiBase}/api/usage?client=all&device=all&range=30d&surface=all&${boundsQuery}`);
   for (const name of ["Available history", "30d", "7d"]) expect(preset(name).getAttribute("aria-pressed")).toBe("false");
   expect(container.textContent).not.toContain("preset-report-marker");
   expect(container.textContent).toContain("Loading usage data");
@@ -248,8 +352,7 @@ test("Apply submits inclusive bounds once; Clear restores the held preset withou
   await respond(1, "custom-report-marker");
   expect(container.textContent).toContain("custom-report-marker");
   expect(sessionEntries()).toEqual(held);
-  // Resource eviction is scheduled on a zero-delay timer. Drain that turn before Clear
-  // so this explicitly covers restoring a held preset after its resource store was evicted.
+  // Drain resource eviction so Clear must fetch a fresh preset.
   await act(async () => { await new Promise<void>(resolve => setTimeout(resolve, 0)); });
   // A one-day historical window must not produce a year grid anchored to today's date.
   expect(container.querySelectorAll(".heatmap-grid .heatmap-cell")).toHaveLength(7);
@@ -264,22 +367,22 @@ test("Apply submits inclusive bounds once; Clear restores the held preset withou
   expect(endInput().value).toBe("");
   expect(interval()).toBeUndefined();
   expect(preset("30d").getAttribute("aria-pressed")).toBe("true");
-  expect(container.textContent).toContain("preset-report-marker");
+  expect(container.textContent).toContain("Loading usage data");
   expect(container.textContent).not.toContain("custom-report-marker");
-  expect(requests.at(-1)!.url).toBe(`${apiBase}/api/usage?range=30d&surface=all`);
+  expect(requests.at(-1)!.url).toBe(`${apiBase}/api/usage?client=all&device=all&range=30d&surface=all`);
   await act(async () => { root!.unmount(); });
   root = undefined;
   container.remove();
   clearClientResourceStoresForTests();
   await mount();
-  expect(container.textContent).toContain("preset-report-marker");
+  expect(container.textContent).toContain("Loading usage data");
   await enter("2020-09-15T10:20", "2020-09-15T10:21");
   await apply();
   // Reopening that exact custom window must not resurrect a module/session-held report.
   expect(container.textContent).not.toContain("custom-report-marker");
   expect(container.textContent).not.toContain("preset-report-marker");
   expect(container.textContent).toContain("Loading usage data");
-  expect(requests.at(-1)!.url).toBe(`${apiBase}/api/usage?range=30d&surface=all&${boundsQuery}`);
+  expect(requests.at(-1)!.url).toBe(`${apiBase}/api/usage?client=all&device=all&range=30d&surface=all&${boundsQuery}`);
 });
 
 test("missing, partial, invalid and reversed drafts make no request or applied-state change", async () => {
@@ -322,39 +425,40 @@ test("new bounds never show a held report or a superseded request that settles l
   // Change only until, then only since: each bound independently owns a new request.
   await enter("2020-09-15T10:20", "2020-09-15T10:22");
   await apply();
-  expect(requests[2].url).toBe(`${apiBase}/api/usage?range=30d&surface=all&since=${since}&until=${until + 60_000}`);
+  expect(requests[2].url).toBe(`${apiBase}/api/usage?client=all&device=all&range=30d&surface=all&since=${since}&until=${until + 60_000}`);
   expect(container.textContent).not.toContain("first-custom-marker");
   await enter("2020-09-15T10:21", "2020-09-15T10:22");
   await apply();
-  expect(requests[3].url).toBe(`${apiBase}/api/usage?range=30d&surface=all&since=${since + 60_000}&until=${until + 60_000}`);
+  expect(requests[3].url).toBe(`${apiBase}/api/usage?client=all&device=all&range=30d&surface=all&since=${since + 60_000}&until=${until + 60_000}`);
   await respond(2, "late-superseded-marker");
   expect(container.textContent).not.toContain("late-superseded-marker");
   expect(container.textContent).not.toContain("preset-stale-marker");
   expect(container.textContent).toContain("Loading usage data");
   await respond(3, "latest-custom-marker");
   expect(container.textContent).toContain("latest-custom-marker");
-  expect(sessionEntries()).toHaveLength(1);
+  expect(sessionEntries()).toHaveLength(0);
 });
 
 test("Apply preserves machine key, surface and hub scope; choosing a preset clears custom", async () => {
   await mount(true);
   await respond(0, "machine-report");
-  await click(preset("Grok"));
+  await click(container.querySelector<HTMLButtonElement>('[aria-haspopup="dialog"]')!);
+  await click([...document.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find(button => button.textContent?.includes("Grok"))!);
   await respond(1, "machine-grok-report");
   await enter("2020-09-15T10:20", "2020-09-15T10:21");
   await apply();
-  expect(requests[2].url).toBe(`${apiBase}/api/usage?range=30d&surface=grok&apiKeyId=machine%2Fkey+%2B+one&${boundsQuery}`);
+  expect(requests[2].url).toBe(`${apiBase}/api/usage?client=grok&device=key&apiKeyId=machine%2Fkey+%2B+one&range=30d&surface=all&${boundsQuery}`);
   await respond(2, "machine-custom-report");
   const hub = [...container.querySelectorAll<HTMLButtonElement>(".usage-scope-control button")].find(button => button.textContent === "Hub-wide")!;
   await click(hub);
-  expect(requests[3].url).toBe(`${apiBase}/api/usage?range=30d&surface=grok&${boundsQuery}`);
+  expect(requests[3].url).toBe(`${apiBase}/api/usage?client=grok&device=all&range=30d&surface=all&${boundsQuery}`);
   await respond(3, "hub-custom-report");
   await enter("2020-09-15T10:20", "2020-09-15T10:22");
   await apply();
-  expect(requests[4].url).toBe(`${apiBase}/api/usage?range=30d&surface=grok&since=${since}&until=${until + 60_000}`);
+  expect(requests[4].url).toBe(`${apiBase}/api/usage?client=grok&device=all&range=30d&surface=all&since=${since}&until=${until + 60_000}`);
   await respond(4, "hub-new-custom-report");
   await click(preset("7d"));
-  expect(requests.at(-1)!.url).toBe(`${apiBase}/api/usage?range=7d&surface=grok`);
+  expect(requests.at(-1)!.url).toBe(`${apiBase}/api/usage?client=grok&device=all&range=7d&surface=all`);
   expect(interval()).toBeUndefined();
   expect(startInput().value).toBe("");
   expect(endInput().value).toBe("");
@@ -379,7 +483,7 @@ test("each preset clears custom, including the retained preset; 7d never replace
   }
   await enter("2020-09-15T10:20", "2020-09-15T10:21");
   await apply();
-  expect(requests.at(-1)!.url).toBe(`${apiBase}/api/usage?range=7d&surface=all&${boundsQuery}`);
+  expect(requests.at(-1)!.url).toBe(`${apiBase}/api/usage?client=all&device=all&range=7d&surface=all&${boundsQuery}`);
   await respond(requests.length - 1, "custom-from-7d-marker");
   expect(container.querySelector(".daybars")).toBeNull();
   expect(container.querySelectorAll(".heatmap-grid .heatmap-cell")).toHaveLength(7);
@@ -407,7 +511,7 @@ test("the range panel is closed until asked for, and collapsing it keeps the app
 
   await enter("2020-09-15T10:20", "2020-09-15T10:21");
   await apply();
-  expect(requests[1].url).toBe(`${apiBase}/api/usage?range=30d&surface=all&${boundsQuery}`);
+  expect(requests[1].url).toBe(`${apiBase}/api/usage?client=all&device=all&range=30d&surface=all&${boundsQuery}`);
   await respond(1, "custom-report-marker");
   const applied = interval();
   expect(applied).toContain("both inclusive");
@@ -452,3 +556,49 @@ test("closing the panel retires a validation error instead of parking it out of 
   expect(requests).toHaveLength(1);
   expect(container.textContent).toContain("held-report-marker");
 });
+
+test("throughput renders in summary, Models and Providers with honest missing-sample feedback", async () => {
+  await mount();
+  const base = report(requests[0], "measured-model");
+  const measured = { throughputTokensPerSec: 20, throughputSamples: 2 };
+  const data = { ...base, summary: { ...base.summary, ...measured },
+    models: [{ ...base.models[0], ...measured }, { ...base.models[0], model: "unmeasured-model" }],
+    providers: [{ ...base.models[0], ...measured }, { ...base.models[0], provider: "anthropic" }],
+  };
+  await act(async () => { requests[0].resolve(Response.json(data)); });
+  const note = en["usage.throughput.title"].replace("{samples}", "2");
+  expect(container.querySelector(`.usage-fact[title="${note}"] .usage-fact-value`)?.textContent).toBe("20.0");
+  for (const section of ["models", "providers"]) {
+    const rows = container.querySelectorAll(`#usage-section-${section} tbody tr`);
+    expect(rows[0]?.textContent).toContain("20.0 tok/s");
+    expect(rows[0]?.querySelector(`[title="${note}"]`)).not.toBeNull();
+    expect(rows[1]?.querySelector(`[title="${en["usage.throughput.unmeasured"]}"]`)?.textContent).toContain("—");
+  }
+});
+
+for (const invalid of [null, "20", "Infinity", NaN, Infinity, -Infinity, 0, -5]) {
+  test(`invalid throughput ${String(invalid)} is unavailable in every display`, async () => {
+    await mount();
+    const base = report(requests[0], "invalid-throughput-model");
+    const metric = { throughputTokensPerSec: invalid, throughputSamples: 2 };
+    const data = { ...base, summary: { ...base.summary, ...metric },
+      models: [{ ...base.models[0], ...metric }], providers: [{ ...base.models[0], ...metric }],
+    };
+    // A custom response keeps nonfinite values visible at the GUI boundary; JSON encodes them as null.
+    const response = Response.json(data);
+    response.json = async () => data;
+    await act(async () => { requests[0].resolve(response); });
+    if (invalid !== 0) {
+      expect(container.textContent).toContain(en["usage.loadError"]);
+      expect(container.textContent).not.toContain("invalid-throughput-model");
+      return;
+    }
+    const title = en["usage.throughput.unmeasured"];
+    expect(container.querySelector(`.usage-fact[title="${title}"] .usage-fact-value`)?.textContent).toBe("—");
+    for (const section of ["models", "providers"]) {
+      const cell = container.querySelector(`#usage-section-${section} tbody td[title="${title}"]`);
+      expect(cell?.textContent).toBe("—");
+      expect(cell?.querySelector(".sr-only")).toBeNull();
+    }
+  });
+}

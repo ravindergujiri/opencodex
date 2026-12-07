@@ -1,5 +1,7 @@
 # Streaming Health And WebSocket
 
+Optional upload reduction follows [its contract](upload-reduction.md). Management provider-validation calls use the [initialization-independent relative send-path validation](../config.md#provider-relative-send-paths) before persistence.
+
 Native and translated delivery now have separate owners in the
 [core module ownership](responses.md#core-module-ownership). This surface retains its existing behavior.
 
@@ -11,11 +13,15 @@ by the [OpenAI quota owner](../providers/openai-tiers.md#public-provider-contrac
 removing support for non-default WebSocket quota families.
 
 Key-auth hosted-search continuations validate account selection after pacing and report a failed
-terminal on drift; see [continuation binding contract](../runtime.md#hosted-search-continuation-binding).
+terminal on drift; see [continuation binding contract](../providers-and-adapters.md#hosted-search-continuation-binding).
 
-Shared parsing and streaming follow the [request-copy](byte-accounting.md#request-copy-accounting) and [stream-buffer accounting](byte-accounting.md#stream-buffer-accounting) contracts. Response-attached WebSocket telemetry follows the [stage record identity contract](responses.md#passthrough-sse-stream-shapes-314).
+Shared parsing and streaming follow the [request-copy](byte-accounting.md#request-copy-accounting) and [stream-buffer accounting](byte-accounting.md#stream-buffer-accounting) contracts. Response-attached WebSocket telemetry follows the [stage record identity contract](responses-wire-shapes.md#passthrough-sse-stream-shapes-314).
+
+Responses WebSocket terminal frames normalize known `incomplete_details.reason` aliases under the [incomplete reason contract](responses-wire-shapes.md#adapter-incomplete-reasons), including native control chains.
 
 ## Heartbeat and stall deadline
+
+Header and JSON policy follow [local deadlines](timeouts.md). Responses and direct-client watchdogs read live serving locality across refreshed continuation legs and reset silence ticks on locality changes. RunTurn search interception forwards adapter heartbeats immediately and emits progress for buffered semantic events. Its bridge uses the search plan's stall deadline so a bounded sidecar search fits the watchdog budget.
 
 Native Chat uses the same resolved `stallTimeoutSec` with a pending-upstream-read allowance that
 pauses under downstream backpressure. Its Chat error and cancellation contract is documented in
@@ -25,12 +31,33 @@ The HTTP/SSE bridge emits an SSE comment-line keep-alive (`: opencodex heartbeat
 silence to re-arm Codex's idle timer (Codex's default `stream_idle_timeout` is 300 s and ANY SSE
 bytes re-arm it). A comment line is discarded by every eventsource parser without producing an event,
 so strict Responses decoders never see an unknown variant. Those bridge-enqueued keepalive frames do
-NOT count as activity for the bridge's own watchdog: a bounded stall deadline (default 300 s,
-configurable via `stallTimeoutSec`, checked on the 2 s heartbeat tick) closes the stream with
+NOT count as activity for the bridge's own watchdog: a bounded stall deadline closes the stream with
 `response.incomplete` / `upstream_stall_timeout` and cancels the upstream request if no real
-adapter events arrive. Adapter-yielded `{ type: "heartbeat" }` events DO reset the watchdog.
+adapter events arrive. The deadline is checked on the 2 s heartbeat tick and its budget is resolved
+by `src/stall-timeout.ts` (`resolveStallTimeoutSec`): a public upstream defaults to 300 s, a **local
+upstream** (loopback, RFC 1918 private, link-local, or a `.local`/`.lan` name — classified by
+`src/lib/local-upstream.ts`) defaults to **disabled**, and any explicit `stallTimeoutSec` overrides
+both — including `stallTimeoutSec: 0`, the operator's off switch, which disables the watchdog for
+public upstreams too. A disabled budget resolves to `0`, and the watchdog kill is gated on budget
+`> 0`, so a `0` never mis-arms a kill on the first beat; keep-alives keep flowing regardless, so a
+silent-but-healthy local model (CPU-bound thinking or a long time-to-first-token) stays connected.
+Adapter-yielded `{ type: "heartbeat" }` events DO reset the watchdog.
+During an opted-in standalone Devin stated-reset wait, `src/adapters/devin/cloud-direct/stated-reset-retry.ts`
+emits a safe adapter heartbeat immediately and schedules the next ones at intervals no greater than
+500 ms, below the shortest positive
+stall budget of one second. The cooldown-ready marker opens SSE before the wait ends; a later
+pre-output 429 still reaches the OAuth rotation check before any model output is committed.
+The Anthropic adapter maps both SSE comments and `ping` events to that heartbeat (#5707), so an
+upstream that only pings while a long thinking block is silent still counts as live.
+When the Responses-to-Chat converter receives that typed heartbeat, it emits the same bounded SSE
+comment after ensuring the initial assistant-role chunk. Chat clients therefore keep receiving
+transport bytes during long reasoning without a fabricated content/tool/usage event. The comment
+does not reset a semantic-progress watchdog, and it does not alter the bridge's upstream stall or
+cancellation decisions.
 
-Top-level `emptyCompletionRetry: true` opts Responses turns into one identical replay when an
+> Decision record: [ADR-5805](../decisions/ADR-5805-chat-completions-heartbeat-relay.md)
+
+Top-level `emptyCompletionRetry: true` opts translated Responses turns into one identical replay when an
 upstream turn produces neither output text nor a tool call, including a stream that ends before a
 terminal event. A terminal-less stream is replayed only before actionable output; post-output EOF
 remains incomplete so text or tool calls cannot be duplicated. The default is off because the replay
@@ -38,9 +65,11 @@ may be billable; `OCX_EMPTY_COMPLETION_RETRY=0` is a disable-only emergency over
 buffered HTTP adapters plus `runTurn` transports share the same guard, while combo attempts and
 routed compaction stay excluded. Pre-content reasoning is retained under named event-count and byte
 caps and emits liveness heartbeats while held. A second empty result or retry failure becomes typed
-502 `empty_completion_retry_failed`; usage is merged across sends, and the Logs attempt records
-recovery kind `empty-completion`.
+502 `empty_completion_retry_failed`. HTTP adapter delivery preserves `undeclared_tool_call` from the retry. Usage is merged across sends.
+The Logs attempt records recovery kind `empty-completion`. Native OpenGateway passthrough follows its [separate completion contract](../providers/opengateway.md), with destination-specific default recovery and terminal-only replay.
 
+The fetch and runTurn web-search loops honor `streamRoutedModelOutput`: leading text and reasoning
+stream live until the first tool boundary, and final replay omits already delivered events.
 The web-search loop requests `stream: true` for every routed-model iteration, but buffers the events
 needed to decide whether to intercept a synthetic search call. Text explicitly phased as
 `commentary` is safe to forward live because it cannot terminate the turn; this keeps Kiro's
@@ -61,6 +90,47 @@ response headers/status and any 429 key rotations are handled eagerly. A failure
 SSE starts returns non-2xx JSON; once headers have started the final response, a generation failure
 is emitted as `response.failed` SSE.
 
+### Pending response-body reads
+
+`src/lib/response-body-inactivity.ts` bounds pending byte reads using the same resolved
+`stallTimeoutSec` budget (`resolveStallTimeoutMs`) and the `0`-disables rule: a disabled budget passes
+`0`, and the guard treats a non-positive budget as "arm no clock" rather than firing immediately.
+Most readers inherit the local-vs-public default. Compact responses are the bounded exception: they
+default to 300 s even for a local upstream because the route buffers the complete body while holding
+an active-turn lease; an explicit `stallTimeoutSec`, including `0`, still wins. Connect/stall budgets
+and this body-silence budget therefore read the same setting in different phases: one bounds event
+stalls on the bridge, the other bounds pending raw byte reads. There is no separate body-inactivity
+setting.
+The guard has no read-ahead queue: it starts a monotonic deadline only when its
+consumer asks for bytes, pauses on a non-empty chunk, and does not reset on empty
+chunks. Discarded empty chunks yield to the macrotask queue periodically, so a large
+configured timeout cannot starve timers or unrelated requests, and yielding is not
+progress. A slow downstream consumer is not an upstream stall. EOF, errors, caller
+abort and parser abandonment remove the timer/listener and release the source
+reader without awaiting a potentially broken cancellation promise.
+
+`src/server/responses/passthrough-execution.ts` applies the guard after native
+response classification, outside the direct relay and lifetime wrappers. Native
+SSE, including the missing-Content-Type fallback, retains its Response identity and
+is guarded only by an explicit budget ([native SSE stall](timeouts.md#native-responses-sse-stall)). Bounded JSON and error readers
+are not wrapped again. Direct bodies and returned redirect bodies are guarded;
+bytes, response headers and status are preserved.
+
+`src/server/responses/adapter-delivery.ts` and
+`src/server/responses/adapter-continuation.ts` scope initial and continuation
+parsers independently, for both streaming and buffered HTTP adapters. Retried
+responses are classified before parsing, so unread retry-body cancellation does
+not abort the shared request or start a generation deadline during backoff.
+A body timeout publishes a typed read failure and cancels only that body's reader;
+it does not abort the request-wide signal before the enclosing bridge can emit
+its failure terminal. A caught body failure is classified before signal state, so a
+source cancellation that synchronously aborts the shared signal still reports the
+stall. Buffered initial and locally marked continuation timeouts return HTTP 504; streamed initial,
+recovery and continuation timeouts emit `upstream_stall_timeout` and retain 504 terminal classification.
+Provider-supplied codes cannot mint the local marker; caller cancellation retains 499. Normal completion does not abort a shared request.
+
+Regression coverage lives in `tests/lib/abort-idle-deadline.test.ts` and `tests/server/terminal-guard-server.test.ts`.
+
 ### Pre-stream provider input overflow
 
 A provider HTTP 413 received before streaming starts is unambiguous request-size refusal, but raw
@@ -69,7 +139,7 @@ same oversized turn through its reconnect budget. For a streaming Responses call
 therefore converts the final 413 (after any adapter-owned bounded image retry) into one HTTP-200 SSE
 `response.failed` event with `error.code = context_length_exceeded` and `retryable = false`. Codex
 recognizes that terminal contract, marks the context as full, and can run its own compaction policy
-on the next turn. Combo routing treats 413 as a stop condition and performs the conversion only at
+on the next turn. Combo routing hops past a provider 413 (#9017) and converts only the final 413 at
 the outer client boundary, so the failed target is never recorded as a successful combo attempt.
 
 Non-streaming Responses callers retain HTTP 413 and receive a JSON `error` with
@@ -119,6 +189,8 @@ once the server observes the client disconnect (Bun propagates it asynchronously
 1–10 s), the sleep is interrupted, the unread 429 body is released, and the request is
 cancelled with 499 before any replay; because the propagation is async, a replay may precede
 the cancel if the interval elapses first (bounded by the same `attempts` budget).
+
+OpenCode Go (`https://opencode.ai/zen/go/v1`, serving subscription traffic such as Muse Spark) ships a patient same-target fallback when no explicit `retryOn429` is configured: same-key wait-and-replay with a 10s interval and a 60s cap, `Retry-After` honored. Replays draw from the shared per-request send budget, so a burst typically absorbs a couple of paced sends before the 429 surfaces — without this, a single-key pool surfaced the first 429 immediately and the client’s own retry budget aborted the goal (`exceeded retry limit, last status: 429`). The same fallback covers key-auth Command Code at its canonical endpoints (`https://api.commandcode.ai/provider/v1` and the API root), where long muse-spark turns hit the same burst limit (#5180); OAuth rows are never replayed on the same token, and a row repointed at a custom relay keeps fail-fast. An explicit `retryOn429` — including `enabled: false` — always overrides the fallback; every other provider without the knob keeps fail-fast behavior.
 
 Provider-level `requestPacing` is the proactive companion to `retryOn429`. It reserves outbound
 request-start slots before transport work begins, so a known RPM ceiling does not have to fail once
@@ -170,7 +242,12 @@ the upgrade with 426 so Codex falls back to HTTP cleanly.
 
 That setting controls the client-facing upgrade only. The transparent upstream
 ChatGPT WS optimization described above is selected independently and still
-returns the same downstream SSE contract. Its WSS route checks NO_PROXY first, then selects the
+returns the same downstream SSE contract. The canonical `openai` provider uses
+upstream WebSocket by default; `providers.openai.upstreamWebsocket: false` sends
+its streaming turns over HTTP/SSE instead. This explicit choice also makes
+native mid-turn steering and injection unavailable on that provider. It does
+not change the endpoint, credential, or downstream event format. The [upstream connection-signal contract](responses-wire-shapes.md#passthrough-sse-stream-shapes-314) preserves an actual reasoning-inclusion header for HTTP/SSE clients; it cannot modify a client-facing WebSocket upgrade that already completed.
+Its WSS route checks NO_PROXY first, then selects the
 first non-empty HTTPS_PROXY, https_proxy, ALL_PROXY, or all_proxy value. HTTP_PROXY alone does not
 route WSS. Unsupported or malformed selected proxy values skip the WebSocket attempt and use the
 existing SSE path immediately; they never fall through to a lower-priority proxy or direct WebSocket
@@ -178,6 +255,38 @@ egress. HTTP/SSE fallback retains Bun fetch's own proxy rules, which do not cons
 
 The endpoint handles `response.create`, ignores `response.processed`, supports warmup
 `generate: false`, and feeds the same request pipeline as HTTP/SSE.
+
+Incoming Responses connections share a 128-socket admission limit. Only when a new local upgrade
+finds that limit full, the handler reclaims the least recently used eligible idle connection; a [Remote Link upgrade](../remote-link.md#responses-websocket-over-the-link) may reclaim only an idle Remote Link socket.
+Message handling and turn completion refresh a monotonic use order; connection age alone
+does not choose the victim. Eligibility requires an open socket, no active turn, no pending
+client tool or approval result, no retained native steering/injection owner, and no buffered
+outbound bytes. A superseded turn remains active until its own cleanup finishes.
+
+Tool and approval identities are tracked across output items and terminal snapshots. Function argument
+and custom-tool input completion also establish waits, correlated through `response.output_item.added`,
+even if EOF precedes the completed item or terminal. An added item with unfinished arguments alone
+establishes no wait. Only matching client or upstream results retire waits, suppressing completion echoes.
+Tracking retains bounded identity hashes; overflow or ambiguous completion identities protect the
+connection until close. A terminal does not make a connection idle while its client tool runs.
+
+The tracker reuses the final route's provider-executed tool classification, including declarations
+injected into the outbound request. `src/server/responses/response-tool-ownership.ts` carries that
+classification with the selected Response through body wrappers; failed combo attempts cannot
+authorize the winning response's calls. Hosted xAI search therefore creates no client-result wait.
+Each admitted ordinary turn starts a fresh returned-result deduplication scope after settling prior
+results, even if its upstream omits `response.created`. Native control keeps same-response echo
+suppression. `tests/responses/ws-capacity-tool-ownership.test.ts` covers these ownership boundaries.
+
+The victim is marked closing before sending close code 1001 with reason
+`Idle Responses connection reclaimed`. Only its ordinary close callback releases the
+admission lease. After requesting closure, the current upgrade immediately attempts reservation once.
+If every socket is protected, the close fails, or the callback has not yet released the lease,
+that upgrade receives the existing HTTP 503 `Codex WebSockets capacity reached` response.
+A later upgrade can acquire the released slot; admission never exceeds the limit. Reclamation
+does not delete saved continuation state; a client can reconnect through the existing upgrade
+and replay path. This policy adds no idle timer or configuration and does not change the
+separate Live/Realtime sockets or upstream connection reuse. Client disconnect releases socket admission independently of upstream cleanup: the eager relay may continue its existing bounded post-cancel drain for up to 15 seconds to observe a real terminal while a replacement socket already completes new work.
 
 Registry-declared per-model compatibility hints (`modelResponsesUpstreamStreaming`) may ask the
 upstream Responses endpoint for bounded JSON on ANY client transport — WebSocket or ordinary
@@ -207,13 +316,21 @@ as `response.incomplete`, never synthetic success. The repair shares the per-tur
 budget, preserves backpressure, and composes ahead of item-id/snapshot rewrites so HTTP/SSE and
 WebSocket clients observe the same canonical lifecycle.
 
+When the hosted-search bridge is also armed, repair wraps the raw first leg BEFORE the bridge:
+the bridge suppresses an intercepted `web_search` lifecycle, so a complete call whose leg never
+closes would otherwise leave the grace timer unarmed and the turn stalled. The same wrap applies
+to every continuation leg the bridge's `send` returns — each leg gets its own grace window on the
+shared abort controller — so a terminal-less continuation cannot stall the bridged turn either.
+`tests/web-search/web-search-passthrough-bridge.test.ts` drives both legs through `handleResponses`
+with an injected scheduler and proves search execution, continuation dispatch, and final terminal.
+
 `ws-bridge.ts` preserves upstream `failed` and `incomplete` status values in the final WebSocket
 frame rather than always emitting `response.completed`. If the response status is `failed`, a
 `response.failed` frame is sent; otherwise `response.completed` carries through the original status.
 
-Usage consumers preserve positive incomplete-history metadata as specified in [usage accounting](../gui-and-management-api.md#usage-accounting); readable totals are not represented as a complete ledger. Upstream API-key usage follows the [physical-attempt account attribution contract](../gui-and-management-api.md#upstream-key-account-attribution), independently of subscription quota observations.
+Usage consumers preserve positive incomplete-history metadata as specified in [usage accounting](../dashboard-and-usage.md#usage-accounting); readable totals are not represented as a complete ledger. Upstream API-key usage follows the [physical-attempt account attribution contract](../dashboard-and-usage.md#upstream-key-account-attribution), independently of subscription quota observations.
 
-Connected CLI usage follows the [client-scoped hub usage contract](../gui-and-management-api.md#usage-accounting); local management and account data remain separate.
+Connected CLI usage follows the [client-scoped hub usage contract](../dashboard-and-usage.md#usage-accounting); local management and account data remain separate.
 
 Remote Workspace uses a separate, explicitly enabled server surface with structural WebSocket callbacks and awaited per-server cleanup; [its contract](../remote-workspace.md) owns that integration.
 
@@ -223,9 +340,9 @@ Chat helper admission in `src/server/responses/core.ts` follows the
 claims stored main, after terminal vision, routed vision and search exclusions.
 
 The management quota DTO keeps Combo editing aligned with scoped inference evidence;
-see [Combo editor routing quota](../gui-and-management-api.md#combo-editor-routing-quota).
+see [Combo editor routing quota](../dashboard-and-usage.md#combo-editor-routing-quota).
 
-Codex pool settings and their consumers follow the [reset-first ordering contract](../providers/openai-tiers.md#reset-first-account-ordering), including independent-quota fallback and preserved affinity.
+Codex pool settings and their consumers follow the [reset-first ordering contract](../providers/openai-accounts.md#reset-first-account-ordering), including independent-quota fallback and preserved affinity.
 
 Optional Codex transport-hint suppression is scoped to canonical Responses client output;
 its defaults and exclusions are owned by [Responses transport](../transports/responses.md).
@@ -237,17 +354,17 @@ privately to final dispatch; preliminary route selection does not inject Go-only
 
 Native Chat applies qualifying effort ceilings independently of model pins; pin selection precedes the cap and only pins or cap rewrites enter wire mapping. The [catalog effort contract](../catalog.md#ultra-reasoning-level) records the V1/compaction exemptions and caller-preservation boundary.
 
-Pool quota producers and account commands follow the [bounded raw-observation contract](../providers/openai-tiers.md#bounded-pool-quota-observations), separate from the latest display snapshot and capacity estimates.
+Pool quota producers and account commands follow the [bounded raw-observation contract](../providers/openai-accounts.md#bounded-pool-quota-observations), separate from the latest display snapshot and capacity estimates.
 
 Account quota surfaces use [safe probe diagnostics](inventory.md#account-quota-failure-diagnostics) separately from quota validity, credential health and routing authority.
 
-Combo child requests normalize effort and thinking controls against the selected target while retaining reasoning summaries; strict unknown targets preserve caller controls. The [Responses transport owner](responses.md) documents this boundary, and native Chat removes effort only for an explicit empty declaration or no-reasoning model.
+Combo child requests normalize effort and thinking controls against the selected target while retaining reasoning summaries; strict unknown targets preserve caller controls. The [Responses transport owner](responses.md) documents this boundary, and native Chat also honors explicit per-axis capability declarations; in the default `decide` mode an initial JEV null choice separately strips caller effort.
 
 Live sideband admission and its bounded upstream handshake follow the [runtime contract](../runtime.md#live-sideband-handshake); the ordinary Responses WebSocket exchange remains separate.
 
 ## Translated Chat inline-image budget
 
-`src/adapters/openai-chat-images.ts` reuses the shared image normalization ladder for translated Chat bodies above a 3.5 MiB base64-image budget. This is best effort, not a whole-request ceiling. Remote URLs are not fetched; unprocessable and terminal images remain attached, and retained bytes continue to count during demotion. Under-budget construction stays synchronous; delegating MiMo awaits conditional asynchronous construction. Native Chat passthrough and Anthropic-only 413 retry policy retain their existing behavior.
+`src/adapters/openai-chat-images.ts` reuses the shared image normalization ladder for translated Chat bodies above a 3.5 MiB base64-image budget. This is best effort, not a whole-request ceiling. Remote URLs are not fetched; unprocessable and terminal images remain attached, and retained bytes continue to count during demotion. Under-budget construction stays synchronous; delegating MiMo awaits conditional asynchronous construction. Native decoding is admitted through a process-wide four-operation gate, guarded by a 16-million-pixel ceiling confirmed from codec metadata, and request cancellation stops queued and subsequent normalization work. Native Chat passthrough and Anthropic-only 413 retry policy retain their existing behavior. A provider whose registry row declares `minImageEdge` (Venice: 64) then has every decodable inline image whose short edge is below it upscaled to that edge, keeping the aspect ratio unless the long edge would pass 4096, where it is capped (extreme strips are then stretched); this runs after budget normalization because the 320px terminal tier can floor a wide screenshot under the minimum, and the codec's source dimensions must be positive integers within the same 16-million-pixel limit before resize. Skipping or failing enlargement leaves the URL from budget normalization in place.
 
 The [explicit model-capability contract](../config.md#explicit-per-model-capability-declarations) preserves operator declarations through provider storage and catalog capture; it does not infer upstream capability or change this surface's routing behavior.
 
@@ -256,9 +373,9 @@ Provider-scoped approval reviewer settings are projected by the [catalog owner](
 ## Experimental native mid-turn steering
 
 `codexNativeSteering: true` is an independent, default-off opt-in for the client-facing
-Responses WebSocket endpoint. It requires `websockets: true`, a canonical ChatGPT forward
-route or explicitly opted-in canonical OpenAI API route, an eligible Bun runtime, and a
-supporting model/execution mode. HTTP fallback and translated/sidecar/Combo paths do not gain steering. Plaintext V2
+Responses WebSocket endpoint. It requires `websockets: true`, the canonical ChatGPT forward
+route, an eligible Bun runtime, and a supporting model/execution mode. HTTP fallback and
+translated/sidecar/Combo paths do not gain steering. Plaintext V2
 restoration is excluded because it is not a transparent native event stream.
 
 `src/server/responses/native-steering.ts` owns one downstream turn and one private physical
@@ -275,13 +392,13 @@ ends. Automatic successors are relayed without an extra create. A pending event 
 its `required_input` stubs; exactly one explicit same-parent/lane continuation may provide
 the saved results. Results may arrive before the pending event: completed output items and
 terminal output advertise the permitted call/approval IDs. Stub `name` is optional on a
-returned function output; a different supplied name is still refused. New user messages may
+returned function output; a different supplied name is still refused. A `local_shell_call` accepts `function_call_output` or `local_shell_call_output` for the same call id. New user messages may
 accompany results, but privileged messages, unrelated IDs and duplicate results cannot. This
 implementation pins routing, models and tools; validated generation overrides follow the
 [continuation-setting contract](#steering-settings-public-api-and-diagnostic-probe). A failed steer does not
 cancel an explicit continuation already dispatched. Explicit continuations
-are paced and recheck the captured dispatch guard after waiting. No tools, accepted input
-or ambiguously delivered sends are automatically replayed.
+are paced, recheck the captured dispatch guard and follow the [workflow physical-send ceiling](responses-spend.md#workflow-physical-send-ceiling) under the existing turn lease.
+No tools, accepted input or ambiguously delivered sends are automatically replayed; a known local budget refusal is not an upstream failure.
 
 `src/server/responses/native-steering-replay.ts` journals only committed native input into
 the existing thread-scoped replay cache. Rejected/uncommitted steer text is excluded. Sparse
@@ -297,7 +414,9 @@ control events are preserved. A single bounded reader owns delivery; client canc
 account invalidation and shutdown abort its upstream. Numeric usage is summed once per
 response; steering control frames (which can contain returned user input) are not log samples.
 
-Bounds: 32 outstanding submissions, 128 response IDs per chain, 32 MiB replay journal,
+Bounds: 32 outstanding submissions, 128 response IDs per chain, 32 MiB replay journal
+with a 128 MiB aggregate pinned-journal ceiling independent of the configured budget,
+the configured inbound and upstream body ceilings, and the shared application-owned memory budget,
 256 KiB / 1,024 required-input stubs, existing WS frame/queue byte limits, a 90-second control
 wait, and a 30-minute saved-tool-result wait. Ordinary active-response silence uses the
 configured stall deadline. Unsupported routes return explicit errors rather than discarding
@@ -331,15 +450,20 @@ and private socket. `src/server/responses/native-injection-protocol.ts` validate
 only string-valued developer `function_call_output` items for completed calls
 advertised by that response and lane. IDs are never global lookup keys. One physical
 injection awaits acknowledgement at a time because success carries a response ID,
-not an injection ID; further submissions remain in a bounded FIFO. Repeated call
-results, mismatched/repeated acknowledgements and unsupported shapes fail closed.
+not an injection ID; further submissions remain in a bounded FIFO.
+The configured upstream body limit is checked before a result reserves calls or
+enters the queue, including while another result awaits acknowledgement. A size
+refusal leaves the original socket and outstanding result usable for a corrected submission.
+Repeated call results, mismatched/repeated acknowledgements and unsupported shapes fail closed. On
+non-forward routes, native events also enforce the current request's explicit tool
+catalog before advertising or relaying a client-executed call.
 
 A response terminal is relayed immediately, but pending acknowledgements and
 unreturned advertised calls retain the socket. Late tool results still reach that
 socket. A `response_already_completed` failure is relayed unchanged, including its
 returned input; only an explicit same-parent/lane/settings client create can supply
 those saved outputs once. The existing continuation pacing and captured dispatch
-guard run again. The proxy never reruns tools, invents acceptance, switches accounts
+guard and [physical-send admission](responses-spend.md#workflow-physical-send-ceiling) run again. The proxy never reruns tools, invents acceptance, switches accounts
 or automatically creates a recovery response. Unknown delivery terminates without
 HTTP fallback or replay. The client decides how to recover other failures.
 
@@ -426,15 +550,15 @@ charged against the unchanged 32 MiB serialized history budget. The existing
 body-persistence eligibility and accepted-only steering commit rules still apply.
 `tests/responses/ws-steering-stability.test.ts` binds these deadline and replay
 contracts to deterministic clocks and a synthetic real-handler continuation test.
-`src/server/responses/native-response-json.ts` owns content comparison without
-importing either control owner, keeping the replay dependency graph acyclic.
-Injection retains its existing helper export names and comparison semantics.
+`src/server/responses/native-response-json.ts` owns content comparison and
+[bounded output identity](inventory.md#native-output-identity) without importing either control owner.
+Injection retains its existing helper export names and SHA-256 comparison semantics.
 
 ## Steering settings, public API and diagnostic probe
 
 `native-steering-settings.ts` validates a bounded allowlist for explicit saved-result
 continuations: `reasoning`, `text` (including structured-output format),
-`stream_options` and public-API `max_output_tokens`. Unknown/malformed overrides
+`stream_options` and a validated `max_output_tokens` field. Unknown/malformed overrides
 fail before result reservation. Null resets the supplied setting; omission keeps
 the current authorized wire value. Models, tools, instructions, account, lane,
 service tier, execution mode and other settings remain pinned. The schema uses
@@ -448,10 +572,10 @@ current wire base, retaining new values across later explicit continuations.
 Normal pacing and captured account/dispatch guards still run before physical send.
 No tool results are transformed by generation normalization or rerun on rejection.
 
-Public API steering requires `openai-responses`, key-mode authentication,
-`upstreamWebsocket: true` and exactly `https://api.openai.com/v1`. It uses its own
-configured API key; subscription traffic is never migrated there. Injection-only
-beta metadata is not attached to steering. Initial mode selection explains disabled,
+Steering is restricted to the canonical ChatGPT forward route. In particular, an
+API-key Responses WebSocket cannot retain a steering channel because its successor
+generations do not pass through ordinary per-request send and spend admission. Public
+API WebSockets remain available for multi-agent injection. Initial mode selection explains disabled,
 multi-agent, conversation-bound and automatic-compaction exclusions without breaking
 ordinary creates or inventing model entitlement. HTTP fallback remains non-steerable.
 
@@ -470,3 +594,7 @@ Codex App/CLI UI certification. The fixture suite also exercises real loopback s
 `tests/responses/ws-steering-completion.test.ts` and `ws-steering-smoke.test.ts`
 cover effective wire settings, immutable-route refusals, policy preservation,
 independent API credentials, unavailable-mode diagnostics and safe probe outcomes.
+
+Dashboard Fast-row persistence and client refresh follow the [Fast selector rows setting contract](../gui-and-management-api.md#fast-selector-rows-setting).
+
+WebSocket [compaction routing selection](responses-failover.md#compaction-routing-overrides) uses per-frame metadata; handshake metadata cannot supply a later frame's trigger.

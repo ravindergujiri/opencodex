@@ -3,9 +3,11 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, saveConfig } from "../../src/config";
-import { startServer } from "../../src/server";
+import { createServerTracker } from "../helpers/leftover-servers";
+import { guardWebSocketDials } from "../helpers/websocket-dial-guard";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
-import type { OcxConfig, OcxProviderConfig } from "../../src/types";
+import { OPENAI_PROVIDER_TIER_VERSION, type OcxConfig, type OcxProviderConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { chatCompletionsToResponsesBody, ChatCompletionsRequestError } from "../../src/chat/inbound";
@@ -59,8 +61,16 @@ let testDir = "";
 let previousHome: string | undefined;
 let isolatedCodexHome: IsolatedCodexHome | null = null;
 const originalFetch = globalThis.fetch;
+const { startServer, stopLeftoverServers } = createServerTracker();
+let webSocketGuard: ReturnType<typeof guardWebSocketDials> | undefined;
+
+// A case that calls a handler directly never takes the writer lease startServer takes, so its
+// dispatch is refused. Never file-wide: most cases here start a real server that takes it too.
+let releaseSpendHome: (() => void) | undefined;
+const takeSpendHome = (): void => { releaseSpendHome ??= acquireOwnedSpendHome(); };
 
 beforeEach(() => {
+  webSocketGuard = guardWebSocketDials();
   previousHome = process.env.OPENCODEX_HOME;
   isolatedCodexHome = installIsolatedCodexHome("ocx-chat-completions-");
   testDir = mkdtempSync(join(tmpdir(), "ocx-chat-completions-"));
@@ -68,14 +78,26 @@ beforeEach(() => {
   globalThis.fetch = originalFetch;
 });
 
-afterEach(() => {
-  resetProviderRequestPacingForTest();
-  if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
-  else process.env.OPENCODEX_HOME = previousHome;
-  isolatedCodexHome?.restore();
-  isolatedCodexHome = null;
-  globalThis.fetch = originalFetch;
-  if (testDir) removeTreeWithRetry(testDir);
+afterEach(async () => {
+  const refusedDials = webSocketGuard?.restore() ?? [];
+  try {
+    // A timed-out case never reaches its finally; its live server would fail every later start.
+    await stopLeftoverServers();
+  } finally {
+    try {
+      releaseSpendHome?.();
+      releaseSpendHome = undefined;
+      resetProviderRequestPacingForTest();
+      if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
+      else process.env.OPENCODEX_HOME = previousHome;
+      isolatedCodexHome?.restore();
+      isolatedCodexHome = null;
+      globalThis.fetch = originalFetch;
+      if (testDir) removeTreeWithRetry(testDir);
+    } finally {
+      expect(refusedDials).toEqual([]);
+    }
+  }
 });
 
 function mockChatUpstream() {
@@ -263,7 +285,7 @@ describe("chatCompletionsToResponsesBody image parts", () => {
     ] }]);
   });
 
-  test("retains ordered tool screenshots and legacy text without forwarding video", () => {
+  test("retains ordered tool screenshots and legacy text, and refuses a tool-result video it cannot carry", () => {
     const url = "data:image/png;base64,aGVsbG8=";
     const body = chatCompletionsToResponsesBody({
       model: "mock/test-model",
@@ -273,7 +295,6 @@ describe("chatCompletionsToResponsesBody image parts", () => {
           { type: "text", text: "before" },
           { type: "image_url", image_url: { url, detail: "high" } },
           { type: "output_text", text: "after" },
-          { type: "video_url", video_url: "https://example.com/video.mp4" },
           { type: "image_url", image_url: "https://example.com/second.png", detail: "low" },
         ] },
       ],
@@ -288,6 +309,7 @@ describe("chatCompletionsToResponsesBody image parts", () => {
       ] },
     ]);
     expect(() => parseRequest(body)).not.toThrow();
+    expect(() => chatCompletionsToResponsesBody({ model: "mock/test-model", messages: [{ role: "tool", tool_call_id: "call_image", content: [{ type: "video_url", video_url: "https://example.com/video.mp4" }] }] })).toThrow("cannot translate video input");
   });
 
   test("keeps image-only tool results structured and ignores unsupported detail", () => {
@@ -367,6 +389,7 @@ async function driveChatFallbackServiceTier(
       },
     },
   } as OcxConfig;
+  takeSpendHome();
   const response = await handleChatCompletions(
     new Request("http://localhost/v1/chat/completions", {
       method: "POST",
@@ -513,10 +536,11 @@ test("chatCompletionsUsage always emits detail objects with zero defaults", () =
   });
 });
 
-test("responsesSseToChatCompletionsSse consumes response.heartbeat without forwarding a raw frame", async () => {
+test("responsesSseToChatCompletionsSse relays response.heartbeat as Chat-compatible SSE comments", async () => {
   // Upstream responses SSE may contain heartbeat events (SSE comment keep-alive in
   // bridge.ts, but some upstreams emit them as typed frames). The chat-completions
-  // converter must drop them rather than forwarding raw Responses-vocab frames.
+  // converter must preserve their transport liveness without forwarding raw Responses-vocab
+  // frames or manufacturing semantic Chat chunks.
   const { responsesSseToChatCompletionsSse } = budgetedChatOutbound(await import("../../src/chat/outbound"));
   const upstream = new Response([
     `event: response.heartbeat\ndata: ${JSON.stringify({ type: "response.heartbeat" })}\n\n`,
@@ -527,6 +551,7 @@ test("responsesSseToChatCompletionsSse consumes response.heartbeat without forwa
   const stream = responsesSseToChatCompletionsSse(upstream.body!, "routed/model");
   const text = await new Response(stream).text();
   expect(text).not.toContain("response.heartbeat");
+  expect(text.split(": opencodex heartbeat\n\n")).toHaveLength(3);
   expect(text).toContain('"content":"hi"');
   expect(text).toContain("data: [DONE]");
   // Every data frame must be a chat.completion.chunk — no Responses-vocab leaks.
@@ -973,8 +998,10 @@ test("chat-native consumes pacing before the response-header timeout starts", as
     }),
   });
 
+  takeSpendHome();
   const first = await handleChatCompletions(request(), config, {} as Parameters<typeof handleChatCompletions>[2]);
   expect(first.status).toBe(200);
+  takeSpendHome();
   const secondPending = handleChatCompletions(request(), config, {} as Parameters<typeof handleChatCompletions>[2]);
   await Bun.sleep(5);
   expect(starts).toBe(1);
@@ -1004,6 +1031,7 @@ test("chat-native stays outside the Responses empty-completion retry guard", asy
   } as Partial<OcxProviderConfig> & { fetch: typeof globalThis.fetch });
   config.emptyCompletionRetry = true;
 
+  takeSpendHome();
   const response = await handleChatCompletions(
     new Request("http://localhost/v1/chat/completions", {
       method: "POST",
@@ -1404,7 +1432,7 @@ test("chat-native redacts structured provider errors before returning them", asy
     });
     const text = await response.text();
     expect(response.status).toBe(401);
-    expect(text).toContain("Bearer [REDACTED]");
+    expect(text).toContain("The provider rejected the configured credentials.");
     expect(text).not.toContain("opaquecredential123456");
   } finally {
     await server.stop(true);
@@ -1446,7 +1474,7 @@ test("chat-native preserves a structured cyber_policy type on JSON and SSE failu
     expect(jsonResponse.status).toBe(400);
     expect(jsonResponse.headers.get("retry-after")).toBeNull();
     await expect(jsonResponse.json()).resolves.toMatchObject({
-      error: { type: "server_error", code: "cyber_policy", message: safeMessage },
+      error: { type: "server_error", code: "cyber_policy", message: "Request blocked by the upstream cybersecurity policy." },
     });
 
     const sseResponse = await request(true);
@@ -1454,7 +1482,7 @@ test("chat-native preserves a structured cyber_policy type on JSON and SSE failu
     const sseText = await sseResponse.text();
     expect(sseText).toContain('"type":"server_error"');
     expect(sseText).toContain('"code":"cyber_policy"');
-    expect(sseText).toContain("Authorization: Bearer [REDACTED]");
+    expect(sseText).toContain("Request blocked by the upstream cybersecurity policy.");
     expect(sseText).not.toContain("chatnativesecret123456");
     expect(sseText).not.toContain("data: [DONE]");
   } finally {
@@ -1632,6 +1660,7 @@ test("chat-native client cancellation cancels the upstream stream and logs 499",
       body: JSON.stringify({ model: "mock/test-model", stream: true, messages: [{ role: "user", content: "hi" }] }),
     });
     const logCtx = {} as Parameters<typeof handleChatCompletions>[2];
+    takeSpendHome();
     const response = await handleChatCompletions(
       request,
       mockConfig("https://provider.example/v1"),
@@ -1683,6 +1712,7 @@ test("chat-native request abort releases its active-turn lease and logs 499", as
       body: JSON.stringify({ model: "mock/test-model", stream: true, messages: [{ role: "user", content: "hi" }] }),
       signal: clientAbort.signal,
     });
+    takeSpendHome();
     const response = await handleChatCompletions(
       request,
       mockConfig("https://provider.example/v1"),
@@ -1722,6 +1752,7 @@ test("chat-native cancelled non-streaming SSE returns 499 instead of partial suc
       readStarted();
     },
   }), { headers: { "content-type": "text/event-stream" } })) as typeof fetch;
+  takeSpendHome();
   const result = handleChatCompletions(new Request("http://localhost/v1/chat/completions", {
     method: "POST", signal: clientAbort.signal,
     headers: { "content-type": "application/json" },
@@ -1755,6 +1786,7 @@ test("chat-native SSE enforces configured stall timeout despite non-progress fra
     cancel() { cancels += 1; clearInterval(timer); },
   }), { headers: { "content-type": "text/event-stream" } })) as typeof fetch;
   try {
+    takeSpendHome();
     const response = await handleChatCompletions(new Request("http://localhost/v1/chat/completions", {
       method: "POST", signal: clientAbort.signal,
       headers: { "content-type": "application/json" },
@@ -1854,6 +1886,7 @@ test("chat-native valid terminal retains precedence over a late non-streaming ab
     },
     cancel() { clientAbort.abort("late cancellation after terminal"); },
   }), { headers: { "content-type": "text/event-stream" } })) as typeof fetch;
+  takeSpendHome();
   const response = await handleChatCompletions(new Request("http://localhost/v1/chat/completions", {
     method: "POST", signal: clientAbort.signal, headers: { "content-type": "application/json" },
     body: JSON.stringify({ model: "mock/test-model", stream: false, messages: [{ role: "user", content: "hi" }] }),
@@ -1872,6 +1905,7 @@ test("chat-native non-streaming SSE reports a typed stall failure instead of par
     },
     cancel() { cancels += 1; },
   }), { headers: { "content-type": "text/event-stream" } })) as typeof fetch;
+  takeSpendHome();
   const response = await handleChatCompletions(new Request("http://localhost/v1/chat/completions", {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ model: "mock/test-model", stream: false, messages: [{ role: "user", content: "hi" }] }),
@@ -1918,6 +1952,7 @@ test("chat-native non-streaming SSE collects CRLF multiline and split UTF-8 fram
       controller.close();
     },
   }), { headers: { "content-type": "text/event-stream" } })) as typeof fetch;
+  takeSpendHome();
   const response = await handleChatCompletions(new Request("http://localhost/v1/chat/completions", {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ model: "mock/test-model", stream: false, messages: [{ role: "user", content: "hi" }] }),
@@ -1942,6 +1977,7 @@ test("chat-native direct streaming without an admission lease does not record a 
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ model: "mock/test-model", stream: true, messages: [{ role: "user", content: "hi" }] }),
     });
+    takeSpendHome();
     const response = await handleChatCompletions(
       request,
       mockConfig("https://provider.example/v1"),
@@ -2025,12 +2061,12 @@ test("POST /v1/chat/completions direct mode forwards caller Authorization", asyn
   }) as typeof fetch;
   saveConfig({
     port: 0,
-    defaultProvider: "openai",
+    defaultProvider: "openai", openaiProviderTierVersion: OPENAI_PROVIDER_TIER_VERSION,
     providers: {
       openai: {
         adapter: "openai-responses",
         baseUrl: "https://chatgpt.com/backend-api/codex",
-        authMode: "forward",
+        authMode: "forward", upstreamWebsocket: false,
         codexAccountMode: "direct",
       },
     },
@@ -2142,13 +2178,12 @@ test("chat-native skips optional main enrichment while routed work survives drai
     await server.stop(true);
     saveConfig({
       port: 0,
-      openaiProviderTierVersion: 2,
-      defaultProvider: "openai",
+      defaultProvider: "openai", openaiProviderTierVersion: OPENAI_PROVIDER_TIER_VERSION,
       providers: {
         openai: {
           adapter: "openai-responses",
           baseUrl: "https://chatgpt.com/backend-api/codex",
-          authMode: "forward",
+          authMode: "forward", upstreamWebsocket: false,
           codexAccountMode: "pool",
         },
       },
@@ -2206,12 +2241,12 @@ test("POST /v1/chat/completions finalizes native passthrough request logs", asyn
   }) as typeof fetch;
   saveConfig({
     port: 0,
-    defaultProvider: "openai",
+    defaultProvider: "openai", openaiProviderTierVersion: OPENAI_PROVIDER_TIER_VERSION,
     providers: {
       openai: {
         adapter: "openai-responses",
         baseUrl: "https://chatgpt.com/backend-api/codex",
-        authMode: "forward",
+        authMode: "forward", upstreamWebsocket: false,
         codexAccountMode: "direct",
       },
     },
@@ -2279,12 +2314,12 @@ test("POST /v1/chat/completions logs native cyber terminals as 400 cyber_policy"
   }) as typeof fetch;
   saveConfig({
     port: 0,
-    defaultProvider: "openai",
+    defaultProvider: "openai", openaiProviderTierVersion: OPENAI_PROVIDER_TIER_VERSION,
     providers: {
       openai: {
         adapter: "openai-responses",
         baseUrl: "https://chatgpt.com/backend-api/codex",
-        authMode: "forward",
+        authMode: "forward", upstreamWebsocket: false,
         codexAccountMode: "direct",
       },
     },
@@ -2304,15 +2339,17 @@ test("POST /v1/chat/completions logs native cyber terminals as 400 cyber_policy"
       }),
     });
     expect(response.status).toBe(200);
-    expect(await response.text()).toContain("blocked");
+    expect(await response.text()).toContain("Request blocked by the upstream cybersecurity policy.");
     const entry = getRequestLogEntries().findLast(e => e.inboundProtocol === "chat");
     expect(entry).toMatchObject({
       status: 400,
       errorCode: "cyber_policy",
       terminalStatus: "failed",
       closeReason: "terminal",
-      upstreamError: "blocked",
+      upstreamCondition: "request_rejected",
     });
+    // The row keeps the classified condition only, never the provider's words.
+    expect(entry?.upstreamError).toBeUndefined();
   } finally {
     await server.stop(true);
     await upstream.stop(true);
@@ -2362,7 +2399,7 @@ test("responsesSseToChatCompletionsSse emits error frame on response.failed (no 
 
   const text = await new Response(stream).text();
   expect(text).toContain('"error"');
-  expect(text).toContain("upstream exploded");
+  expect(text).toContain("The provider failed to complete the request.");
   expect(text).not.toContain("[error]");
   expect(text).not.toContain("data: [DONE]");
 
@@ -2531,7 +2568,9 @@ test("collectChatCompletion accounts split surrogate content incrementally and r
         expect(await collectChatCompletion(stream, "mock/test-model", budget)).toMatchObject({
           choices: [{ message: { content: "😀", reasoning_content: "😀", refusal: "😀" } }],
         });
-        expect(budget.snapshot().currentBytes).toBe(12);
+        // Three retained fields each contain one completed scalar. This must match the runtime's
+        // full-string UTF-8 sizing even when its isolated-surrogate sizing differs.
+        expect(budget.snapshot().currentBytes).toBe(3 * Buffer.byteLength("😀"));
       }
     } finally { budget.dispose(); }
   }
@@ -2635,12 +2674,12 @@ test("non-streaming /v1/chat/completions returns error status on upstream failur
   }) as typeof fetch;
   saveConfig({
     port: 0,
-    defaultProvider: "openai",
+    defaultProvider: "openai", openaiProviderTierVersion: OPENAI_PROVIDER_TIER_VERSION,
     providers: {
       openai: {
         adapter: "openai-responses",
         baseUrl: "https://chatgpt.com/backend-api/codex",
-        authMode: "forward",
+        authMode: "forward", upstreamWebsocket: false,
         codexAccountMode: "direct",
       },
     },
@@ -2661,7 +2700,7 @@ test("non-streaming /v1/chat/completions returns error status on upstream failur
     });
     expect(response.status).toBeGreaterThanOrEqual(400);
     const json = await response.json() as { error?: { message?: string; type?: string }; choices?: unknown };
-    expect(json.error?.message ?? "").toContain("provider blew up");
+    expect(json.error?.message ?? "").toBe("The provider failed to complete the request.");
     expect(json.choices).toBeUndefined();
   } finally {
     await server.stop(true);
@@ -2693,12 +2732,12 @@ test("streaming /v1/chat/completions does not clean-DONE after response.failed",
   }) as typeof fetch;
   saveConfig({
     port: 0,
-    defaultProvider: "openai",
+    defaultProvider: "openai", openaiProviderTierVersion: OPENAI_PROVIDER_TIER_VERSION,
     providers: {
       openai: {
         adapter: "openai-responses",
         baseUrl: "https://chatgpt.com/backend-api/codex",
-        authMode: "forward",
+        authMode: "forward", upstreamWebsocket: false,
         codexAccountMode: "direct",
       },
     },
@@ -2720,7 +2759,7 @@ test("streaming /v1/chat/completions does not clean-DONE after response.failed",
     // Stream opens with 200, then body carries an error frame and ends without [DONE].
     expect(response.status).toBe(200);
     const text = await response.text();
-    expect(text).toContain("stream boom");
+    expect(text).toContain("The provider failed to complete the request.");
     expect(text).toContain('"error"');
     expect(text).not.toContain("[error]");
     expect(text).not.toContain("data: [DONE]");
@@ -3002,14 +3041,14 @@ test("stall incomplete becomes an error frame with no [DONE] (WP3)", async () =>
   expect(chunks.some(chunk => chunk.choices?.[0]?.finish_reason === "stop")).toBe(false);
 });
 
-test("adapter_eof incomplete surfaces the upstream message and no [DONE] (WP3)", async () => {
+test("adapter_eof incomplete uses fixed wording and no [DONE] (WP3)", async () => {
   const frames = [
     `event: response.incomplete\ndata: ${JSON.stringify({ type: "response.incomplete", response: { status: "incomplete", incomplete_details: { reason: "adapter_eof", message: "upstream closed mid-turn" } } })}\n\n`,
   ];
   const { raw, chunks } = await convertResponsesFrames(frames);
   const errorChunk = chunks.find(chunk => (chunk as { error?: { message?: string } }).error !== undefined) as
     { error: { message: string } } | undefined;
-  expect(errorChunk?.error.message).toBe("upstream closed mid-turn");
+  expect(errorChunk?.error.message).toBe("The provider stream ended before the request completed.");
   expect(raw).not.toContain("[DONE]");
 });
 
@@ -3266,12 +3305,12 @@ test("/v1/chat/completions non-OK upstream preserves top-level structured cyber_
   }) as typeof fetch;
   saveConfig({
     port: 0,
-    defaultProvider: "openai",
+    defaultProvider: "openai", openaiProviderTierVersion: OPENAI_PROVIDER_TIER_VERSION,
     providers: {
       openai: {
         adapter: "openai-responses",
         baseUrl: "https://chatgpt.com/backend-api/codex",
-        authMode: "forward",
+        authMode: "forward", upstreamWebsocket: false,
         codexAccountMode: "direct",
       },
     },
@@ -3293,7 +3332,7 @@ test("/v1/chat/completions non-OK upstream preserves top-level structured cyber_
     expect(response.status).toBe(400);
     expect(response.headers.get("retry-after")).toBeNull();
     await expect(response.json()).resolves.toMatchObject({
-      error: { type: "server_error", code: "cyber_policy", message: safeMessage },
+      error: { type: "server_error", code: "cyber_policy", message: "Request blocked by the upstream cybersecurity policy." },
     });
   } finally {
     await server.stop(true);
@@ -3327,12 +3366,12 @@ test("/v1/chat/completions non-OK upstream preserves structured model_not_found"
   }) as typeof fetch;
   saveConfig({
     port: 0,
-    defaultProvider: "openai",
+    defaultProvider: "openai", openaiProviderTierVersion: OPENAI_PROVIDER_TIER_VERSION,
     providers: {
       openai: {
         adapter: "openai-responses",
         baseUrl: "https://chatgpt.com/backend-api/codex",
-        authMode: "forward",
+        authMode: "forward", upstreamWebsocket: false,
         codexAccountMode: "direct",
       },
     },
@@ -3356,7 +3395,7 @@ test("/v1/chat/completions non-OK upstream preserves structured model_not_found"
     expect(json.error).toMatchObject({
       code: "model_not_found",
       type: "invalid_request_error",
-      message: "Request failed",
+      message: "The requested model is not available from the provider.",
     });
   } finally {
     await server.stop(true);
@@ -3392,12 +3431,12 @@ test("/v1/chat/completions status:failed replay normalizes translation_buffer_li
   }) as typeof fetch;
   saveConfig({
     port: 0,
-    defaultProvider: "openai",
+    defaultProvider: "openai", openaiProviderTierVersion: OPENAI_PROVIDER_TIER_VERSION,
     providers: {
       openai: {
         adapter: "openai-responses",
         baseUrl: "https://chatgpt.com/backend-api/codex",
-        authMode: "forward",
+        authMode: "forward", upstreamWebsocket: false,
         codexAccountMode: "direct",
       },
     },
@@ -3456,12 +3495,12 @@ test("/v1/chat/completions status:failed replay preserves structured cyber_polic
   }) as typeof fetch;
   saveConfig({
     port: 0,
-    defaultProvider: "openai",
+    defaultProvider: "openai", openaiProviderTierVersion: OPENAI_PROVIDER_TIER_VERSION,
     providers: {
       openai: {
         adapter: "openai-responses",
         baseUrl: "https://chatgpt.com/backend-api/codex",
-        authMode: "forward",
+        authMode: "forward", upstreamWebsocket: false,
         codexAccountMode: "direct",
       },
     },
@@ -3482,7 +3521,7 @@ test("/v1/chat/completions status:failed replay preserves structured cyber_polic
     });
     expect(response.status).toBe(400);
     await expect(response.json()).resolves.toMatchObject({
-      error: { type: "server_error", code: "cyber_policy", message: safeMessage },
+      error: { type: "server_error", code: "cyber_policy", message: "Request blocked by the upstream cybersecurity policy." },
     });
   } finally {
     await server.stop(true);
@@ -3518,12 +3557,12 @@ test("/v1/chat/completions status:failed replay preserves structured model_not_f
   }) as typeof fetch;
   saveConfig({
     port: 0,
-    defaultProvider: "openai",
+    defaultProvider: "openai", openaiProviderTierVersion: OPENAI_PROVIDER_TIER_VERSION,
     providers: {
       openai: {
         adapter: "openai-responses",
         baseUrl: "https://chatgpt.com/backend-api/codex",
-        authMode: "forward",
+        authMode: "forward", upstreamWebsocket: false,
         codexAccountMode: "direct",
       },
     },
@@ -3547,7 +3586,7 @@ test("/v1/chat/completions status:failed replay preserves structured model_not_f
     expect(json.error).toMatchObject({
       code: "model_not_found",
       type: "invalid_request_error",
-      message: "Request failed",
+      message: "The requested model is not available from the provider.",
     });
   } finally {
     await server.stop(true);

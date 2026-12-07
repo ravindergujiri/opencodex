@@ -1,11 +1,21 @@
 import { ENCRYPTED_FUNCTION_OUTPUT_REJECTION, upstreamErrorMessageFromPayload } from "../../lib/errors";
 import { readBoundedResponseBody } from "../../lib/bounded-body";
-import { isReasoningEffortRejection } from "../../providers/reasoning-metadata";
-import { isNonReplayableResponse } from "../../lib/upstream-retry";
+import { isHardPolicyOrOriginRefusal } from "../../lib/hard-refusal";
+import { isPlainObject } from "../../lib/plain-data";
+import {
+  hasConflictingReasoningEffortCode,
+  isReasoningEffortRejection,
+  planReasoningEffortDowngrade,
+} from "../../providers/reasoning-metadata";
+import { isAnthropicFastRefusal } from "../../providers/anthropic-fast";
+import type { AdapterRequest } from "../../adapters/base";
+import { isNonReplayableResponse, retainPacedRetryResponse } from "../../lib/upstream-retry";
 import type { OcxParsedRequest } from "../../types";
 import type { RequestLogContext } from "../request-log";
+import { takeLocalFailureState } from "../request-log-failure-detail";
 import type { AttemptRecoveryKind } from "../../usage/log";
 import { rememberReasoningReplayOpaqueBlobRejection } from "../../responses/reasoning-replay-cache";
+import { resolvedAdapterWire } from "../../responses/continuation-ownership";
 
 export const OPAQUE_RESPONSES_INPUT_TYPES = new Set([
   "reasoning",
@@ -20,6 +30,21 @@ export const FUNCTION_OUTPUT_TYPES = new Set(["function_call_output", "custom_to
 // backend-minted encrypted_content; the ChatGPT backend decrypts them in its function-output
 // path, so a cross-identity replay of those parts produces ENCRYPTED_FUNCTION_OUTPUT_REJECTION.
 export const AGENT_MESSAGE_TYPE = "agent_message";
+
+
+/**
+ * Whether the adapter serving this send speaks the Responses wire, as the adapter registry
+ * declares it.
+ *
+ * Recovery used to compare the adapter name with `"openai-responses"`. Azure OpenAI wraps the same
+ * passthrough under its own name, so an `invalid_encrypted_content` after moving a conversation
+ * onto Azure never recovered (#5583). The registry already records that relationship as
+ * `contractParent: "openai-responses"`, so reading the resolved wire covers Azure and any later
+ * wrapper of the same contract by construction, while every translated wire stays excluded.
+ */
+export function adapterSpeaksResponsesWire(adapterName: string): boolean {
+  return resolvedAdapterWire(adapterName) === "openai-responses";
+}
 
 
 export function encryptedFunctionOutputParts(output: unknown): boolean {
@@ -44,6 +69,43 @@ export function outboundResponsesInput(bodyText: string | undefined): unknown[] 
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The next published rung after an upstream reasoning-effort refusal, or undefined when no replay
+ * applies. A direct request repairs once. A combo candidate may walk the finite ladder one refused
+ * rung at a time: each refusal is learned, so a rung is never offered twice, and the request send
+ * budget bounds the walk (#8173). The caller sets `guard.attempted` when it actually replays.
+ */
+export async function refusedReasoningEffortDowngrade(
+  response: Response,
+  signal: AbortSignal,
+  guard: { attempted: boolean },
+  comboAttempt: boolean | undefined,
+  plan: Omit<Parameters<typeof planReasoningEffortDowngrade>[0], "rejectionText">,
+): Promise<ReturnType<typeof planReasoningEffortDowngrade>> {
+  if (guard.attempted && !comboAttempt) return undefined;
+  const rejectionText = await reasoningEffortRejectionText(response, false, signal);
+  return rejectionText === undefined
+    ? undefined
+    : planReasoningEffortDowngrade({ ...plan, rejectionText });
+}
+
+/**
+ * The passthrough rebuild serializes `_rawBody`, so a downgraded rung has to be written there as
+ * well or the replay resends the refused effort.
+ *
+ * Only shapes that already carry the control are rewritten. An absent `reasoning`, or one the
+ * caller sent as a string or `null`, is left exactly as it was: inventing `{ effort }` here would
+ * add a reasoning control to a body that never asked for one, and overriding a string would
+ * replace whatever that wire meant by it. `reasoning_effort` is kept in step only when present.
+ */
+export function withRawBodyReasoningEffort(rawBody: unknown, effort: string): unknown {
+  if (!isPlainObject(rawBody)) return rawBody;
+  const next: Record<string, unknown> = { ...rawBody };
+  if (isPlainObject(rawBody.reasoning)) next.reasoning = { ...rawBody.reasoning, effort };
+  if ("reasoning_effort" in rawBody) next.reasoning_effort = effort;
+  return next;
 }
 
 
@@ -88,6 +150,7 @@ export function isEncryptedFunctionOutputRejection(bodyText: string): boolean {
   try {
     const payload = JSON.parse(bodyText) as unknown;
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+    if (upstreamErrorMessageFromPayload(payload) === ENCRYPTED_FUNCTION_OUTPUT_REJECTION) return true;
     const record = payload as { detail?: unknown; message?: unknown; error?: unknown };
     if (record.detail === ENCRYPTED_FUNCTION_OUTPUT_REJECTION) return true;
     if (record.message === ENCRYPTED_FUNCTION_OUTPUT_REJECTION) return true;
@@ -115,6 +178,88 @@ export function isReasoningBlobCallerMismatchMessage(message: string): boolean {
 }
 
 
+/**
+ * Longest embedded payload this will parse. The wrapper is a short error envelope; anything
+ * larger is not the shape being matched, and refusing to walk it keeps an upstream-controlled
+ * string from deciding how much work the classifier does.
+ */
+const LITELLM_EMBEDDED_PAYLOAD_LIMIT = 16_384;
+const LITELLM_WRAPPER_PREFIX = "litellm.BadRequestError:";
+const LITELLM_WRAPPER_MARKER = "OpenAIException - ";
+
+/**
+ * The JSON an OpenAI-compatible gateway embeds in its own error message, or undefined.
+ *
+ * Brace-aware rather than a regex because the embedded object legitimately contains braces and
+ * escaped quotes inside its message, and the gateway appends its own prose after the closing
+ * brace. Counting depth outside string literals is the only way to find the real end.
+ */
+function liteLlmEmbeddedErrorPayload(message: string): unknown {
+  if (!message.startsWith(LITELLM_WRAPPER_PREFIX)) return undefined;
+  const markerIndex = message.indexOf(LITELLM_WRAPPER_MARKER);
+  if (markerIndex < 0) return undefined;
+  const start = message.indexOf("{", markerIndex + LITELLM_WRAPPER_MARKER.length);
+  if (start < 0) return undefined;
+  const end = Math.min(message.length, start + LITELLM_EMBEDDED_PAYLOAD_LIMIT);
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = start; index < end; index += 1) {
+    const character = message[index]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (character === "\\") escaped = true;
+      else if (character === '"') inString = false;
+      continue;
+    }
+    if (character === '"') { inString = true; continue; }
+    if (character === "{") depth += 1;
+    else if (character === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        try { return JSON.parse(message.slice(start, index + 1)) as unknown; } catch { return undefined; }
+      }
+    }
+  }
+  return undefined;
+}
+
+
+/** True for an error message that is a gateway envelope rather than an upstream's own wording. */
+function isLiteLlmEnvelopeMessage(message: string): boolean {
+  return message.startsWith(LITELLM_WRAPPER_PREFIX) && message.includes(LITELLM_WRAPPER_MARKER);
+}
+
+
+/**
+ * An OpenAI-compatible gateway relaying the one authoritative ciphertext rejection inside its
+ * own error string.
+ *
+ * Deliberately narrower than {@link isSelfIdentifiedOpaqueBlobRejection}. The embedded payload is
+ * matched against exactly one identity -- `invalid_request_error` carrying
+ * `invalid_encrypted_content` -- and the generic classifier is NOT re-run against it. Re-running
+ * it would let every other opaque identity arrive through the wrapper as well: the code-less
+ * unverifiable-ciphertext wording, the #4469 caller mismatch, and the two xAI decoder strings.
+ * Each of those was admitted on evidence from a specific upstream about how that upstream words
+ * its own rejection, and a gateway in between is not that evidence. Only the coded identity is
+ * unambiguous enough to survive relaying.
+ */
+export function isLiteLlmWrappedCiphertextRejection(payload: unknown): boolean {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+  const outer = (payload as { error?: unknown }).error;
+  if (!outer || typeof outer !== "object" || Array.isArray(outer)) return false;
+  const message = (outer as { message?: unknown }).message;
+  if (typeof message !== "string") return false;
+  const embedded = liteLlmEmbeddedErrorPayload(message);
+  if (!embedded || typeof embedded !== "object" || Array.isArray(embedded)) return false;
+  const inner = (embedded as { error?: unknown }).error;
+  if (!inner || typeof inner !== "object" || Array.isArray(inner)) return false;
+  const { type, code } = inner as { type?: unknown; code?: unknown };
+  return type === "invalid_request_error" && code === "invalid_encrypted_content";
+}
+
+
 export function isSelfIdentifiedOpaqueBlobRejection(bodyText: string): boolean {
   if (isEncryptedFunctionOutputRejection(bodyText)) return true;
   try {
@@ -131,6 +276,14 @@ export function isSelfIdentifiedOpaqueBlobRejection(bodyText: string): boolean {
 
     if (record.error && typeof record.error === "object" && !Array.isArray(record.error)) {
       const error = record.error as { type?: unknown; code?: unknown; message?: unknown };
+      // A gateway envelope is decided ONLY by its embedded payload, before any wording check
+      // below runs. Those checks match anchored phrases anywhere in the message, and a gateway
+      // quotes the upstream's message inside its own -- so without this the relayed text would
+      // satisfy the caller-mismatch identity and gain a resend the strict wrapper check exists to
+      // withhold. Returning here rather than falling through is the point.
+      if (typeof error.message === "string" && isLiteLlmEnvelopeMessage(error.message)) {
+        return isLiteLlmWrappedCiphertextRejection(payload);
+      }
       if (error.type === "invalid_request_error") {
         if (error.code === "invalid_encrypted_content") return true;
         if (
@@ -150,8 +303,15 @@ export function isSelfIdentifiedOpaqueBlobRejection(bodyText: string): boolean {
       }
     }
 
-    // The flat stream-error envelope carries type/message at the top level rather than under
-    // an error object; the same anchored identity applies there.
+    // Flat SSE error events carry their code/message beside type:error, without a nested
+    // error object. Match only the same dedicated code or exact verification identity.
+    if ((record.error === undefined || record.error === null)
+      && (record.type === "error" || record.type === "invalid_request_error")
+      && (record.code === "invalid_encrypted_content" || ((record.code === null || record.code === undefined)
+        && typeof record.message === "string" && record.message.startsWith("The encrypted content ")
+        && record.message.endsWith(" could not be verified. Reason: Encrypted content could not be decrypted or parsed.")))) return true;
+
+    // The caller-mismatch identity also arrives as a flat typed error.
     if (
       record.type === "invalid_request_error"
       && typeof record.message === "string"
@@ -168,7 +328,40 @@ export function isSelfIdentifiedOpaqueBlobRejection(bodyText: string): boolean {
 
 
 /**
- * Whether an upstream Responses 4xx authoritatively rejected opaque replay state.
+ * Opaque state can be refused inside a 200 stream rather than as an HTTP 4xx. The passthrough
+ * inspects its bounded zero-output prelude even when a restored thread has no serving record;
+ * successful native ciphertext remains unchanged and blobless turns do not gain inspection.
+ */
+export function retainedReasoningStreamCandidate(parsed: OcxParsedRequest, outboundBody: string | undefined): boolean {
+  // A restored thread has no process-local serving record. Inspect its actual outbound
+  // opaque state too; only an explicit zero-output rejection can authorize the rebuild.
+  return parsed._stripReasoningEncryptedContent !== true
+    && outboundResponsesBodyCarriesOpaqueBlob(outboundBody);
+}
+
+/**
+ * Whether a stream-prelude payload is a self-identified refusal of retained ciphertext. A match marks
+ * the projected failure as the 4xx it is, so the shared single-shot trigger accepts it.
+ */
+export function retainedReasoningStreamRejection(
+  payload: unknown,
+  parsed: OcxParsedRequest,
+  outboundBody: string | undefined,
+  preflightLog: RequestLogContext,
+): boolean {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+  if (!retainedReasoningStreamCandidate(parsed, outboundBody)) return false;
+  const { type, response } = payload as { type?: unknown; response?: { error?: unknown } };
+  if (type !== "error" && type !== "response.failed") return false;
+  const envelope = type === "error" ? payload : { error: response?.error };
+  if (!isSelfIdentifiedOpaqueBlobRejection(JSON.stringify(envelope))) return false;
+  preflightLog.terminalHttpStatus = 400;
+  return true;
+}
+
+
+/**
+ * Whether an upstream Responses 4xx or explicitly identified 502 rejected opaque replay state.
  *
  * The outbound-body check is intentional: the inbound transcript may contain a proxy envelope or
  * compaction blob that the adapter already lowered, in which case a replay would be byte-identical.
@@ -187,11 +380,13 @@ export function shouldAttemptOpaqueBlobRecovery(args: {
   const acceptedStatus = (args.status >= 400 && args.status < 500)
     || (
       args.status === 502
-      && outboundResponsesBodyCarriesEncryptedFunctionOutput(args.outboundBody)
-      && isEncryptedFunctionOutputRejection(args.errorBody)
+      // Gateways can project a reasoning-only rejection as 502. The existing strict
+      // identity classifier below still excludes generic gateway/transport failures.
+      && (!isEncryptedFunctionOutputRejection(args.errorBody)
+        || outboundResponsesBodyCarriesEncryptedFunctionOutput(args.outboundBody))
     );
   return acceptedStatus
-    && args.adapterName === "openai-responses"
+    && adapterSpeaksResponsesWire(args.adapterName)
     && !args.alreadyAttempted
     && outboundResponsesBodyCarriesOpaqueBlob(args.outboundBody)
     && isSelfIdentifiedOpaqueBlobRejection(args.errorBody);
@@ -202,24 +397,52 @@ export function shouldAttemptOpaqueBlobRecovery(args: {
  * Peek the upstream error body for the reasoning-effort downgrade. Only 400/403 are considered
  * and the body must be complete and display-safe, the same contract the other rejection peeks
  * use. The match is deliberately narrow: the upstream has to name reasoning effort, so an
- * unrelated 400 never triggers a replay.
+ * unrelated 400 never triggers a replay. A non-replayable answer, such as one to a spent operator
+ * replacement, is never read: the first send may already have run the turn.
  */
 export async function reasoningEffortRejectionText(
   response: Response,
   alreadyAttempted: boolean,
   signal: AbortSignal,
 ): Promise<string | undefined> {
-  if (alreadyAttempted) return undefined;
+  if (alreadyAttempted || isNonReplayableResponse(response)) return undefined;
   if (response.status !== 400 && response.status !== 403) return undefined;
   try {
     const body = await readBoundedResponseBody(response.clone(), { signal });
-    if (!body.displaySafe || body.truncated) return undefined;
+    if (!body.displaySafe || body.truncated || isHardPolicyOrOriginRefusal(body.text) || hasConflictingReasoningEffortCode(body.text)) return undefined;
     return isReasoningEffortRejection(body.text) ? body.text : undefined;
   } catch {
     return undefined;
   }
 }
 
+
+/**
+ * Whether an Anthropic response refused the fast lane of a request that actually sent it.
+ *
+ * "Actually sent" is read from the adapter's own tier record for that exact request, never from
+ * the route: a request built without `speed` can be refused for other reasons and must not be
+ * downgraded. The body is read from a clone, so a refusal that is not recovered (or whose resend
+ * is not admitted) still reaches the caller intact.
+ */
+export async function anthropicFastRefused(
+  response: Response,
+  sentRequest: AdapterRequest | undefined,
+  adapterName: string,
+  alreadyAttempted: boolean,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (alreadyAttempted || adapterName !== "anthropic") return false;
+  if (response.status !== 400 && response.status !== 429) return false;
+  const outcome = sentRequest?.tierLog?.outcome;
+  if (outcome?.wireKind !== "anthropic-speed" || typeof outcome.wireValue !== "string") return false;
+  try {
+    const body = await readBoundedResponseBody(response.clone(), { signal });
+    return isAnthropicFastRefusal(response.status, response.headers, body.truncated ? undefined : body.text);
+  } catch {
+    return isAnthropicFastRefusal(response.status, response.headers, undefined);
+  }
+}
 
 export async function opaqueBlobRejectionBodyForRecovery(
   response: Response,
@@ -232,7 +455,7 @@ export async function opaqueBlobRejectionBodyForRecovery(
     isNonReplayableResponse(response)
     || response.status < 400
     || (response.status >= 500 && response.status !== 502)
-    || adapterName !== "openai-responses"
+    || !adapterSpeaksResponsesWire(adapterName)
     || alreadyAttempted
     || !outboundResponsesBodyCarriesOpaqueBlob(outboundBody)
   ) return undefined;
@@ -274,6 +497,11 @@ export async function consoleGoUploadRejectionBody(
 
 export function prepareOpaqueBlobRecovery(parsed: OcxParsedRequest): void {
   parsed._stripReasoningEncryptedContent = true;
+  delete parsed._nativeReasoningRetainedAcrossRoute;
+  parsed._stripNativeCompactionEncryptedContent = true;
+  // The destination rejected state another serving identity minted. A reasoning item's id names
+  // an item in that identity's store, so it goes with the blob.
+  parsed._dropForeignReasoningItemIds = true;
   const rawBody = parsed._rawBody;
   if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) return;
   const input = (rawBody as { input?: unknown }).input;
@@ -315,6 +543,7 @@ export function prepareOpaqueBlobRecovery(parsed: OcxParsedRequest): void {
 
 
 export function resetStreamedOpaqueBlobLogContext(logCtx: RequestLogContext): void {
+  takeLocalFailureState(logCtx);
   delete logCtx.upstreamError;
   delete logCtx.terminalHttpStatus;
   delete logCtx.terminalErrorCode;
@@ -325,13 +554,13 @@ export function resetStreamedOpaqueBlobLogContext(logCtx: RequestLogContext): vo
 export type OpaqueBlobRecoveryGuard = { attempted: boolean };
 
 
-export type OpaqueBlobRecoveryResult =
+export type OpaqueBlobRecoveryResult<Failure = Response> =
   | { kind: "skipped" }
   | { kind: "recovered"; response: Response }
-  | { kind: "failed"; response: Response };
+  | { kind: "failed"; response: Failure };
 
 
-export async function attemptOpaqueBlobRecovery(
+export async function attemptOpaqueBlobRecovery<Failure = Response>(
   args: {
     response: Response;
     outboundBody?: string;
@@ -339,9 +568,10 @@ export async function attemptOpaqueBlobRecovery(
     parsed: OcxParsedRequest;
     guard: OpaqueBlobRecoveryGuard;
     signal: AbortSignal;
+    preserveResponse?: boolean;
   },
-  rebuild: (kind: AttemptRecoveryKind) => Promise<Response | { failed: Response }>,
-): Promise<OpaqueBlobRecoveryResult> {
+  rebuild: (kind: AttemptRecoveryKind, preceding?: Response) => Promise<Response | { failed: Failure }>,
+): Promise<OpaqueBlobRecoveryResult<Failure>> {
   const errorBody = await opaqueBlobRejectionBodyForRecovery(
     args.response,
     args.outboundBody,
@@ -363,14 +593,23 @@ export async function attemptOpaqueBlobRecovery(
   const rejectedScope = args.parsed._reasoningReplayScope
     ? {
         clientThreadId: args.parsed._reasoningReplayScope.clientThreadId,
+        clientPrincipalId: args.parsed._reasoningReplayScope.clientPrincipalId,
         ...(args.parsed._reasoningReplayScope.current
           ? { current: { ...args.parsed._reasoningReplayScope.current } }
           : {}),
       }
     : undefined;
   prepareOpaqueBlobRecovery(args.parsed);
-  try { void args.response.body?.cancel().catch(() => {}); } catch { /* already consumed/closed */ }
-  const result = await rebuild("opaque-blob-rejection");
+  if (!args.preserveResponse) {
+    try { void args.response.body?.cancel().catch(() => {}); } catch { /* already consumed/closed */ }
+  }
+  const preceding = args.preserveResponse ? await retainPacedRetryResponse(args.response, args.signal) : undefined;
+  const result = await rebuild("opaque-blob-rejection", preceding);
+  if (result === args.response) return { kind: "skipped" };
+  if (result === preceding) return { kind: "recovered", response: result };
+  if (args.preserveResponse) {
+    try { void args.response.body?.cancel().catch(() => {}); } catch { /* already consumed/closed */ }
+  }
   if (!("failed" in result) && result.ok) {
     rememberReasoningReplayOpaqueBlobRejection(rejectedScope);
   }

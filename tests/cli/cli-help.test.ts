@@ -62,21 +62,21 @@ describe("CLI subcommand help", () => {
     expectSpawnFinished(result, "ocx help start");
     expect(result.status).toBe(0);
     expect(result.stderr).toBe("");
-    expect(result.stdout).toContain("Usage: ocx start [--port <port>]");
+    expect(result.stdout).toContain("Usage: ocx start [--port <port>] [--socks5 [host:port] | --socks5-off]");
     expect(result.stdout).toContain("Start the proxy server and sync models to Codex.");
   });
 
-  test("top-level help counts every export client and export help names them", () => {
-    const topLevel = runCli([]);
-    expectSpawnFinished(topLevel, "ocx help");
-    expect(topLevel.status).toBe(0);
+  test("full help counts every export client and export help names them", () => {
+    const full = runCli(["help", "--all"]);
+    expectSpawnFinished(full, "ocx help --all");
+    expect(full.status).toBe(0);
     // Derived, not frozen: a hard-coded literal here agreed with a stale
     // literal in help.ts, so the pair stayed self-consistent and wrong
     // while the registry grew. help.ts keeps its literal on purpose —
     // importing the export registry there would load node:os/node:path
     // machinery on the `ocx --help` path — so this assertion is what
     // holds the two in lockstep.
-    expect(topLevel.stdout).toContain(`(${EXPORT_CLIENT_IDS.length} clients)`);
+    expect(full.stdout).toContain(`(${EXPORT_CLIENT_IDS.length} clients)`);
 
     const exportHelp = runCli(["help", "export"]);
     expectSpawnFinished(exportHelp, "ocx help export");
@@ -134,7 +134,7 @@ describe("CLI subcommand help", () => {
     expectSpawnFinished(result, "ocx help gui");
     expect(result.status).toBe(0);
     expect(result.stderr).toBe("");
-    expect(result.stdout).toContain("Usage: ocx gui [pair --origin <browser-origin> [--json]]");
+    expect(result.stdout).toContain("Usage: ocx gui [pair [--desktop] --origin <browser-origin> [--json]]");
     expect(result.stdout).toContain("single-use");
     expect(result.stdout).toContain("must not be persisted");
   });
@@ -158,7 +158,9 @@ describe("CLI subcommand help", () => {
     expectSpawnFinished(result, "ocx foobar --help");
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("Unknown command: foobar");
-    expect(result.stdout).toContain("opencodex (ocx)");
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("ocx help --all");
+    expect(result.stderr.trim().split("\n").length).toBeLessThan(10);
   });
 
   test("status prints diagnostics without starting the proxy", () => {
@@ -346,8 +348,8 @@ describe("CLI subcommand help", () => {
   });
 
   test("recover-history repairs one explicitly selected ocx1-compacted thread", () => {
-    const codexHome = mkdtempSync(join(tmpdir(), "ocx-recover-compaction-"));
-    const opencodexHome = mkdtempSync(join(tmpdir(), "ocx-recover-compaction-state-"));
+    const codexHome = mkdtempSync(join(tmpdir(), "ocx-rc-"));
+    const opencodexHome = mkdtempSync(join(tmpdir(), "ocx-rc-state-"));
     try {
       writeFileSync(join(codexHome, "config.toml"), 'model = "gpt-5"\n', "utf8");
       const threadId = "01a018e6-242f-7801-81b8-ffc0a5c6d589";
@@ -373,7 +375,7 @@ describe("CLI subcommand help", () => {
       );
 
       expectSpawnFinished(result, "ocx recover-history --ocx-compaction");
-      expect(result.status).toBe(0);
+      expect(result.status, result.stderr).toBe(0);
       expect(result.stdout).toContain("Recovered 1 ocx1 compaction item(s)");
       expect(readFileSync(rollout, "utf8")).toContain("portable summary");
       expect(readFileSync(rollout, "utf8")).not.toContain("ocx1:");
@@ -390,8 +392,8 @@ describe("CLI subcommand help", () => {
   test("start rejects unknown and partially numeric port arguments", () => {
     const cases = [
       { args: ["start", "--port", "123abc"], expected: "Invalid port number" },
-      { args: ["start", "--bad"], expected: "Usage: ocx start [--port <port>]" },
-      { args: ["start", "--port", "1234", "--extra"], expected: "Usage: ocx start [--port <port>]" },
+      { args: ["start", "--bad"], expected: "Usage: ocx start [--port <port>] [--socks5 [host:port] | --socks5-off]" },
+      { args: ["start", "--port", "1234", "--extra"], expected: "Usage: ocx start [--port <port>] [--socks5 [host:port] | --socks5-off]" },
     ];
 
     for (const testCase of cases) {
@@ -408,12 +410,12 @@ describe("CLI subcommand help", () => {
     expectSpawnFinished(result, "ocx start --port 123abc --help");
     expect(result.status).toBe(0);
     expect(result.stderr).toBe("");
-    expect(result.stdout).toContain("Usage: ocx start [--port <port>]");
+    expect(result.stdout).toContain("Usage: ocx start [--port <port>] [--socks5 [host:port] | --socks5-off]");
   });
 
   test("invalid service and codex-shim usage include remove alias", () => {
     const cases = [
-      { args: ["service", "nope"], expected: "Usage: ocx service [install|repair|restart|start|stop|status|uninstall|remove]" },
+      { args: ["service", "nope"], expected: "Usage: ocx service [install|repair|restart|start|stop|status|uninstall|remove|claim]" },
       { args: ["codex-shim", "nope"], expected: "Usage: ocx codex-shim <install|status|uninstall|remove>" },
     ];
 

@@ -41,7 +41,7 @@ import {
   fastPolicyForModel,
   serviceTierSupportFromPolicy,
 } from "../../providers/service-tier";
-import type { FastPolicyAuthority } from "../../providers/fastwire";
+import { decideTier, resolveFastPolicy, tierValueAfterDecision, type FastPolicyAuthority } from "../../providers/fastwire";
 import { effectiveGoogleMode, getProviderRegistryEntry, providerMatchesRegistryTransport, registryEntryForProviderDestination } from "../../providers/registry";
 import { parseAntigravityAvailableModels, registerAntigravityDiscoveredWireModels } from "../../providers/antigravity-models";
 import { applyProviderContextCap, providerContextCap, resolveUnknownRoutedContextWindow } from "../../providers/context-cap";
@@ -100,7 +100,50 @@ import type {
   CatalogSourceEvidence,
   CatalogTrustedOpenAiApiPolicySnapshot,
 } from "../convergence-types";
-import { applyProviderConfigHints, configuredAutoCompactTokenLimit, positiveSafeInteger } from "./model-hints";
+import { applyProviderConfigHints, configuredAutoCompactTokenLimit, positiveSafeInteger, withVisionSidecarInput } from "./model-hints";
+import type { RouteResult } from "../../router";
+import { resolveConcreteRoute } from "./concrete-route";
+import { UPSTREAM_NATIVE_ENTRIES } from "./metadata";
+import { NATIVE_ULTRAFAST_MODELS } from "./native-ultrafast";
+import { supportsConfiguredUltraFast } from "./configured-tiers";
+
+interface ComboMemberSpeed {
+  readonly supportsServiceTier: boolean;
+  readonly supportsUltraFastTier: boolean;
+  readonly changedProvider?: true;
+}
+
+/** Resolve speed against the concrete dispatch destination, including aliases and redirects. */
+export function comboMemberSpeed(
+  target: { provider: string; model: string },
+  config: OcxConfig,
+  authorities: ReadonlyMap<string, FastPolicyAuthority>,
+  nativeUltraFastEnabled: boolean,
+): ComboMemberSpeed {
+  const unsupported = { supportsServiceTier: false, supportsUltraFastTier: false };
+  let route: RouteResult;
+  try {
+    route = resolveConcreteRoute(config, targetKey(target));
+  } catch {
+    return unsupported;
+  }
+  const authority = authorities.get(route.providerName);
+  if (!authority) return unsupported;
+  const policy = resolveFastPolicy(authority, route.modelId);
+  if (policy.eligibility !== "eligible") return unsupported;
+  const changedProvider = route.credentialDomainRewrite;
+
+  const native = route.providerName === OPENAI_CODEX_PROVIDER_ID && isCanonicalOpenAiForwardProvider(route.provider);
+  if (!native) {
+    return { supportsServiceTier: true, supportsUltraFastTier: supportsConfiguredUltraFast(policy), changedProvider };
+  }
+  const fast = UPSTREAM_NATIVE_ENTRIES.get(route.modelId)?.additional_speed_tiers;
+  const supportsServiceTier = Array.isArray(fast) && fast.includes("fast");
+  const supportsUltraFastTier = nativeUltraFastEnabled && NATIVE_ULTRAFAST_MODELS.has(route.modelId)
+    && policy.fastWire?.kind === "service-tier"
+    && tierValueAfterDecision(decideTier(policy, undefined, "ultrafast"), "ultrafast") === "ultrafast";
+  return { supportsServiceTier, supportsUltraFastTier, changedProvider };
+}
 
 /** Model ids each provider must retain for combo catalog derivation (OCX-111). */
 export function configuredComboTargetModelsByProvider(
@@ -218,6 +261,8 @@ export function resolveComboCatalogMember(
   contextCap?: number,
   callerFallback?: ComboCatalogMemberFallback,
   metadataModelIdCaseFold?: boolean,
+  metadataConfigDir?: string,
+  visionSidecarEnabled = true,
 ): CatalogModel | undefined {
   const existing = memberByKey.get(targetKey(target));
   const prov = providers.get(target.provider);
@@ -225,6 +270,16 @@ export function resolveComboCatalogMember(
   // Disabled providers never contribute members — even a complete discovery row
   // is unusable for catalog derivation while the provider is off.
   if (prov?.disabled === true) return undefined;
+
+  /** Preserve custom modality overrides while filling missing provider metadata. */
+  const withProviderHints = (model: CatalogModel): CatalogModel => {
+    const hinted = prov
+      ? applyProviderConfigHints(target.provider, prov, model, contextCap, metadataModelIdCaseFold, undefined, metadataConfigDir, visionSidecarEnabled)
+      : model;
+    return model.catalogKind === CODEX_CUSTOM_MODEL_CATALOG_KIND && model.inputModalities !== undefined
+      ? withVisionSidecarInput({ ...hinted, inputModalities: [...model.inputModalities] }, prov, visionSidecarEnabled)
+      : hinted;
+  };
 
   const withFallbackMetadata = (member: CatalogModel): CatalogModel => {
     const contextWindow = typeof member.contextWindow === "number" && member.contextWindow > 0
@@ -275,7 +330,7 @@ export function resolveComboCatalogMember(
     // supplies a vision sidecar. Apply the same provider hints used for thin
     // rows before deriving a combo from this complete row.
     const hinted = prov && isModelVisionSidecarConsumer(prov, existing.id)
-      ? applyProviderConfigHints(target.provider, prov, existing, contextCap, metadataModelIdCaseFold)
+      ? withProviderHints(existing)
       : existing;
     const capped = applyProviderContextCap(hinted.contextWindow, contextCap);
     if (capped === undefined || capped === existing.contextWindow) {
@@ -297,9 +352,7 @@ export function resolveComboCatalogMember(
     id: target.model,
     provider: target.provider,
   };
-  const hinted = prov
-    ? applyProviderConfigHints(target.provider, prov, base, contextCap, metadataModelIdCaseFold)
-    : base;
+  const hinted = withProviderHints(base);
   const hintedContext = typeof hinted.contextWindow === "number" && hinted.contextWindow > 0
     ? hinted.contextWindow
     : undefined;

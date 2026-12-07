@@ -34,6 +34,7 @@ const WIRE_MODELS: Record<AdapterWire, string> = {
   kiro: "claude-sonnet-4.5",
   "openai-responses": "deepseek-v4-flash",
   cursor: "cursor/auto",
+  zed: "auto",
   codebuddy: "glm-5.3",
 };
 
@@ -47,18 +48,21 @@ function providerFixture(adapterId: string, wire: AdapterWire): OcxProviderConfi
     kiro: "https://runtime.us-east-1.kiro.dev",
     "openai-responses": "https://api.deepseek.com",
     cursor: "https://api2.cursor.sh",
+    zed: "https://cloud.zed.dev",
     codebuddy: "https://www.codebuddy.ai",
   };
   // Semantic wrappers with provider-specific URL shapes must override the wire-family default here.
-  const baseUrl = adapterId === "mimo-free"
+  const baseUrl = adapterId === "workbuddy-ai" ? "https://www.workbuddy.ai/v2" : adapterId === "mimo-free"
     ? "https://api.xiaomimimo.com/api/free-ai/openai/chat"
     : adapterId === "azure" || adapterId === "azure-openai"
       ? "https://example.openai.azure.com/openai/v1"
-      : baseUrls[wire];
+      : adapterId === "dsh-account"
+        ? "https://api.deepseek.com/anthropic"
+        : baseUrls[wire];
   return {
     adapter: adapterId,
     baseUrl,
-    authMode: wire === "anthropic" || wire === "command-code" ? "oauth" : "key",
+    authMode: wire === "anthropic" || wire === "command-code" || wire === "zed" ? "oauth" : "key",
     apiKey: wire === "kiro" ? "ksk_test" : "test-key",
     defaultMaxOutputTokens: 64_000,
     googleMode: "ai-studio",
@@ -67,6 +71,7 @@ function providerFixture(adapterId: string, wire: AdapterWire): OcxProviderConfi
 }
 
 function prepareForWire(parsed: OcxParsedRequest, wire: AdapterWire): OcxParsedRequest {
+  parsed._workbuddyAuthContext = { uid: "fixture-user", domain: "international" };
   if (wire !== "kiro") return parsed;
   return { ...parsed, _kiroAuthContext: { apiRegion: "us-east-1" } };
 }
@@ -408,6 +413,13 @@ async function restoredStreamInput(adapterId: string, wire: AdapterWire): Promis
 describe("registry-derived routed tool conformance", () => {
   test("provider and model-wire configuration ids are registry members", () => {
     for (const provider of PROVIDER_REGISTRY) {
+      if (provider.credentialOnly) {
+        expect(getAdapterDefinition(provider.adapter), provider.id).toBeUndefined();
+        expect(provider.liveModels, provider.id).toBe(false);
+        expect(provider.models, provider.id).toBeUndefined();
+        expect(provider.defaultModel, provider.id).toBeUndefined();
+        continue;
+      }
       expect(getAdapterDefinition(provider.adapter), provider.id).toBeDefined();
       for (const value of Object.values(provider.modelWireDefaults ?? {})) {
         const adapterId = typeof value === "string" ? value : value.wire;
@@ -419,12 +431,24 @@ describe("registry-derived routed tool conformance", () => {
     }
   });
 
-  const TOOL_LESS_ADAPTERS = new Set(["codebuddy", "qoder"]);
+  // Zed is not tool-less: it forwards client tools through the Anthropic, Google, Responses and
+  // Chat builders, which this suite covers under their own ids. It is skipped because its
+  // envelope needs a live account catalog, so read its entry as "not covered here".
+  // step-cli joins its CLI-backed siblings: the StepCode adapter is runTurn-only over the CLI's own
+  // length-prefixed `step-agent-sdk` transport, so buildRequest returns a placeholder and the client's
+  // tools travel as inline-schema `sdkTools` over stdio rather than through an outbound body. Its tool
+  // surface is covered where it actually lives — tests/adapters/step-cli-tool-bridge.test.ts exercises
+  // the shared catalog builder's namespacing, tool_choice: none and required-choice behaviour through
+  // the SDK projection, and step-cli-provider.test.ts pins the refusals — so read this entry as "not
+  // covered by this suite", not as unchecked.
+  const TOOL_LESS_ADAPTERS = new Set(["codebuddy", "qoder", "claude-cli", "step-cli", "zed"]);
   // The Devin adapter is runTurn-only: it streams Connect-RPC from runTurn, so
   // buildRequest returns a placeholder and tools never travel the wire path.
   // Both Devin provider rows share it and differ only in where the credential
   // came from.
-  const RUN_TURN_ONLY_WIRES = new Set(["devin"]);
+  // The Antigravity ACP adapter is runTurn-only too: caller tools are relayed through the capture-only
+  // MCP helper rather than buildRequest, and tests/adapters/agy-acp-*.test.ts cover what it sends.
+  const RUN_TURN_ONLY_WIRES = new Set(["devin", "agy-acp"]);
 
   test("every registered adapter keeps the nested apply_patch helper in its final request", async () => {
     for (const [adapterId] of adapterDefinitions()) {

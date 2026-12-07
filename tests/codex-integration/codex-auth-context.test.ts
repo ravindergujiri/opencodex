@@ -1,3 +1,5 @@
+import { registerStoredDirectIdentityTests } from "../helpers/stored-direct-identity";
+import { bindStoredCodexPoolRoutingForTests } from "../helpers/codex-pool-routing";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,6 +25,7 @@ import {
   isCodexAuthContextUsable,
   codexPoolAffinityKey,
   resolveCodexAuthContext,
+  releaseCodexAuthContextProbeLease,
   shouldMarkAccountNeedsReauthForCodexAuthFailure,
   stripCodexRuntimeProviderFields,
 } from "../../src/codex/auth-context";
@@ -44,13 +47,18 @@ import {
   setMainAccountPlan,
 } from "../../src/codex/main-account";
 import {
+  clearMainAccountInfoCache,
+  observeMainQuotaCredential,
+  observeMainQuotaIdentity,
+} from "../../src/codex/main-account-cache";
+import {
   clearAccountNeedsReauth,
   clearAccountQuota,
-  handleCodexAuthAPI,
   isAccountNeedsReauth,
   markAccountNeedsReauth,
   setAccountQuotaFromParsed,
 } from "../../src/codex/auth-api";
+import { handleCodexAuthAPI } from "../../src/codex/auth-api/routes";
 import { __resetGuardianState, guardianSweep } from "../../src/oauth/token-guardian";
 import {
   CODEX_THREAD_AFFINITY_IDLE_TTL_MS,
@@ -62,7 +70,7 @@ import {
   resetCodexRoutingForManualSelection,
 } from "../../src/codex/routing";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
-import { setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
+import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
 import {
   blockNativeMainStartupForUnownedServiceHome,
   completeNativeMainRecovery,
@@ -79,20 +87,23 @@ import { recordContextSessionOwner, clearContextSessionOwnersForTests } from "..
 import { handleContextHistory } from "../../src/server/context-history";
 import { resetContextRelayActivationForTests } from "../../src/codex/context-compat";
 import { hasForwardableCodexBearer } from "../../src/server/auth-cors";
-import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { drainAndRemoveFixtureRoots } from "../helpers/fixture-teardown";
 
 let testDir: string;
 let previousOpencodexHome: string | undefined;
 let previousCodexHome: string | undefined;
 
 beforeEach(() => {
-  // This suite validates refresh admission and auth-context outcomes. Real icacls
-  // processes are covered elsewhere and can retain temp-dir handles long enough
-  // to obscure those assertions under Windows isolated-test load.
+  // This suite validates refresh admission and auth-context outcomes; real icacls is
+  // covered by tests/windows. Both runners are stubbed: the native-main claim lock is
+  // hardened through the ASYNC runner, and with only the sync one stubbed, real icacls
+  // still rewrote that lock's DACL under the home this teardown removes (#7515).
   setIcaclsRunnerForTests(() => ({ success: true, exitCode: 0, timedOut: false, stdout: "" }));
+  setAsyncIcaclsRunnerForTests(async () => ({ success: true, exitCode: 0, timedOut: false, stdout: "" }));
   testDir = mkdtempSync(join(tmpdir(), "ocx-auth-ctx-"));
   previousOpencodexHome = process.env.OPENCODEX_HOME;
   process.env.OPENCODEX_HOME = testDir;
+  bindStoredCodexPoolRoutingForTests();
   // Isolate the main-account credential source: testDir has no auth.json, so the main
   // account is deterministically absent (these cases test pool-only fail-closed behavior).
   previousCodexHome = process.env.CODEX_HOME;
@@ -106,21 +117,28 @@ beforeEach(() => {
   clearAccountNeedsReauth("pool-b");
 });
 
-afterEach(() => {
+afterEach(async () => {
   resetContextRelayActivationForTests();
-  setIcaclsRunnerForTests(null);
-  removeTreeWithRetry(testDir);
-  clearThreadAccountMap();
-  clearCodexUpstreamHealth();
-  clearAccountQuota();
-  setMainAccountPlan(null);
-  __resetGuardianState();
-  clearAccountNeedsReauth("pool-a");
-  clearAccountNeedsReauth("pool-b");
-  if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
-  else process.env.OPENCODEX_HOME = previousOpencodexHome;
-  if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
-  else process.env.CODEX_HOME = previousCodexHome;
+  // Settle producers, config flights and ACL work, and refuse a home whose native-main
+  // owner is still open, before removal; the stubs stay installed until removal ends.
+  await drainAndRemoveFixtureRoots({
+    roots: [{ path: testDir }],
+    restoreEnvironment: () => {
+      setIcaclsRunnerForTests(null);
+      setAsyncIcaclsRunnerForTests(null);
+      clearThreadAccountMap();
+      clearCodexUpstreamHealth();
+      clearAccountQuota();
+      setMainAccountPlan(null);
+      __resetGuardianState();
+      clearAccountNeedsReauth("pool-a");
+      clearAccountNeedsReauth("pool-b");
+      if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
+      else process.env.OPENCODEX_HOME = previousOpencodexHome;
+      if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previousCodexHome;
+    },
+  });
 });
 
 function config(): OcxConfig {
@@ -241,6 +259,28 @@ describe("Codex auth context", () => {
     expect(() => materializeCodexUpstreamAuth(new Headers(), ctx)).toThrow("validation is pending");
     expect(() => applyCodexAuthContextToProvider(cfg.providers.chatgpt!, ctx, "pool")).toThrow("validation is pending");
   });
+  test.each([
+    { enabled: true, global: 80, override: undefined, prime: true },
+    { enabled: false, global: 80, override: undefined, prime: false },
+    { enabled: true, global: 80, override: 0, prime: false },
+    { enabled: true, global: 0, override: 40, prime: true },
+  ])("priority failback primes known quota using the selected source threshold (%j)", async ({ enabled, global, override, prime }) => {
+    const cfg = config();
+    cfg.codexAccountPriorityFailback = enabled;
+    cfg.autoSwitchThreshold = global;
+    if (override !== undefined) cfg.codexAccountAutoSwitchThresholds = { "pool-a": override };
+    saveCodexAccountCredential("pool-a", {
+      accessToken: "pool_token", refreshToken: "pool_refresh",
+      expiresAt: Date.now() + 3_600_000, chatgptAccountId: "pool_acc",
+    });
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    const reasons: string[] = [];
+    await expect(resolveCodexAuthContext(new Headers(), cfg, "pool", {
+      primeCodexPoolQuotas: async (_config, reason) => { reasons.push(reason); },
+    })).resolves.toMatchObject({ kind: "pool", accountId: "pool-a" });
+    expect(reasons).toEqual(prime ? ["priority-failback"] : []);
+  });
+
   test("main-profile drain routes a non-main pool account without native reads or quota priming", async () => {
     saveCodexAccountCredential("pool-a", {
       accessToken: "pool_token",
@@ -471,23 +511,25 @@ describe("Codex auth context", () => {
       .rejects.toBeInstanceOf(CodexDirectAuthenticationError);
   });
 
-  test("direct account-gated routing checks the caller credential, not local account state", async () => {
+  test.each([true, false])("direct account-gated routing uses only the caller credential: %s", async entitled => {
     let callerChecks = 0;
     let localDiscoveries = 0;
     const headers = new Headers({ authorization: "Bearer caller", "chatgpt-account-id": "caller-account" });
-    await expect(resolveCodexAuthContext(headers, config(), "direct", {
+    const result = resolveCodexAuthContext(headers, config(), "direct", {
       modelId: "gpt-daybreak-blue-latest",
       isDirectCallerEntitledToCodexModel: async (received, modelId) => {
         callerChecks += 1;
         expect(received).toBe(headers);
         expect(modelId).toBe("gpt-daybreak-blue-latest");
-        return true;
+        return entitled;
       },
       resolveCodexModelEntitlements: async () => {
         localDiscoveries += 1;
         throw new Error("must not inspect local accounts");
       },
-    })).resolves.toEqual({ kind: "main", accountId: null });
+    });
+    if (entitled) await expect(result).resolves.toEqual({ kind: "main", accountId: null });
+    else await expect(result).rejects.toThrow("could not confirm access to this model for the selected Codex account");
     expect(callerChecks).toBe(1);
     expect(localDiscoveries).toBe(0);
   });
@@ -658,6 +700,32 @@ describe("Codex auth context", () => {
     });
   });
 
+  test("main-pool selection carries the same affinity decision as a stored-pool selection (#7799)", async () => {
+    const cfg = config();
+    cfg.activeCodexAccountId = MAIN_CODEX_ACCOUNT_ID;
+    writeFileSync(join(testDir, "auth.json"), JSON.stringify({
+      tokens: { access_token: "main-token", account_id: "main-account" },
+    }));
+    // Thread and session ids give the request a bindable conversation identity.
+    const headers = { "thread-id": "affinity-7799", "session-id": "affinity-7799" };
+    const resolve = () => resolveCodexAuthContext(new Headers(headers), cfg, "pool", {
+      isMainAccountTokenLive: () => true,
+      getMainAccountToken: () => ({ accessToken: "main-token", chatgptAccountId: "main-account" }),
+      primeCodexPoolQuotas: async () => {},
+    });
+
+    await expect(resolve()).resolves.toMatchObject({
+      kind: "main-pool",
+      accountId: MAIN_CODEX_ACCOUNT_ID,
+      affinityDecision: { move: "new_bind", reason: "healthy" },
+    });
+    await expect(resolve()).resolves.toMatchObject({
+      kind: "main-pool",
+      accountId: MAIN_CODEX_ACCOUNT_ID,
+      affinityDecision: { move: "reused", reason: "healthy" },
+    });
+  });
+
   test("account-gated routing distinguishes an unavailable grant from no grant", async () => {
     const cfg = config();
     saveCodexAccountCredential("pool-a", {
@@ -666,15 +734,15 @@ describe("Codex auth context", () => {
       expiresAt: Date.now() + 5 * 60_000,
       chatgptAccountId: "pool-account",
     });
-    const snapshot = (models: string[]): CodexModelEntitlementSnapshot => ({
+    const snapshot = (models: string[], confirmed: boolean): CodexModelEntitlementSnapshot => ({
       modelsByAccount: new Map([["pool-a", new Set(models)]]),
-      confirmedAccountIds: new Set(["pool-a"]),
+      confirmedAccountIds: new Set(confirmed ? ["pool-a"] : []),
       credentialIdentities: new Map(),
     });
-    const resolve = (models: string[]) => resolveCodexAuthContext(new Headers(), cfg, "pool", {
+    const resolve = (models: string[], confirmed = true) => resolveCodexAuthContext(new Headers(), cfg, "pool", {
       excludeAccountId: "pool-a",
       modelId: "gpt-daybreak-blue-latest",
-      resolveCodexModelEntitlements: async () => snapshot(models),
+      resolveCodexModelEntitlements: async () => snapshot(models, confirmed),
     });
 
     await expect(resolve(["gpt-daybreak-blue-latest"]))
@@ -687,8 +755,12 @@ describe("Codex auth context", () => {
       .rejects.toMatchObject({
         name: "CodexModelAvailabilityError",
         reason: "unsupported",
-        message: "No eligible Codex account supports this model",
+        message: "None of the checked Codex account model lists include this model.",
       } satisfies Partial<CodexModelAvailabilityError>);
+    await expect(resolve([], false)).rejects.toMatchObject({
+      reason: "unsupported",
+      message: "OpenCodex could not confirm access to this model for an eligible Codex account. Check the account model lists.",
+    });
 
     const mainExcludedSnapshot: CodexModelEntitlementSnapshot = {
       modelsByAccount: new Map(),
@@ -709,7 +781,7 @@ describe("Codex auth context", () => {
       },
     })).rejects.toMatchObject({
       reason: "temporarily_unavailable",
-      message: "Codex accounts that support this model are currently unavailable",
+      message: "No confirmed model grant is available under the current Codex account selection.",
     } satisfies Partial<CodexModelAvailabilityError>);
   });
 
@@ -779,7 +851,7 @@ describe("Codex auth context", () => {
     })).resolves.toMatchObject({ kind: "pool", accountId: "pool-b" });
   });
 
-  test("exact account-gated routing fails closed for an unentitled account", async () => {
+  test.each([true, false])("exact account-gated denial reflects roster confirmation: %s", async confirmed => {
     const cfg = config();
     saveCodexAccountCredential("pool-a", {
       accessToken: "pool-token",
@@ -789,7 +861,7 @@ describe("Codex auth context", () => {
     });
     const entitlementSnapshot: CodexModelEntitlementSnapshot = {
       modelsByAccount: new Map([["pool-a", new Set(["gpt-5.6-sol"])]]),
-      confirmedAccountIds: new Set(["pool-a"]),
+      confirmedAccountIds: new Set(confirmed ? ["pool-a"] : []),
       credentialIdentities: new Map(),
     };
 
@@ -799,9 +871,11 @@ describe("Codex auth context", () => {
       resolveCodexModelEntitlements: async () => entitlementSnapshot,
     })).rejects.toMatchObject({
       reason: "unsupported",
-      message: "Selected Codex account does not support this model",
+      message: confirmed ? "Selected Codex account does not support this model"
+        : "OpenCodex could not confirm access to this model for the selected Codex account. Check its model list.",
     } satisfies Partial<CodexModelAvailabilityError>);
   });
+
 
   test("ordinary native models do not pay the entitlement discovery path", async () => {
     saveCodexAccountCredential("pool-a", {
@@ -915,19 +989,19 @@ describe("Codex auth context", () => {
     const resolved = await resolveCodexAuthContext(headers, cfg, "pool");
     expect(resolved).toMatchObject({ kind: "pool", accountId: "pool-a" });
     if (resolved.kind !== "pool") throw new Error("expected pool context");
-    // The parent used to BE the key, so every child of one parent shared a single binding
-    // entry and none of them could hold one of their own. A child now keys as its own
-    // conversation; the parent qualifies placement, not identity.
+    // The parent used to BE the key (#4546 wp8); since #4780 the tree is the binding unit and
+    // the session is the cohort. What matters here is that the key stays opaque, derives from
+    // the session rather than any caller-supplied identifier, and is stable across turns.
     expect(resolved.affinityKey?.startsWith("app:")).toBe(true);
     expect(resolved.affinityKey).not.toContain("canonical-parent-thread");
     expect(resolved.affinityKey).not.toContain("desktop-session-private");
     expect(resolved.affinityKey).not.toContain("desktop-thread-private");
-    // Stable across turns that drop the parent header: the key is the session/thread pair.
+    // Stable across turns that drop the parent header: the cohort is the session.
     expect(resolved.affinityKey).toBe(codexPoolAffinityKey(new Headers({
       "session-id": "desktop-session-private",
       "thread-id": "desktop-thread-private",
     })));
-    // And distinct from the parent's own lane, which is what a parent-only request rides.
+    // And distinct from a session-less parent-only lane, which anchors on the parent instead.
     expect(resolved.affinityKey).not.toBe(codexPoolAffinityKey(new Headers({
       "x-codex-parent-thread-id": "canonical-parent-thread",
     })));
@@ -1189,93 +1263,6 @@ describe("Codex auth context", () => {
     }
   });
 
-  async function resolveRequestOwnedMainPinCase(options: {
-    mainWeeklyPercent: number;
-    poolWeeklyPercent: number;
-    callerEntitled: boolean;
-  }): Promise<{
-    cfg: OcxConfig;
-    context: Awaited<ReturnType<typeof resolveCodexAuthContext>>;
-    directEntitlementChecks: number;
-  }> {
-    const cfg = config();
-    cfg.accountPoolStrategy = "quota";
-    cfg.autoSwitchThreshold = 90;
-    cfg.activeCodexAccountId = MAIN_CODEX_ACCOUNT_ID;
-    cfg.activeCodexAccountPinned = MAIN_CODEX_ACCOUNT_ID;
-    cfg.codexAccountPriorities = {
-      [MAIN_CODEX_ACCOUNT_ID]: 0,
-      "pool-a": 0,
-    };
-    resetCodexRoutingForManualSelection(MAIN_CODEX_ACCOUNT_ID);
-    saveCodexAccountCredential("pool-a", {
-      accessToken: "pool-token",
-      refreshToken: "pool-refresh",
-      expiresAt: Date.now() + 5 * 60_000,
-      chatgptAccountId: "pool-account",
-    });
-    setAccountQuotaFromParsed(MAIN_CODEX_ACCOUNT_ID, { weeklyPercent: options.mainWeeklyPercent });
-    setAccountQuotaFromParsed("pool-a", { weeklyPercent: options.poolWeeklyPercent });
-    let directEntitlementChecks = 0;
-    const context = await resolveCodexAuthContext(new Headers({
-      authorization: "Bearer caller-keyring-token",
-      "chatgpt-account-id": "caller-keyring-account",
-    }), cfg, "pool", {
-      requestScopedMainCredential: true,
-      // Uses the one model still account-gated. These #3157 cases are about how a caller
-      // entitlement MISS interacts with the main pin, so they need a model whose entitlement is
-      // actually consulted; the flagships stopped being gated on 2026-09-04 and now skip the
-      // check entirely, which would leave directEntitlementChecks at 0 and prove nothing.
-      modelId: "gpt-daybreak-blue-latest",
-      isDirectCallerEntitledToCodexModel: async () => {
-        directEntitlementChecks += 1;
-        return options.callerEntitled;
-      },
-      resolveCodexModelEntitlements: async () => ({
-        modelsByAccount: new Map([["pool-a", new Set(["gpt-daybreak-blue-latest"])]]),
-        clientVersionByAccount: new Map([["pool-a", "0.150.1"]]),
-        confirmedAccountIds: new Set(["pool-a"]),
-        credentialIdentities: new Map([["pool-a", "pool:1:pool-account"]]),
-      }),
-    });
-    return { cfg, context, directEntitlementChecks };
-  }
-
-  test("a healthy manual main pin keeps the validated caller bearer ahead of an exhausted pool account (#3157)", async () => {
-    const { cfg, context, directEntitlementChecks } = await resolveRequestOwnedMainPinCase({
-      mainWeeklyPercent: 16,
-      poolWeeklyPercent: 100,
-      callerEntitled: true,
-    });
-    expect(context).toMatchObject({ kind: "main", accountId: null });
-    expect(directEntitlementChecks).toBe(1);
-    expect(cfg.activeCodexAccountId).toBe(MAIN_CODEX_ACCOUNT_ID);
-    expect(cfg.activeCodexAccountPinned).toBe(MAIN_CODEX_ACCOUNT_ID);
-  });
-
-  test("an exhausted request-owned main pin still yields to the healthy Pool account (#3157)", async () => {
-    const { cfg, context, directEntitlementChecks } = await resolveRequestOwnedMainPinCase({
-      mainWeeklyPercent: 100,
-      poolWeeklyPercent: 16,
-      callerEntitled: true,
-    });
-    expect(context).toMatchObject({ kind: "pool", accountId: "pool-a" });
-    expect(directEntitlementChecks).toBe(0);
-    expect(cfg.activeCodexAccountId).toBe("pool-a");
-    expect(cfg.activeCodexAccountPinned).toBeUndefined();
-  });
-
-  test("a caller entitlement miss uses a Pool model detour without clearing the healthy main pin (#3157)", async () => {
-    const { cfg, context, directEntitlementChecks } = await resolveRequestOwnedMainPinCase({
-      mainWeeklyPercent: 16,
-      poolWeeklyPercent: 20,
-      callerEntitled: false,
-    });
-    expect(context).toMatchObject({ kind: "pool", accountId: "pool-a" });
-    expect(directEntitlementChecks).toBe(1);
-    expect(cfg.activeCodexAccountId).toBe(MAIN_CODEX_ACCOUNT_ID);
-    expect(cfg.activeCodexAccountPinned).toBe(MAIN_CODEX_ACCOUNT_ID);
-  });
 
   test("a failed Pool account may fall back once to the validated caller-owned main credential", async () => {
     const cfg = config();
@@ -1312,7 +1299,7 @@ describe("Codex auth context", () => {
     await expect(resolveCodexAuthContext(inbound, { ...cfg, codexAccounts: [] }, "pool", {
       ...options,
       excludeAccountId: MAIN_CODEX_ACCOUNT_ID,
-    })).rejects.toThrow("Codex accounts that support this model are currently unavailable");
+    })).rejects.toThrow("No confirmed model grant is available under the current Codex account selection.");
     expect(directEntitlementChecks).toBe(1);
   });
 
@@ -1660,27 +1647,7 @@ describe("Codex auth context", () => {
   });
 
 
-  test("an admission bearer on main substitutes the stored credential, never forwards it (#1686)", () => {
-    // The caller proved admission with one of OUR secrets. That secret must never leave the
-    // process, so the only acceptable outcome is the stored main credential in its place.
-    const admissionSecret = "ocx_data_localsecret";
-    const storedCredential = liveJwt();
-    writeFileSync(join(testDir, "auth.json"), JSON.stringify({
-      tokens: { access_token: storedCredential, account_id: "stored_main_acc" },
-    }));
-
-    const headers = materializeCodexUpstreamAuth(
-      new Headers({ authorization: `Bearer ${admissionSecret}`, "openai-beta": "responses=experimental" }),
-      { kind: "main", accountId: null },
-      { substituteMainCredential: true },
-    );
-
-    expect(headers.get("authorization")).not.toContain(admissionSecret);
-    expect(headers.get("authorization")).toBe(`Bearer ${storedCredential}`);
-    expect(headers.get("chatgpt-account-id")).toBe("stored_main_acc");
-    // Unrelated forwarded headers still ride along.
-    expect(headers.get("openai-beta")).toBe("responses=experimental");
-  });
+  registerStoredDirectIdentityTests(() => testDir, liveJwt);
 
   test("substitution fails closed when no usable main credential exists (#1686)", () => {
     // Falling through here would forward the admission secret upstream, which is exactly
@@ -1744,6 +1711,7 @@ describe("Codex auth context", () => {
       .rejects.toBeInstanceOf(CodexAccountCooldownError);
   });
 
+
   test("reset-derived cooldown admits one probe and clears on its success (#433)", async () => {
     const originalNow = Date.now;
     const now = 1_800_000_000_000;
@@ -1781,9 +1749,22 @@ describe("Codex auth context", () => {
       await expect(resolveCodexAuthContext(headers, config(), "pool"))
         .rejects.toBeInstanceOf(CodexAccountCooldownError);
 
+      // A caller that exits before sending upstream can return its lease; the account then
+      // admits the next paced probe instead of pinning the lease until restart.
+      releaseCodexAuthContextProbeLease(probeCtx);
+      const retryAt = probeAt + CODEX_QUOTA_PROBE_INTERVAL_MS;
+      Date.now = () => retryAt;
+      const replacementProbeCtx = await resolveCodexAuthContext(headers, config(), "pool");
+      const replacementProbeLeaseId = (replacementProbeCtx as { probeLeaseId?: string }).probeLeaseId;
+      expect(replacementProbeLeaseId).toBeTruthy();
+      expect(replacementProbeLeaseId).not.toBe(probeLeaseId);
+
       // The probe succeeds: the account is proven healthy and routes normally again.
-      recordCodexUpstreamOutcome(config(), "pool-a", 200, { now: probeAt + 500, probeLeaseId });
-      Date.now = () => probeAt + 500;
+      recordCodexUpstreamOutcome(config(), "pool-a", 200, {
+        now: retryAt + 500,
+        probeLeaseId: replacementProbeLeaseId,
+      });
+      Date.now = () => retryAt + 500;
       await expect(resolveCodexAuthContext(headers, config(), "pool")).resolves.toMatchObject({
         kind: "pool",
         accountId: "pool-a",
@@ -2314,6 +2295,7 @@ describe("cooldown error surface", () => {
 
     expect(response.status).toBe(503);
     expect(response.headers.get("Retry-After")).toBe("1");
+    expect(response.headers.get("x-opencodex-native-main-fence-reason")).toBeNull();
     const body = await response.json() as { error?: { message?: string; code?: string } };
     expect(body.error).toMatchObject({
       message: CODEX_MAIN_PROFILE_MAINTENANCE_MESSAGE,
@@ -2493,4 +2475,21 @@ test("context Direct bearer admission uses real stored-main materialization and 
     clearContextSessionOwnersForTests();
     globalThis.fetch = originalFetch;
   }
+});
+
+test("pool exhaustion never falls back to an observed paused main caller", async () => {
+  const cfg = config();
+  cfg.codexAccounts = [];
+  cfg.pausedCodexAccountIds = [MAIN_CODEX_ACCOUNT_ID];
+  cfg.codexMainAccountHardLock = false;
+  observeMainQuotaIdentity("paused-main-account");
+  observeMainQuotaCredential("paused-main-bearer", "paused-main-account");
+  const headers = new Headers({ authorization: "Bearer paused-main-bearer", "chatgpt-account-id": "paused-main-account" });
+  await expect(resolveCodexAuthContext(headers, cfg, "pool", {
+    requestScopedMainCredential: true,
+  })).rejects.toBeInstanceOf(CodexMainProfileDrainingError);
+  // Direct remains caller-owned; the pause applies to Pool fallback, not unrelated callers.
+  expect(await resolveCodexAuthContext(headers, cfg, "direct", {
+    requestScopedMainCredential: true,
+  })).toMatchObject({ kind: "main", accountId: null });
 });

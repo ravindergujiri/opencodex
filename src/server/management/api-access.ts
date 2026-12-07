@@ -1,9 +1,9 @@
 import type { OcxConfig } from "../../types";
 import { isWildcardHostname } from "../../codex/loopback-target";
-import { localInferenceDestination } from "../../lib/local-destinations";
-import { probeHostname } from "../proxy-liveness";
+import { localCredentialDestinationHostname, localInferenceDestination } from "../../lib/local-destinations";
 import { isCanonicalOpenAiForwardProvider, OPENAI_API_PROVIDER_ID, OPENAI_CODEX_PROVIDER_ID } from "../../providers/openai-tiers-destination";
 import { LIVE_AUDIO_MODEL, TRANSCRIPTION_MODEL } from "../audio-upstream";
+import { resolveApiSurfaceSettings, resolveGeminiApiSurface, type ApiSurfaceSetting, type ApiSurfaceSettings } from "../../protocols/settings";
 
 export interface AudioApiAccess {
   transcriptionEndpoint: string;
@@ -24,6 +24,14 @@ export interface ApiAccessEndpoints {
   chatCompletionsEndpoint: string;
   messagesEndpoint: string;
   modelsEndpoint: string;
+  geminiModelsEndpoint: string;
+  /** Which public APIs are served and who decided it, from `resolveApiSurfaceSettings`. */
+  surfaces: ApiSurfaceSettings & { gemini: ApiSurfaceSetting };
+  /**
+   * Back-compat for dashboards that predate `surfaces`: they hide the Messages endpoint when
+   * this is false. It mirrors `surfaces.messages.enabled`, not `claudeCode.enabled`, so an
+   * older dashboard never advertises a closed endpoint or hides an open one.
+   */
   claudeCodeEnabled: boolean;
   audio: AudioApiAccess;
   /** Back-compat alias for older GUI clients. */
@@ -95,7 +103,7 @@ export function resolveApiAccessBaseUrl(
   const port = config.port ?? 10100;
 
   if (!isWildcardBindHost(config.hostname)) {
-    return `http://${probeHostname(config.hostname)}:${port}/v1`;
+    return `http://${localCredentialDestinationHostname(config.hostname)}:${port}/v1`;
   }
 
   const fromOrigin = opts.requestOrigin ? originBaseUrl(opts.requestOrigin) : null;
@@ -140,7 +148,7 @@ export function resolveApiAccessDisplayHost(
   opts: BuildApiAccessEndpointsOptions = {},
 ): string {
   if (!isWildcardBindHost(configHostname)) {
-    return probeHostname(configHostname);
+    return localCredentialDestinationHostname(configHostname);
   }
   try {
     return new URL(resolveApiAccessBaseUrl({ hostname: configHostname, port: 10100 }, opts)).hostname
@@ -166,13 +174,16 @@ export function buildApiAccessEndpoints(
   const apiConfigured = !!keyed && keyed.disabled !== true && keyed.adapter === "openai-responses"
     && keyed.authMode !== "forward" && keyed.baseUrl.replace(/\/+$/, "") === "https://api.openai.com/v1"
     && typeof keyed.apiKey === "string" && !!keyed.apiKey.trim();
+  const surfaces = resolveApiSurfaceSettings(config);
   return {
     baseUrl,
     responsesEndpoint,
     chatCompletionsEndpoint: `${baseUrl}/chat/completions`,
     messagesEndpoint: `${baseUrl}/messages`,
     modelsEndpoint: `${baseUrl}/models`,
-    claudeCodeEnabled: config.claudeCode?.enabled !== false,
+    geminiModelsEndpoint: baseUrl.replace(/\/v1$/, "/v1beta/models"),
+    surfaces: { ...surfaces, gemini: resolveGeminiApiSurface(config) },
+    claudeCodeEnabled: surfaces.messages.enabled,
     audio: {
       transcriptionEndpoint: `${baseUrl}/audio/transcriptions`,
       dictationStreamEndpoint: `${socketBase.href}/audio/transcriptions/stream`,

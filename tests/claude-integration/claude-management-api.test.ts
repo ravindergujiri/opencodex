@@ -1,22 +1,34 @@
 import { afterEach, beforeEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { managementFetch as fetch } from "../helpers/management-auth";
-import { mkdtempSync, readdirSync, readFileSync} from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { loadConfig, saveConfig } from "../../src/config";
+import { delimiter, join } from "node:path";
+import { loadConfig, saveConfig, saveConfigPreservingClaudeCode } from "../../src/config";
+import * as configModule from "../../src/config";
 import { startServer as startServerImpl } from "../../src/server";
+import { handleManagementAPI } from "../../src/server/management-api";
 import { writeDesktop3pConfig, removeDesktop3pStandardPivot } from "../../src/claude/desktop-3p";
+import * as desktopProfiles from "../../src/claude/desktop-profile";
+import { buildClaudeDesktopState } from "../../src/server/management/shared";
 import * as systemEnv from "../../src/server/system-env";
+import { claudeLaunchPlan, fetchClaudeCodeState } from "../../src/cli/claude";
 import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { MANAGEMENT_JSON_BODY_MAX_BYTES } from "../../src/server/management/body";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { desktopFirstPartyTarget } from "../../src/claude/desktop-first-party";
+import { isolateClientLifecycleLock } from "../helpers/client-lifecycle-lock";
+import { CLAUDE_KEYCHAIN_PROBE_TIMEOUT_MS, claudeKeychainReader } from "../../src/oauth/claude-keychain-read";
+import { WindowsSecretAclSettleTimeoutError } from "../../src/lib/windows-secret-acl";
+
+let keychainProbe: ReturnType<typeof spyOn>;
 
 // Full-suite Windows load: startServer + multi-PUT management flows often exceed bun's
 // default 5s per-test budget (same flake class as 810fa115 / kiro-oauth).
 setDefaultTimeout(30_000);
 
 let testDir = "";
+let lifecycleLock: ReturnType<typeof isolateClientLifecycleLock>;
 let previousHome: string | undefined;
 let previousClaudeConfigDir: string | undefined;
 let previousDesktopConfigDir: string | undefined;
@@ -36,11 +48,15 @@ function startServer(port?: number, deps: NonNullable<Parameters<typeof startSer
 }
 
 beforeEach(() => {
+  // GET /api/claude-code probes the Keychain; never reach the developer's real login keychain
+  // (a locked one would raise an unlock prompt). "absent" is what a Linux or Windows runner reports.
+  keychainProbe = spyOn(claudeKeychainReader, "probe").mockResolvedValue("absent");
   previousHome = process.env.OPENCODEX_HOME;
   previousClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
   previousDesktopConfigDir = process.env.OPENCODEX_CLAUDE_DESKTOP_CONFIG_DIR;
   isolatedCodexHome = installIsolatedCodexHome("ocx-claude-mgmt-");
   testDir = mkdtempSync(join(tmpdir(), "ocx-claude-mgmt-"));
+  lifecycleLock = isolateClientLifecycleLock(testDir);
   process.env.OPENCODEX_HOME = testDir;
   // These API tests intentionally toggle agent injection off. Never let that
   // prune the developer's real ~/.claude/agents directory.
@@ -56,6 +72,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  keychainProbe.mockRestore();
+  lifecycleLock.restore();
   if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
   else process.env.OPENCODEX_HOME = previousHome;
   if (previousClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
@@ -74,16 +92,511 @@ test("GET /api/claude-code returns defaults + available + aliases", async () => 
     expect(r.status).toBe(200);
     const d = await r.json() as Record<string, any>;
     expect(d.enabled).toBe(true);
+    expect(d).toMatchObject({ cliFirstParty: false, cliFirstPartyApplied: false,
+      desktopFirstParty: false, interceptEligible: true, sharedProxy: "none" });
+    expect(typeof d.interceptRunning).toBe("boolean");
     expect(d.model).toBe("");
     expect(d.smallFastModel).toBe("");
     expect(d.modelMap).toEqual({});
     expect(d.available).toContain("mock/test-model");
     // Aliases preview uses the readable CLI-surface family (devlog 050 / audit 051 #2).
-    expect(d.aliases.some((a: { id: string }) => a.id === "claude-ocx-mock--test-model")).toBe(true);
+    expect(d.aliases.some((a: { id: string }) => a.id === "ocx-claude-mock--test-model")).toBe(true);
     expect(typeof d.port).toBe("number");
   } finally {
     await server.stop(true);
   }
+});
+
+test("Claude launch and picker keep raw and encoded exclusions while retaining context metadata", async () => {
+  const config = loadConfig();
+  config.providers.mock!.models = ["org/raw-hidden", "org/encoded-hidden", "org/visible"];
+  config.providers.mock!.modelContextWindows = { "org/raw-hidden": 500_000, "org/encoded-hidden": 500_000, "org/visible": 1_000_000 };
+  config.disabledModels = ["mock/org/raw-hidden", "mock/org-encoded-hidden"];
+  saveConfig(config);
+  const server = startServer(0);
+  try {
+    const state = await fetchClaudeCodeState(config, server.port!);
+    expect(state.enabled).toBe(true);
+    expect(state.contextWindows).toMatchObject({ "mock/org/raw-hidden": 500_000, "mock/org/visible": 1_000_000 });
+    expect(state.forceAvailable?.filter(slug => slug.startsWith("mock/"))).toEqual(["mock/org-visible"]);
+    const settings = await (await fetch(new URL("/api/claude-code", server.url))).json() as {
+      available: string[]; aliases: { display_name: string }[];
+    };
+    expect(settings.available.filter(slug => slug.startsWith("mock/"))).toEqual(["mock/org/visible"]);
+    expect(settings.aliases.map(row => row.display_name).filter(name => name.endsWith("(mock)"))).toEqual(["org/visible (mock)"]);
+    const response = await fetch(new URL("/v1/models?limit=1000&ids=cli", server.url), {
+      headers: { "anthropic-version": "2023-06-01" },
+    });
+    expect(response.status).toBe(200);
+    const picker = await response.json() as { data: { display_name: string; id: string }[] };
+    const routed = picker.data.filter(row => row.display_name.includes("(mock)"));
+    expect(routed.length).toBeGreaterThan(0);
+    expect(routed.every(row => row.display_name.includes("org/visible"))).toBe(true);
+    expect(routed.some(row => row.id.endsWith("[1m]"))).toBe(true);
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("the launcher view skips the dashboard alias previews (#8945)", async () => {
+  const aliasModule = await import("../../src/claude/alias");
+  const config = loadConfig();
+  config.providers.mock!.models = ["org/one", "org/two"];
+  saveConfig(config);
+  const server = startServer(0);
+  const routedAlias = spyOn(aliasModule, "claudeCodeAlias");
+  const nativeAlias = spyOn(aliasModule, "claudeCodeNativeAlias");
+  try {
+    const state = await fetchClaudeCodeState(config, server.port!);
+    expect(state.enabled).toBe(true);
+    expect(routedAlias).not.toHaveBeenCalled();
+    expect(nativeAlias).not.toHaveBeenCalled();
+  } finally {
+    routedAlias.mockRestore();
+    nativeAlias.mockRestore();
+    await server.stop(true);
+  }
+});
+
+test.each([
+  ["2.1.280", "claude-fable-5-1[1m]"],
+  ["2.1.290", "claude-fable-5-2[1m]"],
+  ["unknown", "claude-fable-5-1[1m]"],
+])("the Claude Code snapshot fills Fable for CLI version %s", async (version, expected) => {
+  const config = loadConfig();
+  config.claudeCode = { authMode: "subscription" };
+  saveConfig(config);
+  const bin = join(testDir, "bin");
+  mkdirSync(bin);
+  const windows = process.platform === "win32";
+  writeFileSync(join(bin, windows ? "claude.cmd" : "claude"), windows
+    ? `@echo off\r\necho ${version}\r\n`
+    : `#!/bin/sh\nprintf '%s (Claude Code)\\n' '${version}'\n`, { mode: 0o755 });
+  const previousPath = process.env.PATH;
+  const server = startServer(0);
+  try {
+    process.env.PATH = [bin, previousPath].filter(Boolean).join(delimiter);
+    const response = await fetch(new URL("/api/claude-code", server.url));
+    expect(response.status).toBe(200);
+    const body = await response.json() as { effectiveModelEnv: Record<string, string> };
+    expect(body.effectiveModelEnv.ANTHROPIC_DEFAULT_FABLE_MODEL).toBe(expected);
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    await server.stop(true);
+  }
+});
+
+test.skipIf(process.platform === "win32")("GET /api/claude-code stays within budget when the Fable version probe times out", async () => {
+  const config = loadConfig();
+  config.claudeCode = { authMode: "subscription" };
+  saveConfig(config);
+  writeFileSync(join(testDir, "claude"), '#!/bin/sh\ntrap "" TERM\nprintf "probe\\n" >> "$0.calls"\nexec /bin/sleep 4\n', { mode: 0o755 });
+  const previousPath = process.env.PATH;
+  const server = startServer(0);
+  try {
+    process.env.PATH = [testDir, previousPath].filter(Boolean).join(delimiter);
+    const url = new URL("/api/claude-code", server.url);
+    const started = performance.now();
+    for (let i = 0; i < 2; i++) {
+      const response = await fetch(url);
+      expect(response.status).toBe(200);
+      const body = await response.json() as { effectiveModelEnv: Record<string, string> };
+      expect(body.effectiveModelEnv.ANTHROPIC_DEFAULT_FABLE_MODEL).toBe("claude-fable-5-1[1m]");
+      expect(Math.round(performance.now() - started)).toBeLessThan(2100);
+    }
+    expect(readFileSync(join(testDir, "claude.calls"), "utf8")).toBe("probe\n");
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    await server.stop(true);
+  }
+});
+
+test.skipIf(process.platform === "win32")("Claude launcher reads the daemon routing state when both probes are slow", async () => {
+  const config = loadConfig();
+  config.claudeCode = { enabled: false, authModeMigratedAt: "2026-07-26T00:00:00.000Z" };
+  saveConfig(config);
+  keychainProbe.mockImplementation(async () => {
+    await Bun.sleep(CLAUDE_KEYCHAIN_PROBE_TIMEOUT_MS);
+    return "unknown";
+  });
+  const claude = join(testDir, "claude");
+  writeFileSync(claude, '#!/bin/sh\nprintf "probe\\n" >> "$0.calls"\nexec /bin/sleep 4\n', { mode: 0o755 });
+  const previousPath = process.env.PATH;
+  const server = startServer(0);
+  try {
+    process.env.PATH = [testDir, previousPath].filter(Boolean).join(delimiter);
+    const state = await fetchClaudeCodeState(config, server.port!);
+    expect(keychainProbe).toHaveBeenCalledTimes(1);
+    expect(state.enabled).toBe(false);
+    expect(state.contextWindows["claude-fable-5-2"]).toBe(1_000_000);
+    expect(claudeLaunchPlan(true, state.enabled).kind).toBe("native");
+    expect(existsSync(`${claude}.calls`)).toBe(false);
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    await server.stop(true);
+  }
+});
+
+test("CLI first-party rejects mixed bodies before saving", async () => {
+  const server = startServer(0);
+  try {
+    const before = loadConfig().claudeCode;
+    for (const body of [{ enabled: false, cliFirstParty: true },
+      { cliFirstParty: true, autoCompactWindow: -1 }]) {
+      const response = await fetch(new URL("/api/claude-code", server.url), {
+        method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ code: "cli_first_party_not_alone" });
+      expect(loadConfig().claudeCode).toEqual(before);
+    }
+  } finally { await server.stop(true); }
+});
+
+test("GET classifies settings against the injected bound listener", async () => {
+  const current = loadConfig();
+  current.port = 10100;
+  current.claudeCode = { ...current.claudeCode, cliFirstParty: true, desktopMode: "gateway" };
+  saveConfig(current);
+  const env = desktopFirstPartyTarget(current).env;
+  const settingsPath = join(process.env.CLAUDE_CONFIG_DIR!, "settings.json");
+  mkdirSync(process.env.CLAUDE_CONFIG_DIR!, { recursive: true });
+  let bound: { proxyPort: number; caCertPath: string; pickerProxyPort: null } | null = null;
+  const server = startServer(0, { managementApi: { getClaudeInterceptState: () => bound } });
+  try {
+    const get = async () => (await (await fetch(new URL("/api/claude-code", server.url))).json()) as Record<string, unknown>;
+    expect(await get()).toMatchObject({ sharedProxy: "none", cliFirstPartyApplied: false,
+      desktopFirstParty: false, interceptEligible: true, interceptRunning: false });
+    // A fully applied block carries the loopback bypass (#6936); without it the block is stale.
+    writeFileSync(settingsPath, JSON.stringify({ env: { ...env, NO_PROXY: "127.0.0.1,localhost,::1,0.0.0.0" } }));
+    expect(await get()).toMatchObject({ sharedProxy: "stopped", cliFirstPartyApplied: false });
+    bound = { proxyPort: 10200, caCertPath: env.NODE_EXTRA_CA_CERTS, pickerProxyPort: null };
+    expect(await get()).toMatchObject({ sharedProxy: "live", cliFirstPartyApplied: true, interceptRunning: true });
+    bound = { ...bound, proxyPort: 10201 };
+    expect(await get()).toMatchObject({ sharedProxy: "broken", cliFirstPartyApplied: false });
+    writeFileSync(settingsPath, JSON.stringify({ env: { ...env, NODE_EXTRA_CA_CERTS: "/tmp/foreign-ca.pem" } }));
+    expect(await get()).toMatchObject({ sharedProxy: "foreign" });
+    writeFileSync(settingsPath, JSON.stringify({ env: {
+      HTTPS_PROXY: env.HTTPS_PROXY.replace(/^http:\/\/opencodex:[^@/]+@/, "http://"),
+      NODE_EXTRA_CA_CERTS: "/tmp/foreign-ca.pem",
+    } }));
+    expect(await get()).toMatchObject({ sharedProxy: "local" });
+    writeFileSync(settingsPath, JSON.stringify({ env: {
+      HTTPS_PROXY: "https://foreign.example.test:443", NODE_EXTRA_CA_CERTS: "/tmp/foreign-ca.pem",
+    } }));
+    expect(await get()).toMatchObject({ sharedProxy: "none" });
+    writeFileSync(settingsPath, JSON.stringify({ env: { NODE_EXTRA_CA_CERTS: env.NODE_EXTRA_CA_CERTS } }));
+    expect(await get()).toMatchObject({ sharedProxy: "none" });
+    writeFileSync(settingsPath, "{");
+    expect(await get()).toMatchObject({ sharedProxy: "unknown", cliFirstPartyApplied: false });
+  } finally { await server.stop(true); }
+});
+
+test("GET keeps ineligible bound, stale and stopped states distinct", async () => {
+  const current = loadConfig();
+  current.port = 10100;
+  const env = desktopFirstPartyTarget(current).env;
+  current.claudeCode = { ...current.claudeCode, enabled: false, cliFirstParty: true, desktopMode: "gateway" };
+  saveConfig(current);
+  const settingsPath = join(process.env.CLAUDE_CONFIG_DIR!, "settings.json");
+  mkdirSync(process.env.CLAUDE_CONFIG_DIR!, { recursive: true });
+  writeFileSync(settingsPath, JSON.stringify({ env: { ...env, NO_PROXY: "127.0.0.1,localhost,::1,0.0.0.0" } }));
+  let bound: { proxyPort: number; caCertPath: string; pickerProxyPort: null } | null =
+    { proxyPort: 10200, caCertPath: env.NODE_EXTRA_CA_CERTS, pickerProxyPort: null };
+  const server = startServer(0, { managementApi: { getClaudeInterceptState: () => bound } });
+  try {
+    const get = async () => (await (await fetch(new URL("/api/claude-code", server.url))).json()) as Record<string, unknown>;
+    expect(await get()).toMatchObject({ sharedProxy: "disabled", cliFirstPartyApplied: false,
+      interceptEligible: false, interceptRunning: false });
+    writeFileSync(settingsPath, JSON.stringify({ env: {
+      ...env, HTTPS_PROXY: env.HTTPS_PROXY.replace(":10200", ":10199") } }));
+    expect(await get()).toMatchObject({ sharedProxy: "broken", interceptEligible: false, interceptRunning: false });
+    bound = null;
+    expect(await get()).toMatchObject({ sharedProxy: "stopped", interceptEligible: false, interceptRunning: false });
+  } finally { await server.stop(true); }
+});
+
+test("CLI-on refuses a disabled intercept without mutation", async () => {
+  const current = loadConfig();
+  current.port = 10100;
+  current.claudeCode = { ...current.claudeCode, intercept: { enabled: false } };
+  saveConfig(current);
+  const server = startServer(0, { managementApi: { getClaudeInterceptState: () =>
+    ({ proxyPort: 10200, caCertPath: join(testDir, "claude-intercept", "ca.pem"), pickerProxyPort: null }) } });
+  try {
+    const put = async () => fetch(new URL("/api/claude-code", server.url), {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cliFirstParty: true }),
+    });
+    const first = await put();
+    expect(first.status).toBe(409);
+    expect(await first.json()).toMatchObject({ code: "disabled" });
+    expect(loadConfig().claudeCode?.cliFirstParty).toBeUndefined();
+    const settingsPath = join(process.env.CLAUDE_CONFIG_DIR!, "settings.json");
+    expect(existsSync(settingsPath)).toBe(false);
+  } finally { await server.stop(true); }
+});
+
+test("CLI-on refuses foreign settings before writing config", async () => {
+  const current = loadConfig();
+  current.port = 10100;
+  saveConfig(current);
+  const settingsPath = join(process.env.CLAUDE_CONFIG_DIR!, "settings.json");
+  mkdirSync(process.env.CLAUDE_CONFIG_DIR!, { recursive: true });
+  const foreign = JSON.stringify({ env: { HTTPS_PROXY: "http://corp:3128",
+    NODE_EXTRA_CA_CERTS: "/tmp/corp-ca.pem" } });
+  writeFileSync(settingsPath, foreign);
+  const server = startServer(0, { managementApi: { getClaudeInterceptState: () =>
+    ({ proxyPort: 10200, caCertPath: join(testDir, "claude-intercept", "ca.pem"), pickerProxyPort: null }) } });
+  try {
+    const response = await fetch(new URL("/api/claude-code", server.url), {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cliFirstParty: true }),
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "foreign_env" });
+    expect(loadConfig().claudeCode?.cliFirstParty).toBeUndefined();
+    expect(readFileSync(settingsPath, "utf8")).toBe(foreign);
+  } finally { await server.stop(true); }
+});
+
+test("CLI-on rechecks a drifted persisted port under the config lock", async () => {
+  const current = loadConfig();
+  current.port = 10100;
+  saveConfig(current);
+  const server = startServer(0, { managementApi: { getClaudeInterceptState: () =>
+    ({ proxyPort: 10200, caCertPath: join(testDir, "claude-intercept", "ca.pem"), pickerProxyPort: null }) } });
+  try {
+    const configPath = join(testDir, "config.json");
+    const onDisk = JSON.parse(readFileSync(configPath, "utf8"));
+    onDisk.claudeCode = { ...onDisk.claudeCode,
+      intercept: { ...onDisk.claudeCode?.intercept, port: 10201 } };
+    writeFileSync(configPath, JSON.stringify(onDisk));
+    const configBytes = readFileSync(configPath, "utf8");
+    const settingsPath = join(process.env.CLAUDE_CONFIG_DIR!, "settings.json");
+    const settingsBefore = existsSync(settingsPath) ? readFileSync(settingsPath, "utf8") : null;
+    const tokenPath = join(testDir, "claude-intercept", "proxy-token");
+    const tokenBefore = existsSync(tokenPath) ? readFileSync(tokenPath, "utf8") : null;
+    const response = await fetch(new URL("/api/claude-code", server.url), {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cliFirstParty: true }),
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "port_mismatch" });
+    expect(readFileSync(configPath, "utf8")).toBe(configBytes);
+    expect(existsSync(settingsPath) ? readFileSync(settingsPath, "utf8") : null).toBe(settingsBefore);
+    expect(existsSync(tokenPath) ? readFileSync(tokenPath, "utf8") : null).toBe(tokenBefore);
+  } finally { await server.stop(true); }
+});
+
+test("CLI-on saves standalone intent and applies settings for a matching bound listener", async () => {
+  const current = loadConfig();
+  current.port = 10100;
+  saveConfig(current);
+  const server = startServer(0, { managementApi: { getClaudeInterceptState: () =>
+    ({ proxyPort: 10200, caCertPath: join(testDir, "claude-intercept", "ca.pem"), pickerProxyPort: null }) } });
+  try {
+    const response = await fetch(new URL("/api/claude-code", server.url), {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cliFirstParty: true }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, cliFirstParty: true, warnings: [] });
+    expect(loadConfig().claudeCode).toMatchObject({ cliFirstParty: true, desktopMode: "gateway" });
+    const settings = JSON.parse(readFileSync(join(process.env.CLAUDE_CONFIG_DIR!, "settings.json"), "utf8"));
+    expect(settings.env.HTTPS_PROXY).toMatch(/^http:\/\/opencodex:[^@/]+@127\.0\.0\.1:10200$/);
+    expect(settings.env.NODE_EXTRA_CA_CERTS).toBe(join(testDir, "claude-intercept", "ca.pem"));
+  } finally { await server.stop(true); }
+});
+
+test("CLI-on failure rolls back only its own persisted leaves", async () => {
+  const current = loadConfig();
+  current.port = 10100;
+  current.fastMode = false;
+  saveConfig(current);
+  const server = startServer(0, { managementApi: {
+    getClaudeInterceptState: () => ({ proxyPort: 10200,
+      caCertPath: join(testDir, "claude-intercept", "ca.pem"), pickerProxyPort: null }),
+    reconcileClaudeFirstPartySettings: () => {
+      const concurrent = loadConfig();
+      concurrent.fastMode = true;
+      concurrent.claudeCode = { ...concurrent.claudeCode, model: "concurrent-model" };
+      saveConfig(concurrent);
+      return { ok: false, reason: "unreadable", path: join(testDir, "claude", "settings.json") };
+    },
+  } });
+  try {
+    const response = await fetch(new URL("/api/claude-code", server.url), {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cliFirstParty: true }),
+    });
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({ code: "unreadable" });
+    const after = loadConfig();
+    expect(after.claudeCode?.cliFirstParty).toBeUndefined();
+    expect(after.claudeCode?.desktopMode).toBeUndefined();
+    expect(after.claudeCode?.model).toBe("concurrent-model");
+    expect(after.fastMode).toBe(true);
+  } finally { await server.stop(true); }
+});
+
+test("CLI-on reports write_failed when rollback cannot persist", async () => {
+  const current = loadConfig();
+  current.port = 10100;
+  saveConfig(current);
+  const server = startServer(0, { managementApi: {
+    getClaudeInterceptState: () => ({ proxyPort: 10200,
+      caCertPath: join(testDir, "claude-intercept", "ca.pem"), pickerProxyPort: null }),
+    reconcileClaudeFirstPartySettings: () => {
+      writeFileSync(join(testDir, "config.json"), "{");
+      return { ok: false, reason: "unreadable", path: join(testDir, "claude", "settings.json") };
+    },
+  } });
+  try {
+    const response = await fetch(new URL("/api/claude-code", server.url), {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cliFirstParty: true }),
+    });
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({ code: "write_failed", warnings: ["settings_rollback_incomplete"] });
+  } finally { await server.stop(true); }
+});
+
+for (const cause of ["Claude disabled", "intercept disabled", "hub client"] as const) {
+  test(`GET reports stale settings as broken with ${cause}`, async () => {
+    const current = loadConfig();
+    current.port = 10100;
+    const env = desktopFirstPartyTarget(current).env;
+    current.claudeCode = { ...current.claudeCode, cliFirstParty: true,
+      ...(cause === "Claude disabled" ? { enabled: false } : {}),
+      ...(cause === "intercept disabled" ? { intercept: { enabled: false } } : {}) };
+    if (cause === "hub client") {
+      current.runtimeRole = "client";
+      current.client = { serverUrl: "https://hub.example.test", managementUrl: "https://manage.example.test",
+        managementTransport: "direct", selectedClients: ["claude"], tokenEnv: "OPENCODEX_API_AUTH_TOKEN",
+        apiKeyId: "test", tokenFingerprint: "a".repeat(64), protocolVersion: 1,
+        connectedAt: "2026-08-28T00:00:00.000Z" };
+    }
+    saveConfig(current);
+    const settingsPath = join(process.env.CLAUDE_CONFIG_DIR!, "settings.json");
+    mkdirSync(process.env.CLAUDE_CONFIG_DIR!, { recursive: true });
+    writeFileSync(settingsPath, JSON.stringify({ env: {
+      ...env, HTTPS_PROXY: env.HTTPS_PROXY.replace(":10200", ":10199") } }));
+    const bound = { proxyPort: 10200, caCertPath: env.NODE_EXTRA_CA_CERTS, pickerProxyPort: null };
+    const server = startServer(0, { managementApi: { getClaudeInterceptState: () => bound } });
+    try {
+      const response = await fetch(new URL("/api/claude-code", server.url));
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ sharedProxy: "broken", cliFirstPartyApplied: false,
+        interceptEligible: false, interceptRunning: false });
+    } finally { await server.stop(true); }
+  });
+}
+
+test("CLI-off reports a tokenless local proxy with foreign CA as residue", async () => {
+  const current = loadConfig();
+  current.port = 10100;
+  current.claudeCode = { ...current.claudeCode, cliFirstParty: true, desktopMode: "gateway" };
+  saveConfig(current);
+  const env = desktopFirstPartyTarget(current).env;
+  const settingsPath = join(process.env.CLAUDE_CONFIG_DIR!, "settings.json");
+  mkdirSync(process.env.CLAUDE_CONFIG_DIR!, { recursive: true });
+  const bytes = JSON.stringify({ env: {
+    HTTPS_PROXY: env.HTTPS_PROXY.replace(/^http:\/\/opencodex:[^@/]+@/, "http://"),
+    NODE_EXTRA_CA_CERTS: "/tmp/foreign-ca.pem",
+  } });
+  writeFileSync(settingsPath, bytes);
+  const server = startServer(0, { managementApi: { getClaudeInterceptState: () => null } });
+  try {
+    const response = await fetch(new URL("/api/claude-code", server.url), {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cliFirstParty: false }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ warnings: ["settings_residual"] });
+    expect(loadConfig().claudeCode?.cliFirstParty).toBeUndefined();
+    expect(readFileSync(settingsPath, "utf8")).toBe(bytes);
+  } finally { await server.stop(true); }
+});
+
+test("CLI-off keeps a shared env Desktop could own, pinning first-party instead of removing it", async () => {
+  // A legacy install can carry an owned shared proxy and cliFirstParty without a desktopMode
+  // marker. The env is ambiguous while the flag is set, so opt-out must not pin gateway and
+  // remove a connection Desktop may still be using.
+  const current = loadConfig();
+  current.port = 10100;
+  current.claudeCode = { ...current.claudeCode, cliFirstParty: true };
+  saveConfig(current);
+  const settingsPath = join(process.env.CLAUDE_CONFIG_DIR!, "settings.json");
+  mkdirSync(process.env.CLAUDE_CONFIG_DIR!, { recursive: true });
+  writeFileSync(settingsPath, JSON.stringify({ env: desktopFirstPartyTarget(current).env }));
+  const server = startServer(0);
+  try {
+    const response = await fetch(new URL("/api/claude-code", server.url), {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cliFirstParty: false }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ cliFirstParty: false, warnings: ["shared_proxy_retained"] });
+    const claudeCode = loadConfig().claudeCode;
+    expect(claudeCode?.cliFirstParty).toBeUndefined();
+    expect(claudeCode?.desktopMode).toBe("first-party");
+    expect(JSON.parse(readFileSync(settingsPath, "utf8")).env).toBeDefined();
+    expect(await (await fetch(new URL("/api/claude-code", server.url))).json())
+      .toMatchObject({ cliFirstParty: false, desktopFirstParty: true });
+  } finally { await server.stop(true); }
+});
+
+test("CLI-off pins gateway and clears the env when nothing on disk is ours", async () => {
+  const current = loadConfig();
+  current.port = 10100;
+  current.claudeCode = { ...current.claudeCode, cliFirstParty: true };
+  saveConfig(current);
+  const server = startServer(0);
+  try {
+    const response = await fetch(new URL("/api/claude-code", server.url), {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cliFirstParty: false }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ cliFirstParty: false, warnings: [] });
+    expect(loadConfig().claudeCode).toMatchObject({ desktopMode: "gateway" });
+    expect(await (await fetch(new URL("/api/claude-code", server.url))).json())
+      .toMatchObject({ cliFirstParty: false, desktopFirstParty: false, sharedProxy: "none" });
+  } finally { await server.stop(true); }
+});
+
+test("CLI-off persists intent despite unreadable settings cleanup", async () => {
+  const current = loadConfig();
+  current.claudeCode = { ...current.claudeCode, cliFirstParty: true, desktopMode: "gateway" };
+  saveConfig(current);
+  mkdirSync(process.env.CLAUDE_CONFIG_DIR!, { recursive: true });
+  writeFileSync(join(process.env.CLAUDE_CONFIG_DIR!, "settings.json"), "{");
+  const server = startServer(0);
+  try {
+    const response = await fetch(new URL("/api/claude-code", server.url), {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cliFirstParty: false }),
+    });
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({ code: "unreadable", cliFirstParty: false,
+      warnings: ["settings_residual"] });
+    expect(loadConfig().claudeCode?.cliFirstParty).toBeUndefined();
+  } finally { await server.stop(true); }
+});
+
+test("CLI-off retains a shared env while Desktop first-party remains desired", async () => {
+  const current = loadConfig();
+  current.port = 10100;
+  current.claudeCode = { ...current.claudeCode, cliFirstParty: true, desktopMode: "first-party" };
+  saveConfig(current);
+  const env = desktopFirstPartyTarget(current).env;
+  const settingsPath = join(process.env.CLAUDE_CONFIG_DIR!, "settings.json");
+  mkdirSync(process.env.CLAUDE_CONFIG_DIR!, { recursive: true });
+  writeFileSync(settingsPath, JSON.stringify({ env }));
+  const server = startServer(0, { managementApi: { getClaudeInterceptState: () => null } });
+  try {
+    const response = await fetch(new URL("/api/claude-code", server.url), {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cliFirstParty: false }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ cliFirstParty: false, warnings: [] });
+    expect(loadConfig().claudeCode?.cliFirstParty).toBeUndefined();
+    expect(JSON.parse(readFileSync(settingsPath, "utf8")).env.HTTPS_PROXY).toBe(env.HTTPS_PROXY);
+  } finally { await server.stop(true); }
 });
 
 
@@ -222,6 +735,10 @@ test("PUT round-trips three-state authMode (devlog 260720 + 260726_claude_auth_a
     get = await fetch(new URL("/api/claude-code", server.url)).then(r => r.json()) as Record<string, unknown>;
     expect(get.authMode).toBe("proxy");
     expect(loadConfig().claudeCode?.authMode).toBe("proxy");
+    // With no anthropic provider, a bare Claude id has nowhere to go under proxy auth (#5755).
+    const sonnetTier = (body: Record<string, unknown>) =>
+      (body.effectiveModelEnv as Record<string, string>).ANTHROPIC_DEFAULT_SONNET_MODEL;
+    expect(sonnetTier(get)).toBeUndefined();
 
     // subscription now stores the literal so an explicit choice survives auth changes.
     const back = await fetch(new URL("/api/claude-code", server.url), {
@@ -233,6 +750,8 @@ test("PUT round-trips three-state authMode (devlog 260720 + 260726_claude_auth_a
     expect(loadConfig().claudeCode?.authMode).toBe("subscription");
     get = await fetch(new URL("/api/claude-code", server.url)).then(r => r.json()) as Record<string, unknown>;
     expect(get.authMode).toBe("subscription");
+    // Under Claude Code's own login it passes through natively and keeps its 1M window.
+    expect(sonnetTier(get)).toBe("claude-sonnet-5-5[1m]");
 
     // "auto" is the return path: it deletes the key so detection drives the mode again.
     const auto = await fetch(new URL("/api/claude-code", server.url), {
@@ -382,6 +901,51 @@ test("authMode-only PUT triggers system-env reconciliation (audit R2 #1)", async
   }
 });
 
+// Model-slot and lever fields feed injectSystemEnv, so changing one must reconcile launchd too;
+// before, only systemEnv/authMode did, and a cleared smallFastModel stayed injected until restart.
+test.each([
+  ["smallFastModel", ""],
+  ["model", ""],
+  ["tierModels", { opus: "mock/test-model" }],
+  ["maxContextTokens", 1_000_000],
+  ["alwaysEnableEffort", true],
+  ["autoContext", false],
+  ["autoCompactWindow", 400_000],
+  ["contextAccounting", "200k"],
+] as const)("%s-only PUT triggers system-env reconciliation", async (field, value) => {
+  const applySpy = spyOn(systemEnv, "applySystemEnvToggle").mockResolvedValue({ reverted: false, reason: "test" });
+  const server = startServer(0);
+  try {
+    const r = await fetch(new URL("/api/claude-code", server.url), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ [field]: value }),
+    });
+    expect(r.status).toBe(200);
+    expect(applySpy).toHaveBeenCalled();
+  } finally {
+    applySpy.mockRestore();
+    await server.stop(true);
+  }
+});
+
+test("a PUT that touches no system-env input does not reconcile launchd", async () => {
+  const applySpy = spyOn(systemEnv, "applySystemEnvToggle").mockResolvedValue({ reverted: false, reason: "test" });
+  const server = startServer(0);
+  try {
+    const r = await fetch(new URL("/api/claude-code", server.url), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ blockedSkills: null }),
+    });
+    expect(r.status).toBe(200);
+    expect(applySpy).not.toHaveBeenCalled();
+  } finally {
+    applySpy.mockRestore();
+    await server.stop(true);
+  }
+});
+
 test("Claude sidecar overrides round-trip, partially update, clear, and reject unknown backends", async () => {
   const server = startServer(0);
   const put = (body: unknown) => fetch(new URL("/api/claude-code", server.url), {
@@ -465,6 +1029,7 @@ test("Claude sidecar overrides round-trip, partially update, clear, and reject u
 test("PUT immediately restores generated agents after re-enable and roster changes", async () => {
   const server = startServer(0);
   const agentsDir = join(process.env.CLAUDE_CONFIG_DIR!, "agents");
+  const defaultAgents = ["ocx-gpt-6-2-astra.md", "ocx-gpt-6-2-sol.md", "ocx-gpt-6-luna.md"];
   try {
     const enable = await fetch(new URL("/api/claude-code", server.url), {
       method: "PUT",
@@ -472,7 +1037,7 @@ test("PUT immediately restores generated agents after re-enable and roster chang
       body: JSON.stringify({ injectAgents: true }),
     });
     expect(enable.status).toBe(200);
-    expect(readdirSync(agentsDir).some(name => name === "ocx-gpt-5-6-sol.md")).toBe(true);
+    expect(readdirSync(agentsDir).sort()).toEqual(defaultAgents);
 
     const disable = await fetch(new URL("/api/claude-code", server.url), {
       method: "PUT",
@@ -488,7 +1053,7 @@ test("PUT immediately restores generated agents after re-enable and roster chang
       body: JSON.stringify({ injectAgents: true }),
     });
     expect(reenable.status).toBe(200);
-    expect(readdirSync(agentsDir).some(name => name === "ocx-gpt-5-6-sol.md")).toBe(true);
+    expect(readdirSync(agentsDir).sort()).toEqual(defaultAgents);
 
     const roster = await fetch(new URL("/api/subagent-models", server.url), {
       method: "PUT",
@@ -530,6 +1095,87 @@ test("PUT/GET round-trips the context/effort levers (devlog 136 B6)", async () =
     expect(persisted.claudeCode?.maxContextTokens).toBeUndefined();
     expect(persisted.claudeCode?.alwaysEnableEffort).toBeUndefined();
   } finally {
+    await server.stop(true);
+  }
+});
+
+test("PUT/GET round-trips contextAccounting; 1m drops the key, anything else is a 400", async () => {
+  const applySpy = spyOn(systemEnv, "applySystemEnvToggle").mockResolvedValue({ reverted: false, reason: "test" });
+  const server = startServer(0);
+  const put = (contextAccounting: unknown) => fetch(new URL("/api/claude-code", server.url), {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ contextAccounting }),
+  });
+  const get = async () => (await fetch(new URL("/api/claude-code", server.url)).then(r => r.json()) as Record<string, unknown>).contextAccounting;
+  try {
+    expect(await get()).toBe("1m");
+    expect((await put("200k")).status).toBe(200);
+    expect(loadConfig().claudeCode?.contextAccounting).toBe("200k");
+    expect(await get()).toBe("200k");
+    expect((await put("1m")).status).toBe(200);
+    expect(loadConfig().claudeCode?.contextAccounting).toBeUndefined();
+    expect(await get()).toBe("1m");
+    expect((await put("500k")).status).toBe(400);
+  } finally {
+    applySpy.mockRestore();
+    await server.stop(true);
+  }
+});
+
+test("PUT/GET round-trips nativePassthrough; true drops the key, a non-boolean is a 400", async () => {
+  const applySpy = spyOn(systemEnv, "applySystemEnvToggle").mockResolvedValue({ reverted: false, reason: "test" });
+  const server = startServer(0);
+  const put = (nativePassthrough: unknown) => fetch(new URL("/api/claude-code", server.url), {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ nativePassthrough }),
+  });
+  const get = async () => (await fetch(new URL("/api/claude-code", server.url)).then(r => r.json()) as Record<string, unknown>).nativePassthrough;
+  try {
+    expect(await get()).toBe(true);
+    const off = await put(false);
+    expect(off.status).toBe(200);
+    expect(await off.json()).toMatchObject({ nativePassthrough: false });
+    expect(loadConfig().claudeCode?.nativePassthrough).toBe(false);
+    expect(await get()).toBe(false);
+    const on = await put(true);
+    expect(on.status).toBe(200);
+    expect(await on.json()).toMatchObject({ nativePassthrough: true });
+    expect(loadConfig().claudeCode?.nativePassthrough).toBeUndefined();
+    expect(await get()).toBe(true);
+    const bad = await put("off");
+    expect(bad.status).toBe(400);
+    expect(((await bad.json()) as { error: string }).error).toBe("nativePassthrough must be a boolean");
+    expect(loadConfig().claudeCode?.nativePassthrough).toBeUndefined();
+    // Routing reads the live config per request; the launchd env carries nothing that depends on it.
+    expect(applySpy).not.toHaveBeenCalled();
+  } finally {
+    applySpy.mockRestore();
+    await server.stop(true);
+  }
+});
+
+test("PUT leaves live native passthrough and fast mode unchanged when the save fails before publication", async () => {
+  const initial = loadConfig();
+  initial.fastMode = false;
+  initial.claudeCode = { nativePassthrough: false, authModeMigratedAt: "2026-11-18T00:00:00.000Z" };
+  saveConfig(initial);
+  const server = startServer(0);
+  const save = spyOn(configModule, "saveConfigPreservingClaudeCode").mockImplementation(() => {
+    throw new WindowsSecretAclSettleTimeoutError();
+  });
+  const url = new URL("/api/claude-code", server.url);
+  try {
+    const response = await fetch(url, {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ nativePassthrough: true, fastMode: true }),
+    });
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({ code: "write_failed" });
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(loadConfig()).toMatchObject({ claudeCode: { nativePassthrough: false }, fastMode: false });
+    const live = await fetch(url);
+    expect(live.status).toBe(200);
+    expect(await live.json()).toMatchObject({ nativePassthrough: false, fastMode: false });
+  } finally {
+    save.mockRestore();
     await server.stop(true);
   }
 });
@@ -625,6 +1271,7 @@ test("PUT validation rejects bad shapes", async () => {
       [{ alwaysEnableEffort: "on" }, "alwaysEnableEffort must be a boolean"],
       [{ autoContext: "on" }, "autoContext must be a boolean"],
       [{ injectAgents: "on" }, "injectAgents must be a boolean"],
+      [{ nativePassthrough: "on" }, "nativePassthrough must be a boolean"],
       [{ blockedSkills: "claude-api" }, "blockedSkills must be an array of non-empty strings, or null"],
       [{ blockedSkills: [""] }, "blockedSkills must be an array of non-empty strings, or null"],
       [{ blockedSkills: [1] }, "blockedSkills must be an array of non-empty strings, or null"],
@@ -703,11 +1350,20 @@ test("Claude Desktop profile GET, PUT and apply round-trip four-family assignmen
     expect(put.status).toBe(200);
     expect(loadConfig().claudeCode?.desktopProfile?.defaults.sonnet).toBe("mock/test-model");
 
-    const alias = loadConfig().claudeCode?.desktopProfile?.assignments["mock/test-model"]?.alias;
+    const savedProfile = loadConfig().claudeCode!.desktopProfile!;
+    const wireAlias = desktopProfiles.renderDesktopProfile(savedProfile, [{
+      route: "mock/test-model",
+      label: "test-model (mock)",
+    }])[0]!.name;
+    expect(wireAlias).not.toBe(savedProfile.assignments["mock/test-model"]!.alias);
     const discovery = await fetch(new URL("/v1/models?flavor=anthropic", server.url)).then(r => r.json()) as { data: Array<{ id: string }> };
-    expect(discovery.data.some(model => model.id === alias)).toBe(true);
+    expect(discovery.data.some(model => model.id === wireAlias)).toBe(true);
 
-    const apply = await fetch(new URL("/api/claude-desktop/apply", server.url), { method: "POST" });
+    const apply = await fetch(new URL("/api/claude-desktop/apply", server.url), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "gateway" }),
+    });
     expect(apply.status).toBe(200);
     const result = await apply.json() as { path: string; applied: boolean };
     expect(result.applied).toBe(true);
@@ -815,6 +1471,14 @@ test("Claude Desktop apply validates the mode body", async () => {
     expect(badProfile.status).toBe(400);
     expect(loadConfig()).toEqual(beforeBadProfile);
 
+    const badGatewayProfile = await fetch(new URL("/api/claude-desktop/apply", server.url), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "gateway", profile: { version: 2 } }),
+    });
+    expect(badGatewayProfile.status).toBe(400);
+    expect(loadConfig()).toEqual(beforeBadProfile);
+
     const hybrid = await fetch(new URL("/api/claude-desktop/apply", server.url), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -860,6 +1524,94 @@ test("Claude Desktop PUT rejects invalid JSON profile without mutating saved con
     expect(loadConfig()).toEqual(before);
   } finally {
     await server.stop(true);
+  }
+});
+
+test("Claude Desktop PUT clears applied markers when routing changes", async () => {
+  const server = startServer(0);
+  try {
+    const apply = await fetch(new URL("/api/claude-desktop/apply", server.url), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "static" }),
+    });
+    expect(apply.status).toBe(200);
+    expect(loadConfig().claudeCode?.desktopProfile?.appliedFingerprint).toBeString();
+
+    const state = await fetch(new URL("/api/claude-desktop", server.url)).then(r => r.json()) as Record<string, any>;
+    const edited = structuredClone(state.profile);
+    edited.assignments["mock/test-model"].family = "sonnet";
+    edited.defaults.opus = Object.keys(edited.assignments)
+      .filter(route => edited.assignments[route].family === "opus")
+      .sort()[0] ?? null;
+    edited.defaults.sonnet = "mock/test-model";
+
+    const put = await fetch(new URL("/api/claude-desktop", server.url), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ profile: edited }),
+    });
+    expect(put.status).toBe(200);
+    expect(loadConfig().claudeCode?.desktopProfile).not.toHaveProperty("appliedFingerprint");
+    expect(loadConfig().claudeCode?.desktopProfile).not.toHaveProperty("appliedAt");
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("Claude Desktop PUT preserves a newer applied marker committed during profile rebuilding", async () => {
+  const seeded = loadConfig();
+  const initialState = await buildClaudeDesktopState(seeded);
+  seeded.claudeCode = {
+    ...(seeded.claudeCode ?? {}),
+    desktopProfile: {
+      ...initialState.profile,
+      appliedFingerprint: "older-fingerprint",
+      appliedAt: "2026-09-23T00:00:00.000Z",
+    },
+  };
+  saveConfig(seeded);
+  // This standalone management snapshot has no live-config baseline. The old
+  // whole-snapshot save would therefore overwrite the newer disk marker.
+  const liveConfig = structuredClone(seeded);
+  const originalReconcile = desktopProfiles.reconcileDesktopProfile;
+  let builds = 0;
+  let injected = false;
+  const reconcile = spyOn(desktopProfiles, "reconcileDesktopProfile").mockImplementation((stored, models) => {
+    const profile = originalReconcile(stored, models);
+    builds += 1;
+    if (builds === 2) {
+      const concurrent = loadConfig();
+      concurrent.claudeCode = {
+        ...(concurrent.claudeCode ?? {}),
+        desktopProfile: {
+          ...concurrent.claudeCode!.desktopProfile!,
+          appliedFingerprint: "newer-fingerprint",
+          appliedAt: "2026-09-23T00:00:01.000Z",
+        },
+      };
+      saveConfig(concurrent);
+      injected = true;
+    }
+    return profile;
+  });
+  try {
+    const url = new URL("http://127.0.0.1:10100/api/claude-desktop");
+    const req = new Request(url, {
+      method: "PUT",
+      headers: { Host: url.host, "Content-Type": "application/json" },
+      body: JSON.stringify({ profile: initialState.profile }),
+    });
+    const put = await handleManagementAPI(req, url, liveConfig);
+    expect(put?.status).toBe(200);
+    expect(injected).toBe(true);
+    expect(loadConfig().claudeCode?.desktopProfile?.appliedFingerprint).toBe("newer-fingerprint");
+    expect(loadConfig().claudeCode?.desktopProfile?.appliedAt).toBe("2026-09-23T00:00:01.000Z");
+    expect(liveConfig.claudeCode?.desktopProfile?.appliedFingerprint).toBe("newer-fingerprint");
+    saveConfigPreservingClaudeCode(liveConfig);
+    expect(loadConfig().claudeCode?.desktopProfile?.appliedFingerprint).toBe("newer-fingerprint");
+  } finally {
+    reconcile.mockRestore();
   }
 });
 

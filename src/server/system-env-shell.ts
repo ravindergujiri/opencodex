@@ -1,8 +1,8 @@
 import { accessSync, constants, readFileSync, writeFileSync, unlinkSync, mkdirSync, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { getConfigDir } from "../config";
-import { resolveAutoContext, type AutoContextMode } from "../claude/context-windows";
-import { PROXY_MARKER, defaultAuthDetectDeps, detectClaudeAuth, ownAdmissionTokens, type AuthDetectDeps } from "../claude/auth-detect";
+import { claudeTierDisplayName, claudeToolSearchEnv, isClaudeTierLabelSlot, resolveAutoContext, type AutoContextMode } from "../claude/context-windows";
+import { PROXY_MARKER, defaultAuthDetectDeps, detectClaudeAuth, ownAdmissionTokens, resolveClaudeKeychainPresence, type AuthDetectDeps } from "../claude/auth-detect";
 import { resolveClaudeAuthMode } from "../claude/auth-mode";
 import { ANTHROPIC_PARENT_ENV_SLOTS, trustedNodeLauncherContext, type AnthropicParentEnvSlot } from "../cli/launcher-context";
 import type { OcxConfig } from "../types";
@@ -28,6 +28,16 @@ export type SystemEnvDeps = {
 };
 
 /**
+ * Resolve the Keychain source once, asynchronously, so the synchronous marker decision below
+ * never spawns `security` itself (#8161). A caller-supplied probe (a test seam) is kept as is.
+ */
+export async function withResolvedKeychainPresence(deps: SystemEnvDeps, authMode?: string): Promise<SystemEnvDeps> {
+  if (deps.authDetect?.keychainProbe) return deps;
+  const presence = await resolveClaudeKeychainPresence(authMode);
+  return { ...deps, authDetect: { ...deps.authDetect, keychainProbe: () => presence } };
+}
+
+/**
  * Bun may synthesize Anthropic variables from a project `.env` before this module runs.
  * Only values recorded by the plain-Node launcher are trusted as parent exports. Direct
  * Bun/service launches have no proof-bound slot list, so they fail closed and let the
@@ -51,6 +61,7 @@ function systemEnvAnthropicEnv(
 export function systemEnvMarkerMode(config: OcxConfig, deps: SystemEnvDeps = {}): "proxy" | "subscription" {
   const env = systemEnvAnthropicEnv(process.env, deps.preBunAnthropicSlots);
   const ownTokens = ownAdmissionTokens(config);
+  // Without a resolved Keychain source this reads `unknown` on macOS: subscription, never proxy.
   return resolveClaudeAuthMode(config, detectClaudeAuth({
     ...defaultAuthDetectDeps(env, ownTokens),
     ...(deps.authDetect ?? {}),
@@ -115,12 +126,16 @@ export function writeShellEnvFile(
   }
   for (const [name, value] of Object.entries(modelEnv)) {
     if (name === "ANTHROPIC_MODEL") continue;
-    lines.push(conditional(name, value));
+    // An alias tier slot carries its picker label (#6926) in the same branch, so the label is
+    // exported only when this file writes the slot and the shell has no label of its own.
+    const label = isClaudeTierLabelSlot(name) ? claudeTierDisplayName(value) : undefined;
+    lines.push(label === undefined
+      ? conditional(name, value)
+      : `${conditional(name, value)} && [ -z "\${${name}_NAME+x}" ] && export ${name}_NAME=${shellValue(label)}`);
   }
   const maxCtx = config.claudeCode?.maxContextTokens;
   if (typeof maxCtx === "number" && Number.isFinite(maxCtx) && maxCtx > 0) {
     lines.push(conditional("CLAUDE_CODE_MAX_CONTEXT_TOKENS", String(Math.floor(maxCtx))));
-    lines.push(conditional("DISABLE_COMPACT", "1"));
   }
   // Auto-context (devlog 260712 020): same contract as `ocx claude` / launchctl.
   const autoShell = auto ?? resolveAutoContext(config.claudeCode);
@@ -128,6 +143,10 @@ export function writeShellEnvFile(
   if (config.claudeCode?.alwaysEnableEffort === true) {
     lines.push(conditional("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "1"));
   }
+  // Tool-search deferral (#4838): opt-in, conditional like every other lever so a
+  // value already exported in the user's shell wins.
+  const toolSearch = claudeToolSearchEnv(config.claudeCode?.toolSearch);
+  if (toolSearch !== undefined) lines.push(conditional("ENABLE_TOOL_SEARCH", toolSearch));
   const shellEnvPath = getShellEnvFilePath();
   recordOwnedConfigPath(getConfigDir(), shellEnvPath);
   mkdirSync(getConfigDir(), { recursive: true, mode: 0o700 });

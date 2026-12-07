@@ -49,6 +49,7 @@
  * every OTHER call an upstream emits: the bridge removes only the web_search call it executes.
  */
 import { nextSseBlock, sseDataPayload } from "../server/sse-payload-rewrite";
+import { CLIENT_EXECUTED_CALL_TYPE_SET } from "../responses/client-tool-items";
 import { toolChoiceToolPredicate } from "../types";
 import type {
   OcxConfig,
@@ -63,6 +64,7 @@ import { buildWebSearchTool, WEB_SEARCH_TOOL_NAME } from "./synthetic-tool";
 import { safeWebSearchSources } from "./sources";
 import { runOllamaWebSearch } from "./ollama-executor";
 import { runAnthropicWebSearch } from "./anthropic-executor";
+import type { AuxiliaryModelSend } from "../lib/request-execution-budget";
 import { runXaiWebSearch, validateXaiSearchOptions } from "./xai-executor";
 import { runGeminiWebSearch } from "./gemini-executor";
 import { runExaWebSearch } from "./exa-executor";
@@ -75,6 +77,9 @@ import {
 } from "./sidecar-providers";
 import { providerDestinationConfigError } from "../lib/destination-policy";
 import { redactSecretString } from "../lib/redact";
+import { ExplicitBodyStallError } from "../lib/response-body-inactivity";
+import { rememberBridgeSearchReplay } from "../responses/bridge-search-replay-cache";
+import { withAnthropicHelperRefusal } from "../sidecar/auth";
 
 /** Canonical Ollama Cloud origin. The only origin the "ollama" backend derives on its own. */
 export const OLLAMA_CLOUD_ORIGIN = "https://ollama.com";
@@ -154,13 +159,7 @@ export const WEB_SEARCH_BRIDGE_MIXED_TOOLS_ERROR_CODE = "web_search_bridge_mixed
 export const WEB_SEARCH_BRIDGE_ERROR_CODE = "web_search_bridge_failed";
 
 /** Item types whose calls the CLIENT has to execute; any of them alongside a search is mixed. */
-const CLIENT_EXECUTED_ITEM_TYPES = new Set([
-  "function_call",
-  "custom_tool_call",
-  "local_shell_call",
-  "tool_search_call",
-  "computer_call",
-]);
+const CLIENT_EXECUTED_ITEM_TYPES = CLIENT_EXECUTED_CALL_TYPE_SET;
 
 export interface PassthroughWebSearchBridgePlan {
   /** Resolved executor id. Absent credential for that backend leaves the bridge disarmed. */
@@ -231,7 +230,7 @@ export function resolveOllamaWebSearchEndpoint(
 /** Credentials that may run a non-Ollama passthrough-bridge search. The key never rides the plan. */
 export interface PassthroughWebSearchBridgeAuth {
   openAiSidecar?: ResolvedOpenAiForwardSidecar;
-  anthropic?: { providerName: string; provider: OcxProviderConfig };
+  anthropic?: { providerName: string; provider: OcxProviderConfig; config: OcxConfig };
   xai?: { providerName: string; provider: OcxProviderConfig };
   gemini?: { providerName: string; provider: OcxProviderConfig };
   exaApiKey?: string;
@@ -245,12 +244,14 @@ export function resolvePassthroughWebSearchBridgeAuth(
   backend: ProviderWebSearchBridgeBackend | undefined,
   config: OcxConfig,
   openAiSidecar?: ResolvedOpenAiForwardSidecar,
+  parentProviderName?: string,
 ): PassthroughWebSearchBridgeAuth {
   switch (backend) {
     case "openai":
       return openAiSidecar ? { openAiSidecar } : {};
     case "anthropic": {
-      const anthropic = findAnthropicSidecarProvider(config);
+      // An unavailable selected pool leaves the bridge disarmed; it never fails the passthrough turn.
+      const anthropic = withAnthropicHelperRefusal("web-search", () => findAnthropicSidecarProvider(config, parentProviderName));
       return anthropic ? { anthropic } : {};
     }
     case "xai": {
@@ -378,10 +379,17 @@ export interface PassthroughWebSearchBridgeStreamOptions {
   send: (body: string) => Promise<Response>;
   execute: PassthroughWebSearchBridgeExecutor;
   /**
+   * Destination identity for the executed-search memo (#4587). When absent nothing is recorded,
+   * and the next turn replays the hosted cell exactly as it does today.
+   */
+  destinationScope?: string;
+  /**
    * Re-applies the caller's outbound body ceiling to a continuation body. Returns a refusal
    * message when the extended body may not be sent, or undefined when it is admitted.
    */
   checkOutboundBody?: (body: string) => string | undefined;
+  /** Releases request-scoped resources when the stream completes, fails, or is cancelled. */
+  onFinalize?: () => void;
   signal?: AbortSignal;
 }
 
@@ -820,6 +828,7 @@ export function createOllamaBridgeExecutor(
 
 /** Per-search credentials and sidecar settings. Secrets stay off the plan object. */
 export interface PassthroughWebSearchBridgeExecutorContext {
+  dispatchSidecarSend?: AuxiliaryModelSend;
   providerApiKey?: string;
   auth?: PassthroughWebSearchBridgeAuth;
   hostedTool?: Record<string, unknown>;
@@ -946,6 +955,7 @@ export function createPassthroughWebSearchBridgeExecutor(
           settings,
           querySignal,
           sidecar.recordOutcome,
+          sidecar.beforeDispatch,
         );
       }
       case "anthropic": {
@@ -959,6 +969,8 @@ export function createPassthroughWebSearchBridgeExecutor(
           anthropic.provider,
           settings,
           querySignal,
+          anthropic.config,
+          context.dispatchSidecarSend,
         );
       }
       case "xai": {
@@ -1034,6 +1046,12 @@ async function* bridgeStreamBlocks(
       const message = error instanceof Error ? error.message : String(error);
       // A held-event overflow is this proxy's own bound. Attributing it to an upstream read
       // failure would blame the provider for a refusal the bridge made.
+      // The operator's explicit stallTimeoutSec expiring is a stall, reported with the same
+      // `upstream_stall_timeout` terminal the relay and adapter paths use (#8206).
+      if (error instanceof ExplicitBodyStallError) {
+        yield* emit(state.failLegFrames("upstream_stall_timeout", message));
+        return;
+      }
       yield* emit(state.failLegFrames(
         WEB_SEARCH_BRIDGE_ERROR_CODE,
         error instanceof HeldCallBudgetExceededError
@@ -1094,11 +1112,22 @@ async function* bridgeStreamBlocks(
         outcome = await options.execute(queries, options.signal);
       }
       yield* emit(state.searchEndFrames(call, queries, outcome));
-      turns.push({
-        call,
-        // The model needs a readable result either way; an executor error is reported as the
-        // tool result rather than as a turn failure, so it can still answer without the search.
-        output: outcome.error ? "Web search failed: " + outcome.error : outcome.text,
+      // The model needs a readable result either way; an executor error is reported as the
+      // tool result rather than as a turn failure, so it can still answer without the search.
+      const output = outcome.error ? "Web search failed: " + outcome.error : outcome.text;
+      turns.push({ call, output });
+      // Record what a continuation leg WOULD put on the wire, whether or not this leg sends one
+      // (#4587). The caller keeps the hosted cell and replays it next turn; the pre-dispatch
+      // rewrite in the Responses adapter uses this to hand the destination back its own call and
+      // result instead of an item type it never produced. Recording the same text that
+      // appendBridgeSearchTurn would append is what keeps a replayed turn and a continued turn
+      // showing the destination one consistent conversation.
+      rememberBridgeSearchReplay(options.destinationScope, call.cellItemId, {
+        callId: call.callId,
+        sourceItemId: call.sourceItemId,
+        name: WEB_SEARCH_TOOL_NAME,
+        argumentsText: call.argumentsText,
+        output,
       });
     }
 
@@ -1170,21 +1199,36 @@ export function createPassthroughWebSearchBridgeStream(
   const aborted = (): boolean => cancelled || options.signal?.aborted === true;
   const iterator = bridgeStreamBlocks(options, aborted)[Symbol.asyncIterator]();
   const encoder = new TextEncoder();
+  let finalized = false;
+  const finalize = (): void => {
+    if (finalized) return;
+    finalized = true;
+    options.onFinalize?.();
+  };
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
         const next = await iterator.next();
         if (next.done) {
+          finalize();
           controller.close();
           return;
         }
         controller.enqueue(encoder.encode(next.value));
       } catch (error) {
+        finalize();
         controller.error(error);
       }
     },
     cancel(reason) {
       cancelled = true;
+      // Release request-scoped authority immediately. An async generator cannot
+      // process a queued return() while its active next() is blocked on an
+      // upstream read, so deferring finalize until that settles would hold the
+      // sidecar probe lease for as long as the abandoned upstream leg does.
+      // Optional chaining would also skip finalize entirely for an iterator
+      // with no return method.
+      finalize();
       void iterator.return?.(reason);
     },
   });

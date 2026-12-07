@@ -9,6 +9,7 @@ import {
   isSourceBuildVersion,
   readVersionCache,
   writeVersionCache,
+  writeFreshVersionCache,
   type VersionCache,
 } from "../../src/update/notify";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -46,6 +47,10 @@ describe("isNewer — latest channel", () => {
     expect(isNewer("2.9.1", "2.8.2-preview.20260731", "latest")).toBe(true);
     expect(isNewer("2.9.1", "2.9.1-preview.20260731", "latest")).toBe(false);
   });
+  test("a preview current with a publication attempt still compares by its base version", () => {
+    expect(isNewer("2.100.6", "2.100.5-preview.20261118.1", "latest")).toBe(true);
+    expect(isNewer("2.100.6", "2.100.6-preview.20261119.1", "latest")).toBe(false);
+  });
 });
 
 describe("isNewer — preview channel", () => {
@@ -63,6 +68,21 @@ describe("isNewer — preview channel", () => {
   });
   test("higher base preview beats lower base preview", () => {
     expect(isNewer("2.8.0-preview.1", "2.7.0-preview.9", "preview")).toBe(true);
+  });
+  test("dated previews with a publication attempt compare by date, then attempt", () => {
+    expect(isNewer("2.100.6-preview.20261119.1", "2.100.5-preview.20261118.1", "preview")).toBe(true);
+    expect(isNewer("2.100.6-preview.20261120.1", "2.100.6-preview.20261119.2", "preview")).toBe(true);
+    expect(isNewer("2.100.6-preview.20261119.2", "2.100.6-preview.20261119.1", "preview")).toBe(true);
+    expect(isNewer("2.100.6-preview.20261119.1", "2.100.6-preview.20261119.1", "preview")).toBe(false);
+    expect(isNewer("2.100.6-preview.20261119.1", "2.100.6-preview.20261119.2", "preview")).toBe(false);
+  });
+  test("an attempt suffix outranks the same date without one", () => {
+    expect(isNewer("2.100.6-preview.20261119.1", "2.100.6-preview.20261119", "preview")).toBe(true);
+    expect(isNewer("2.100.6-preview.20261119", "2.100.6-preview.20261119.1", "preview")).toBe(false);
+  });
+  test("a stable release is compared against a preview with a publication attempt (O3)", () => {
+    expect(isNewer("2.101.0", "2.100.6-preview.20261119.1", "preview")).toBe(true);
+    expect(isNewer("2.100.6", "2.100.6-preview.20261119.1", "preview")).toBe(false);
   });
 });
 
@@ -88,6 +108,18 @@ describe("version cache I/O", () => {
   test("returns null when the cached channel differs (stale-channel invalidation)", () => {
     writeVersionCache(base);
     expect(readVersionCache("preview")).toBeNull();
+  });
+
+  test("fresh write preserves dismissal only for the same version and channel", () => {
+    writeVersionCache({ ...base, dismissed_version: "2.7.0" });
+    writeFreshVersionCache("latest", "2.7.0", Date.parse("2026-09-24T00:00:00Z"));
+    expect(readVersionCache("latest")?.dismissed_version).toBe("2.7.0");
+    expect(readVersionCache("latest")?.last_checked_at).toBe("2026-09-24T00:00:00.000Z");
+    writeFreshVersionCache("latest", "2.7.1");
+    expect(readVersionCache("latest")?.dismissed_version).toBeUndefined();
+    writeVersionCache({ ...base, dismissed_version: "2.7.0" });
+    writeFreshVersionCache("preview", "2.7.0-preview.1");
+    expect(readVersionCache("preview")?.dismissed_version).toBeUndefined();
   });
 
   test("missing cache reads as null", () => {
@@ -123,6 +155,14 @@ describe("getUpgradeVersionForPopup", () => {
 describe("cli wiring", () => {
   const root = pathToFileURL(repoRoot() + "/");
   const readText = (p: string) => Bun.file(new URL(p, root)).text();
+
+  test("pre-bind prompt reads cache without launching a second refresh", async () => {
+    const source = await readText("src/update/notify.ts");
+    const body = source.split("export async function maybeShowUpdatePrompt(): Promise<void> {")[1];
+    expect(body).toBeDefined();
+    expect(body).toContain("readVersionCache(channel)");
+    expect(body).not.toContain("triggerBackgroundRefreshIfStale(channel, cache)");
+  });
 
   test("update prompt runs before the server binds a port", async () => {
     const cli = await readText("src/cli/index.ts");

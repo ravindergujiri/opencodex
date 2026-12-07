@@ -15,6 +15,24 @@ import { mapReasoningEffort } from "../../src/reasoning-effort";
 import { nativeEffortClamp } from "../../src/codex/catalog";
 import type { OcxConfig, OcxParsedRequest } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { prepareEffortNormalization } from "../../src/server/effort-policy";
+import { normalizeThinkingOptions } from "../../src/clients/reasoning-controls";
+
+test("a toggle-only client's choice survives strength policy and is restored on fallback", () => {
+  const provider = { adapter: "openai-chat", baseUrl: "https://fixture.invalid/v1", modelCapabilities: {
+    fixed: { supportsReasoning: true, supportsThinkingToggle: true, supportsReasoningEffort: false, defaultThinkingEnabled: true },
+  } };
+  const parsed = makeParsed("none");
+  prepareEffortNormalization(parsed, { providerName: "fixture", modelId: "fixed" });
+  normalizeThinkingOptions(provider, "fixed", parsed.options);
+  expect(parsed.options.thinkingEnabled).toBe(false);
+  expect(parsed.options.reasoning).toBeUndefined();
+  applyEffortCap(parsed, new Headers(), makeConfig({ effortCap: "low" }), []);
+  expect(parsed.options.thinkingEnabled).toBe(false);
+  prepareEffortNormalization(parsed, { providerName: "fixture", modelId: "adjustable" });
+  expect(parsed.options.thinkingEnabled).toBeUndefined();
+  expect(parsed.options.reasoning).toBe("none");
+});
 
 const savedHome = process.env.OPENCODEX_HOME;
 const savedCodexHome = process.env.CODEX_HOME;
@@ -347,6 +365,18 @@ describe("effortCapAppliesTo (caps are a v2-feature gate)", () => {
     expect(collabSurface(parsed)).toBe("v1");
     // applyEffortCap itself is surface-unaware; handleResponses consults the gate.
     expect(effortCapAppliesTo("v1", new Headers(), makeConfig({ effortCap: "high" }))).toBe(false);
+  });
+
+  test("mode v1 disables caps unless a per-model entry puts a model on v2 (#8953)", () => {
+    const v1 = makeConfig({ effortCap: "high", multiAgentMode: "v1" });
+    expect(effortCapAppliesTo("v2", new Headers(), v1)).toBe(false);
+    for (const mode of ["v2", "v2-plaintext"] as const) {
+      const mixed = makeConfig({ effortCap: "high", multiAgentMode: "v1", multiAgentModeByModel: { "gpt-5.6-sol": mode } });
+      expect(effortCapAppliesTo("v2", new Headers(), mixed)).toBe(true);
+      expect(effortCapAppliesTo("v1", new Headers(), mixed)).toBe(false);
+    }
+    const onlyV1 = makeConfig({ effortCap: "high", multiAgentMode: "v1", multiAgentModeByModel: { "xai/grok-4.7": "v1" } });
+    expect(effortCapAppliesTo("v2", new Headers(), onlyV1)).toBe(false);
   });
 
   test("plain main turn (no collab tools, no child headers) — gate refuses", () => {

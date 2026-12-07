@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { basename } from "node:path";
 import {
   cleanupSupersededResponseSpillPublication,
   createResponseSpillPublicationControl,
@@ -10,12 +11,14 @@ import {
   responseSpillNow,
   type ResponseSpillPublicationControl,
   type ResponseSpillRef,
+  setResponseSpillUnlinkFailureObserver,
   writeResponseSpillDurably,
   writeResponseSpillDurablyAsync,
 } from "../spill-store";
 import { enforceAppOwnedMemoryBudget } from "../../lib/app-owned-memory";
 import {
   admissionCounters,
+  noteSpillCapacityRefusal,
   noteSpillWriteFailure,
   noteSpillWriteSuccess,
   spillAclMemoRefusalOrigin,
@@ -37,11 +40,11 @@ export interface SpillQueueStore {
   currentEntry(id: string): StoredResponseState | undefined;
   residentEntries(): Array<[string, StoredResponseState]>;
   recomputeOldestResident(): void;
-  schedulePersist(): void;
   pruneResponses(): void;
   accountedResponseSpillBytes(): number;
   spillByteCap(): number;
-  enforceSpilledResponseBudget(): number;
+  /** No argument: plain cap pruning. A number (0 included): admission reclaim of that headroom. */
+  enforceSpilledResponseBudget(requiredHeadroomBytes?: number): number;
   terminalizationMaxPasses(): number;
 }
 
@@ -121,6 +124,8 @@ function chargeUnreclaimableSpillPath(path: string | null | undefined, bytes: nu
   if (!path || bytes <= 0) return;
   unreclaimableSpillPaths.set(path, bytes);
 }
+// A failed unlink of an installed or deferred spill leaves a real file too; price it the same way.
+setResponseSpillUnlinkFailureObserver(chargeUnreclaimableSpillPath);
 
 /** Drop charges for paths that have since disappeared; returns the surviving total. */
 function reconcileUnreclaimableSpillPaths(): number {
@@ -187,9 +192,11 @@ function spillPayloadForResident(candidate: ResidentResponseState): Parameters<t
   return {
     createdAt: candidate.createdAt,
     ...(candidate.clientThreadId ? { clientThreadId: candidate.clientThreadId } : {}),
+    ...(candidate.replayOwnerKey ? { replayOwnerKey: candidate.replayOwnerKey } : {}),
     items: candidate.items,
     ...(candidate.providerOutputStart !== undefined ? { providerOutputStart: candidate.providerOutputStart } : {}),
     ...(candidate.providers ? { providers: candidate.providers } : {}),
+    ...(candidate.unforcedStoreFalse ? { unforcedStoreFalse: candidate.unforcedStoreFalse } : {}),
   };
 }
 
@@ -254,7 +261,6 @@ async function runPendingResponseSpill(job: PendingResponseSpill): Promise<void>
     releasePendingResponseSpill(job);
     requireStore().recomputeOldestResident();
     if (!cancelled) {
-      requireStore().schedulePersist();
       requireStore().pruneResponses();
       enforceAppOwnedMemoryBudget();
     }
@@ -266,6 +272,11 @@ export function queuePendingResponseSpill(
   candidate: ResidentResponseState,
   options: { supersededSpill?: ResponseSpillRef; directAdmission?: boolean } = {},
 ): void {
+  if (candidate.connectionOwned === true) {
+    // Refuse without changing the map or a foreign pending publication for this id.
+    // The state owner's memory-pressure and close paths perform scoped eviction.
+    return;
+  }
   const inheritedSpill = cancelPendingResponseSpill(id) ?? options.supersededSpill;
   if (pendingResponseSpillBytes + candidate.sizeBytes > MAX_PENDING_RESPONSE_SPILL_BYTES) {
     noteSpillWriteFailure(null, "ECAPACITY");
@@ -284,9 +295,10 @@ export function queuePendingResponseSpill(
   // against a total that is short by a whole envelope.
   const inheritedBytes = inheritedSpill?.payloadBytes ?? 0;
   if (requireStore().accountedResponseSpillBytes() + footprint + inheritedBytes > requireStore().spillByteCap()) {
-    requireStore().enforceSpilledResponseBudget();
+    // An envelope over the replay ceiling ends in EFBIG anyway; never evict a continuation for it.
+    if (footprint / 2 <= responseSpillPayloadCap()) requireStore().enforceSpilledResponseBudget(footprint + inheritedBytes);
     if (requireStore().accountedResponseSpillBytes() + footprint + inheritedBytes > requireStore().spillByteCap()) {
-      noteSpillWriteFailure(null, "ECAPACITY");
+      noteSpillCapacityRefusal();
       requireStore().replaceWithSpillFailure(id, candidate);
       requireStore().deferSupersededSpill(inheritedSpill);
       return;
@@ -319,6 +331,11 @@ export function replaceWithPendingResponseSpill(
   expected: StoredResponseState | undefined,
   options: { directAdmission?: boolean } = {},
 ): boolean {
+  if (candidate.connectionOwned === true) {
+    // Only the state owner's transactional admission validates liveness, applies limits,
+    // and indexes these residents for socket-close cleanup. No spill seam may install one.
+    return false;
+  }
   const inheritedSpill = pendingResponseSpillById.get(id)?.supersededSpill
     ?? (expected?.kind === "spill" ? expected.spill : undefined);
   if (!requireStore().replaceMapEntry(id, candidate, expected)) return false;
@@ -419,10 +436,11 @@ function installShutdownFallbackSpill(
     // over budget. `replaceWithSpillFailure` is the same fail-closed ending the budget
     // exhaustion path uses, so replay reports `spill_failed` and the client resends.
     if (requireStore().accountedResponseSpillBytes() + supersededBytes > requireStore().spillByteCap()) {
-      requireStore().enforceSpilledResponseBudget();
+      // The footprint is already reserved above, so only the superseded generation is extra room.
+      if (footprint / 2 <= responseSpillPayloadCap()) requireStore().enforceSpilledResponseBudget(supersededBytes);
       if (requireStore().accountedResponseSpillBytes() + supersededBytes > requireStore().spillByteCap()) {
         if (requireStore().currentEntry(job.id) === candidate) {
-          noteSpillWriteFailure(null, "ECAPACITY");
+          noteSpillCapacityRefusal();
           requireStore().replaceWithSpillFailure(job.id, candidate);
           requireStore().deferSupersededSpill(job.supersededSpill);
         }
@@ -519,6 +537,7 @@ function stopAtShutdownTerminalizationPassLimit(
   }
   for (const [id, state] of requireStore().residentEntries()) {
     if (state.kind !== "resident") continue;
+    if (state.connectionOwned === true) { requireStore().deleteEntry(id); continue; }
     noteSpillWriteFailure(null, "ELOOP");
     requireStore().replaceWithSpillFailure(id, state);
   }
@@ -656,6 +675,21 @@ export function spillQueueHoldsResidentCandidate(id: string, state: ResidentResp
 /** Superseded generation a queued job will replace, if one is already parked on it. */
 export function spillQueueSupersededSpillFor(id: string): ResponseSpillRef | undefined {
   return pendingResponseSpillById.get(id)?.supersededSpill;
+}
+
+/**
+ * File names an orphan sweep must keep: each queued job's superseded generation,
+ * its in-flight temp, and its destination — all still owned but not yet named by
+ * `states` or `pendingSpillUnlinks`.
+ */
+export function spillQueueReferencedSpillFileNames(): Set<string> {
+  const names = new Set<string>();
+  for (const job of pendingResponseSpills) {
+    if (job.supersededSpill) names.add(job.supersededSpill.fileName);
+    if (job.publicationControl.tempPath) names.add(basename(job.publicationControl.tempPath));
+    if (job.publicationControl.destinationPath) names.add(basename(job.publicationControl.destinationPath));
+  }
+  return names;
 }
 
 /** Test-only: release queued jobs and zero the queue-owned byte accounting. */

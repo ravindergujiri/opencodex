@@ -26,6 +26,7 @@ import { isEagerRelaySseResponse } from "../../src/server/relay";
 import { sendResponseToWebSocket, type WsData } from "../../src/server/ws-bridge";
 import { installIsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { INTERNAL_DEADLINE_MS, SERVER_BUDGET_MS } from "../helpers/test-budget";
 
 const provider: OcxProviderConfig = {
@@ -116,6 +117,8 @@ async function exerciseSpawnReporter(path: ReporterPath): Promise<void> {
   const home = mkdtempSync(join(tmpdir(), "ocx-incomplete-quota-"));
   const codexHome = installIsolatedCodexHome("ocx-incomplete-quota-codex-");
   process.env.OPENCODEX_HOME = home;
+  // Taken after this reporter installs its home so every direct dispatch owns its journal.
+  const releaseSpendHome = acquireOwnedSpendHome();
   const accountId = "incomplete-quota-endpoint";
   const model = "gpt-test";
   const config: OcxConfig = {
@@ -303,6 +306,8 @@ async function exerciseSpawnReporter(path: ReporterPath): Promise<void> {
     expect(wsDispatches).toBe(path === "guarded-ws" ? 2 : 0);
     expect(httpDispatches).toBe(path === "guarded-ws" ? 0 : 2);
   } finally {
+    // Released before restoring or removing the home so the lease files are not left open.
+    releaseSpendHome();
     client?.close();
     await endpoint.stop(true);
     await upstream.stop(true);
@@ -334,4 +339,20 @@ describe("incomplete quota endpoint reporter wiring", () => {
   test.skipIf(process.platform === "win32")("regular native SSE reporter updates spawn health only for quota incomplete", async () => {
     await exerciseSpawnReporter("native-sse");
   }, { timeout: SERVER_BUDGET_MS });
+});
+
+test("caller-owned main streamed terminal releases only on a refusal", async () => {
+  const { requestOwnedAffinityKey, captureRequestOwnedAffinityBindings } = await import("../../src/codex/request-owned-affinity");
+  const { bindThreadAffinity, getThreadAffinity, peekPendingReleaseReason, affinityAfterRelease } = await import("../../src/codex/routing/thread-affinity");
+  const key = requestOwnedAffinityKey(new Headers({ authorization: "Bearer stream-test", "session-id": "s", "thread-id": "t" }))!;
+  clearThreadAccountMap(); bindThreadAffinity(key, "__main__", Date.now(), "shared");
+  const ctx: CodexAuthContext = { kind: "main", accountId: null, affinityKey: key, affinityBindingSnapshot: captureRequestOwnedAffinityBindings(key, "shared", "gpt-test") };
+  const record = codexForwardTerminalOutcomeRecorder(getDefaultConfig(), ctx, provider, "gpt-test", { model: "gpt-test", provider: "openai" });
+  expect(record).toBeDefined();
+  record!("completed");
+  expect(getThreadAffinity(key, "shared")?.accountId).toBe("__main__");
+  record!("incomplete", 429);
+  expect(getThreadAffinity(key, "shared")).toBeUndefined();
+  expect(peekPendingReleaseReason(key)).toBe("quota_refusal");
+  affinityAfterRelease(key, "quota_refusal"); clearThreadAccountMap();
 });

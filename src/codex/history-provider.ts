@@ -1,10 +1,13 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { zstdDecompressSync } from "node:zlib";
+import { parseSessionMetaLine, type ParsedSessionMeta } from "./history-rollout-read";
+export { MAX_ROLLOUT_ZST_DECOMPRESSED_BYTES, readThreadFieldsFromRollout, type RolloutThreadFields } from "./history-rollout-read";
 import { Database } from "bun:sqlite";
 import { resolveCodexStateDbPath } from "./paths";
+import { openCodexStateForPreflight } from "./history-state-open";
 import { atomicWriteFile, getConfigDir } from "../config";
+import { sameFileIdentity, statTimeMs, type FileIdentity } from "../lib/file-identity";
 import {
   CODEX_HISTORY_RESUMABLE_SOURCES,
   codexHistoryBackupId,
@@ -14,13 +17,6 @@ import {
   type CodexHistoryBackupEntry,
   type CodexHistoryBackupManifest,
 } from "./history-manifest";
-
-/**
- * Cap for decompressing a lone `.jsonl.zst` rollout during quarantine restore.
- * Bounds peak memory while reconstructing thread rows; never write the decoded
- * JSONL to disk.
- */
-export const MAX_ROLLOUT_ZST_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
 
 /**
  * The manifest that shadows one state database.
@@ -170,21 +166,28 @@ type FirstLineProviderPlan =
 function readFirstRolloutLine(fd: number): string | null {
   // session_meta lines embed base_instructions and can be tens of KB; grow until the line
   // actually ends rather than imposing a small fixed probe that would reject valid history.
+  // Chunks are joined once. Concatenating the accumulated buffer on every read copied a
+  // multi-megabyte line once per chunk, the same quadratic the tail reader below avoids.
   const CHUNK = 1 << 16;
   const MAX_FIRST_LINE = 1 << 24;
-  let collected = Buffer.alloc(0);
+  const chunks: Buffer[] = [];
+  let collected = 0;
   let nlIndex = -1;
   let pos = 0;
   while (nlIndex === -1) {
     const chunk = Buffer.alloc(CHUNK);
     const read = readSync(fd, chunk, 0, CHUNK, pos);
     if (read === 0) break;
-    collected = Buffer.concat([collected, chunk.subarray(0, read)]);
-    nlIndex = collected.indexOf(0x0a);
+    const slice = chunk.subarray(0, read);
+    const localNl = slice.indexOf(0x0a);
+    if (localNl !== -1) nlIndex = collected + localNl;
+    chunks.push(slice);
+    collected += read;
     pos += read;
-    if (collected.length > MAX_FIRST_LINE) return null;
+    if (collected > MAX_FIRST_LINE) return null;
   }
-  return nlIndex === -1 ? null : collected.subarray(0, nlIndex).toString("utf8");
+  if (nlIndex === -1) return null;
+  return Buffer.concat(chunks, collected).subarray(0, nlIndex).toString("utf8");
 }
 
 /**
@@ -197,29 +200,36 @@ function readFirstRolloutLine(fd: number): string | null {
  * after such a migration carries an ordinal, so the newest records are where
  * the evidence is.
  *
- * One read of a fixed window from EOF, split once. An earlier draft grew the
- * window chunk by chunk and re-decoded the accumulated buffer on every
- * iteration, which is quadratic: a rollout whose only `session_meta` sits at
- * the top would have decoded and split up to the whole window ~256 times. The
- * window is a cap, not a target — it is not walked and it is not the file.
- *
- * Returns `null` only when the file cannot be measured, which the caller
- * treats as an unreadable record rather than a writable rollout.
+ * Inspect records touching the last 1 MiB, including the record crossing
+ * its left boundary. A short compensating metadata append can follow it.
  */
 const ROLLOUT_TAIL_WINDOW_BYTES = 1 << 20;
+const MAX_ROLLOUT_TAIL_BYTES = 1 << 24;
 
 function readRolloutTailCompleteLines(fd: number): string[] | null {
   const size = Number(fstatSync(fd).size);
-  if (!Number.isFinite(size) || size < 0) return null;
-  if (size === 0) return [];
-  const start = Math.max(0, size - ROLLOUT_TAIL_WINDOW_BYTES);
+  if (!Number.isSafeInteger(size) || size <= 0) return null;
+  let start = Math.max(0, size - ROLLOUT_TAIL_WINDOW_BYTES);
+  const floor = Math.max(0, size - MAX_ROLLOUT_TAIL_BYTES - 1);
+  let step = 4096;
+  while (start > floor) {
+    const length = Math.min(start - floor, step);
+    start -= length;
+    const prefix = Buffer.alloc(length);
+    if (readSync(fd, prefix, 0, length, start) !== length) return null;
+    const newline = prefix.lastIndexOf(0x0a);
+    if (newline !== -1) {
+      start += newline + 1;
+      break;
+    }
+    step *= 2;
+  }
+  if (size - start > MAX_ROLLOUT_TAIL_BYTES) return null;
   const window = Buffer.alloc(size - start);
-  const read = readSync(fd, window, 0, window.length, start);
-  if (read === 0) return [];
-  const lines = window.subarray(0, read).toString("utf8").split("\n");
-  // Unless the window reached BOF, the first element starts mid-record (and
-  // possibly mid-codepoint), so it is not a complete line.
-  return (start === 0 ? lines : lines.slice(1)).filter(line => line.length > 0);
+  if (readSync(fd, window, 0, window.length, start) !== window.length) return null;
+  // The writer appends a JSON line without a leading separator.
+  if (window.at(-1) !== 0x0a) return null;
+  return window.toString("utf8").split("\n").filter(line => line.length > 0);
 }
 
 function planFirstLineProvider(firstLine: string, expectedId: string, provider: string): FirstLineProviderPlan {
@@ -273,15 +283,15 @@ function readFirstLineProviderValue(path: string, expectedId: string): string | 
 
 function patchFirstLineProviderInPlace(
   path: string, expectedId: string, provider: string,
-  expectedIdentity: { dev: number | bigint; ino: number | bigint },
+  expectedIdentity: FileIdentity,
 ): FirstLineProviderResult {
   historyAppendHooks?.beforeFirstLineOpen?.(path);
   const fd = openSync(path, "r+");
   try {
     const assertIdentity = (): void => {
       assertHistoryDescriptorIdentity(path, fd);
-      const held = fstatSync(fd);
-      if (held.dev !== expectedIdentity.dev || held.ino !== expectedIdentity.ino) {
+      const held = fstatSync(fd, { bigint: true });
+      if (!sameFileIdentity(held, expectedIdentity)) {
         throw new CodexHistoryIntegrityError("history_rollout_identity_changed");
       }
     };
@@ -340,6 +350,25 @@ class CodexHistoryIntegrityError extends Error {
  */
 export const HISTORY_RELABEL_STANDS_DOWN = "history_paginated_requires_native_writer";
 
+/**
+ * The narrower reason: a provider-table transition found an `openai`-tagged row Codex has
+ * already paginated. It is not a plain stand-down, because the transition also takes the root
+ * `openai_base_url` out, and that combination would send the conversation to Codex's built-in
+ * OpenAI endpoint rather than this proxy.
+ *
+ * A constant for the same reason as the one above: `src/codex/inject/paginated-openai-compat.ts`
+ * decides what to do about it, and a literal repeated in two files is how the pair drifts apart.
+ */
+export const HISTORY_PAGINATED_OPENAI_NEEDS_ROOT_OVERRIDE = "history_paginated_openai_requires_native_writer";
+
+/**
+ * The same paginated `openai` rows, found while the resolved Codex is 0.166 or later (#8191).
+ * Those builds resume or list a thread only under the provider it was created with, so the retained
+ * root override no longer keeps these rows reachable once the default provider changes. A hard
+ * refusal: nothing is relabeled or rewritten, and the transition does not happen.
+ */
+export const HISTORY_PAGINATED_OPENAI_PROVIDER_LOCKED = "history_paginated_openai_provider_locked";
+
 function assertLegacyHistoryRecord(line: string): void {
   let value: unknown;
   try { value = JSON.parse(line); } catch { throw new CodexHistoryIntegrityError("history_rollout_record_invalid"); }
@@ -354,10 +383,10 @@ function assertLegacyHistoryRecord(line: string): void {
 }
 
 function assertHistoryDescriptorIdentity(path: string, fd: number): void {
-  const held = fstatSync(fd);
-  let current: ReturnType<typeof lstatSync>;
-  try { current = lstatSync(path); } catch { throw new CodexHistoryIntegrityError("history_rollout_identity_changed"); }
-  if (!current.isFile() || current.isSymbolicLink() || current.dev !== held.dev || current.ino !== held.ino) {
+  const held = fstatSync(fd, { bigint: true });
+  let current: import("node:fs").BigIntStats;
+  try { current = lstatSync(path, { bigint: true }); } catch { throw new CodexHistoryIntegrityError("history_rollout_identity_changed"); }
+  if (!current.isFile() || current.isSymbolicLink() || !sameFileIdentity(current, held)) {
     throw new CodexHistoryIntegrityError("history_rollout_identity_changed");
   }
 }
@@ -371,8 +400,25 @@ let historyAppendHooks: {
 } | undefined;
 export function setHistoryAppendHooksForTests(hooks: typeof historyAppendHooks): void { historyAppendHooks = hooks; }
 
+function hasLegacyRolloutFile(path: string): boolean {
+  if (!path) return false;
+  if (existsSync(path)) {
+    if (path.endsWith(".jsonl.zst")) throw new CodexHistoryIntegrityError("history_rollout_uninspectable");
+    return true;
+  }
+  // Codex can retain the plain path in SQLite while storing its compressed sibling.
+  if (path.endsWith(".jsonl") && existsSync(path + ".zst")) {
+    throw new CodexHistoryIntegrityError("history_rollout_uninspectable");
+  }
+  return false;
+}
+
+function tolerateMissingRollout(error: unknown, path: string): void {
+  if ((error as NodeJS.ErrnoException)?.code !== "ENOENT" || hasLegacyRolloutFile(path)) throw error;
+}
+
 function assertLegacyHistoryWritable(path: string, heldFd?: number): void {
-  if (!path || !existsSync(path)) return;
+  if (!hasLegacyRolloutFile(path)) return;
   const fd = heldFd ?? openSync(path, "r");
   try {
     assertHistoryDescriptorIdentity(path, fd);
@@ -385,8 +431,7 @@ function assertLegacyHistoryWritable(path: string, heldFd?: number): void {
     // cloned ordinal-0 append. Inspect a bounded window of the newest records
     // and refuse before any mutation of the rollout, the row, or the manifest.
     const tail = readRolloutTailCompleteLines(fd);
-    if (tail === null) throw new CodexHistoryIntegrityError("history_rollout_record_invalid");
-    if (tail.length === 0) return;
+    if (!tail?.length) throw new CodexHistoryIntegrityError("history_rollout_uninspectable");
     const last = tail[tail.length - 1];
     if (!last) throw new CodexHistoryIntegrityError("history_rollout_record_invalid");
     if (last !== first) assertLegacyHistoryRecord(last);
@@ -433,27 +478,66 @@ export function preflightCodexHistoryInjection(
     if (!existsSync(resolvedPath)) {
       return restoreEntries.length > 0 ? "history_state_database_missing" : null;
     }
-    db = new Database(resolvedPath, { readonly: true });
+    // Read-only, and narrowed so a cleanly-closed WAL store is inspected rather than refused
+    // (#4943). The open order is the safety property; see history-state-open.ts.
+    db = openCodexStateForPreflight(resolvedPath);
     const columns = db.query<{ name: string }, []>("PRAGMA table_info(threads)").all();
     const paginatedColumn = columns.some(column => column.name === "history_mode");
     if (paginatedColumn && restoreEntries.length > 0) return HISTORY_RELABEL_STANDS_DOWN;
     for (const entry of restoreEntries) assertLegacyHistoryWritable(entry.rolloutPath);
-    const rows = db.query<{ rollout_path: string; history_mode: string | null }, []>(`
-      SELECT rollout_path, ${paginatedColumn ? "history_mode" : "NULL AS history_mode"}
+    const rows = db.query<{ rollout_path: string; history_mode: string | null; model_provider: string }, []>(`
+      SELECT rollout_path, ${paginatedColumn ? "history_mode" : "NULL AS history_mode"}, model_provider
       FROM threads
       WHERE ${providerTableMode
         ? resumeHistory ? "model_provider IN ('openai', 'opencodex')" : "0"
         : "model_provider = 'opencodex'"}
     `).all();
+    // No ORDER BY: a paginated opencodex row can precede a paginated openai one, so the
+    // verdict waits for the full scan instead of standing down on the first paginated row.
+    let foundPaginatedRow = false;
+    let foundPaginatedOpenaiRow = false;
     for (const row of rows) {
-      if (paginatedColumn || row.history_mode === "paginated") return HISTORY_RELABEL_STANDS_DOWN;
+      if (paginatedColumn || row.history_mode === "paginated") {
+        foundPaginatedRow = true;
+        // A provider-table transition removes the root openai_base_url, and a row already
+        // paginated cannot be relabeled: standing it down would route the openai-tagged
+        // thread to Codex's built-in OpenAI endpoint. A still-legacy row only stands down.
+        if (providerTableMode && row.history_mode === "paginated" && row.model_provider === "openai") {
+          foundPaginatedOpenaiRow = true;
+        }
+        continue;
+      }
       assertLegacyHistoryWritable(row.rollout_path);
     }
-    return null;
+    if (foundPaginatedOpenaiRow) return HISTORY_PAGINATED_OPENAI_NEEDS_ROOT_OVERRIDE;
+    return foundPaginatedRow ? HISTORY_RELABEL_STANDS_DOWN : null;
   } catch (error) {
     return error instanceof CodexHistoryIntegrityError
       ? error.message
       : "history_injection_preflight_unavailable";
+  } finally {
+    db?.close();
+  }
+}
+
+/**
+ * Read-only: does this store hold an `openai`-tagged thread Codex has already paginated (#8191)?
+ * For a transition whose preflight scans no rows (client compaction relabels nothing) but which
+ * still makes `opencodex` the default provider. Null when the store cannot be read.
+ */
+export function hasPaginatedOpenaiThreads(stateDbPath?: string): boolean | null {
+  let db: Database | undefined;
+  try {
+    const resolvedPath = stateDbPath ?? resolveCodexStateDbPath();
+    if (!existsSync(resolvedPath)) return false;
+    db = openCodexStateForPreflight(resolvedPath);
+    const columns = db.query<{ name: string }, []>("PRAGMA table_info(threads)").all();
+    if (!columns.some(column => column.name === "history_mode")) return false;
+    return db.query<{ hit: number }, []>(
+      "SELECT 1 AS hit FROM threads WHERE model_provider = 'openai' AND history_mode = 'paginated' LIMIT 1",
+    ).get() !== null;
+  } catch {
+    return null;
   } finally {
     db?.close();
   }
@@ -671,8 +755,8 @@ function inspectBackupForNoop(path: string, stateDbPath: string): StrictBackupIn
 
 function historyFileIdentity(path: string): string | null {
   try {
-    const stat = statSync(path);
-    return [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
+    const stat = statSync(path, { bigint: true });
+    return [stat.dev, stat.ino, Number(stat.size), statTimeMs(stat.mtimeNs), statTimeMs(stat.ctimeNs)].join(":");
   } catch {
     return null;
   }
@@ -1018,24 +1102,6 @@ function assertRestoreReadback(
   }
 }
 
-interface ParsedSessionMeta {
-  record: { type?: unknown; timestamp?: unknown; payload: { model_provider?: unknown; source?: unknown } & Record<string, unknown> };
-}
-
-/** Parse one JSONL line into a `session_meta` record, or null if it isn't one. */
-function parseSessionMetaLine(line: string): ParsedSessionMeta | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(line);
-  } catch {
-    return null;
-  }
-  if (!parsed || typeof parsed !== "object") return null;
-  const record = parsed as ParsedSessionMeta["record"];
-  if (record.type !== "session_meta" || !record.payload || typeof record.payload !== "object") return null;
-  return { record };
-}
-
 /**
  * Find the LAST `session_meta` line in a rollout, mirroring the app's last-writer-wins fold
  * (codex-rs `apply_session_meta_from_item`). We base our patch on the most recent metadata so we
@@ -1105,142 +1171,6 @@ function compensateConcurrentSessionMetaAppend(
 }
 
 /**
- * Fields needed to re-insert a production-shaped `threads` row from a rollout JSONL when a
- * Phase-2 quarantine predates full `satellite-backup.json` thread snapshots.
- *
- * Uses the same last-writer-wins `session_meta` fold as {@link readLatestSessionMeta}, plus the
- * first user-message preview (codex-rs `list.rs` / `EventMsg::UserMessage` path).
- */
-export interface RolloutThreadFields {
-  id: string;
-  modelProvider: string;
-  source: string;
-  firstUserMessage: string;
-  hasUserEvent: number;
-  cwd?: string;
-  historyMode?: string;
-  cliVersion?: string;
-}
-
-function textFromContentParts(content: unknown): string | null {
-  if (typeof content === "string" && content.trim()) return content.trim();
-  if (!Array.isArray(content)) return null;
-  const parts: string[] = [];
-  for (const part of content) {
-    if (!part || typeof part !== "object") continue;
-    const p = part as Record<string, unknown>;
-    if (typeof p.text === "string" && p.text.trim()) parts.push(p.text.trim());
-    else if (typeof p.input_text === "string" && p.input_text.trim()) parts.push(p.input_text.trim());
-  }
-  const joined = parts.join("\n").trim();
-  return joined || null;
-}
-
-/** Extract the first user-message preview from a rollout line, or null. */
-function extractUserMessagePreview(line: string): string | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(line);
-  } catch {
-    return null;
-  }
-  if (!parsed || typeof parsed !== "object") return null;
-  const record = parsed as { type?: unknown; payload?: unknown };
-  const payload = record.payload;
-  if (!payload || typeof payload !== "object") return null;
-  const p = payload as Record<string, unknown>;
-
-  if (record.type === "event_msg") {
-    // codex-rs EventMsg::UserMessage — payload.type is "user_message" (or omitted in fixtures).
-    if (p.type === "user_message" || typeof p.message === "string") {
-      if (typeof p.message === "string" && p.message.trim()) return p.message.trim();
-      const fromContent = textFromContentParts(p.content);
-      if (fromContent) return fromContent;
-    }
-    return null;
-  }
-
-  if (record.type === "response_item") {
-    if (p.type === "message" && p.role === "user") {
-      return textFromContentParts(p.content);
-    }
-  }
-  return null;
-}
-
-/**
- * Reconstruct thread identity + listing fields from a staged/restored rollout JSONL.
- * Returns null when the file is missing or has no parseable `session_meta`.
- *
- * Accepts plain `.jsonl` or a lone `.jsonl.zst` (legacy Phase-2 quarantine). Compressed
- * rollouts are decompressed in memory with {@link MAX_ROLLOUT_ZST_DECOMPRESSED_BYTES};
- * no decompressed copy is written to disk.
- */
-export function readThreadFieldsFromRollout(path: string): RolloutThreadFields | null {
-  if (!path || !existsSync(path)) return null;
-  let raw: string;
-  try {
-    raw = path.endsWith(".zst")
-      ? decompressRolloutZstUtf8(path)
-      : readFileSync(path, "utf8");
-  } catch {
-    return null;
-  }
-  return parseThreadFieldsFromRolloutText(raw);
-}
-
-function decompressRolloutZstUtf8(
-  path: string,
-  maxBytes: number = MAX_ROLLOUT_ZST_DECOMPRESSED_BYTES,
-): string {
-  const compressed = readFileSync(path);
-  const decoded = zstdDecompressSync(compressed as Uint8Array<ArrayBuffer>, {
-    maxOutputLength: maxBytes,
-  });
-  if (decoded.byteLength > maxBytes) {
-    throw new Error("rollout_zst_too_large");
-  }
-  return new TextDecoder().decode(decoded);
-}
-
-function parseThreadFieldsFromRolloutText(raw: string): RolloutThreadFields | null {
-  const lines = raw.split("\n");
-  let latest: ParsedSessionMeta | null = null;
-  let firstUserMessage = "";
-  for (const line of lines) {
-    if (!line) continue;
-    if (line.includes("\"session_meta\"")) {
-      const meta = parseSessionMetaLine(line);
-      if (meta) latest = meta;
-    }
-    if (!firstUserMessage) {
-      const preview = extractUserMessagePreview(line);
-      if (preview) firstUserMessage = preview;
-    }
-  }
-  if (!latest) return null;
-  const payload = latest.record.payload;
-  const id = typeof payload.id === "string" ? payload.id : "";
-  if (!id) return null;
-  const modelProvider = typeof payload.model_provider === "string" && payload.model_provider
-    ? payload.model_provider
-    : "openai";
-  const source = typeof payload.source === "string" && payload.source
-    ? payload.source
-    : "cli";
-  return {
-    id,
-    modelProvider,
-    source,
-    firstUserMessage,
-    hasUserEvent: firstUserMessage.trim() ? 1 : 0,
-    ...(typeof payload.cwd === "string" ? { cwd: payload.cwd } : {}),
-    ...(typeof payload.history_mode === "string" ? { historyMode: payload.history_mode } : {}),
-    ...(typeof payload.cli_version === "string" ? { cliVersion: payload.cli_version } : {}),
-  };
-}
-
-/**
  * Make a thread's rollout reflect a provider/source change by APPENDING a new `session_meta` line,
  * rather than rewriting line 1. The appended line clones the latest metadata payload (so no field
  * is accidentally reset to empty) and applies only the requested changes. `durableProvider`
@@ -1263,8 +1193,8 @@ function updateSessionMeta(
     expectedLatestSource?: string;
   } = {},
 ): SessionMetaUpdateResult {
-  if (!path || !existsSync(path)) return { changed: false, durableProvider: false };
-  const validatedIdentity = lstatSync(path);
+  if (!hasLegacyRolloutFile(path)) return { changed: false, durableProvider: false };
+  const validatedIdentity = lstatSync(path, { bigint: true });
   if (options.expectedFileIdentity !== undefined
     && historyFileIdentity(path) !== options.expectedFileIdentity) {
     return { changed: false, durableProvider: false, conflict: true };
@@ -1407,7 +1337,7 @@ function relabelAllRoutedHistoryToOpenai(db: Database): { rows: number; files: n
         source: row.source === "exec" ? "cli" : undefined,
       }).changed) files++;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+      tolerateMissingRollout(error, row.rollout_path);
     }
   }
 
@@ -1500,7 +1430,7 @@ export function syncCodexHistoryProvider(
   provider: CodexHistoryProvider,
   stateDbPath = resolveCodexStateDbPath(),
   backupPath = resolveExistingHistoryBackupPath(stateDbPath),
-  opts: { skipWhenProvablyNoop?: boolean } = {},
+  opts: { skipWhenProvablyNoop?: boolean; withWriteGuard?: <T>(write: () => T) => T } = {},
 ): CodexHistorySyncResult {
   // Opt-in steady-state gate (Design B loopback callers only): default semantics of
   // this exported API are unchanged — legacy stop/restore paths never pass the flag.
@@ -1509,7 +1439,10 @@ export function syncCodexHistoryProvider(
     return { rows: 0, files: 0 };
   }
   try {
-    const retried = withHistoryRetryResult(() => syncCodexHistoryProviderUnsafe(provider, stateDbPath, backupPath));
+    // The guard encloses the entire synchronous attempt: DB CAS/commit, every rollout
+    // append and manifest consumption/finalization. No ownership publication can interleave.
+    const write = () => syncCodexHistoryProviderUnsafe(provider, stateDbPath, backupPath);
+    const retried = withHistoryRetryResult(() => opts.withWriteGuard ? opts.withWriteGuard(write) : write());
     return retried.ok ? retried.value : { rows: 0, files: 0, failed: true, failureReason: retried.reason };
   } catch (error) {
     if (error instanceof CodexHistoryIntegrityError) {
@@ -1618,14 +1551,14 @@ function syncCodexHistoryProviderUnsafe(provider: CodexHistoryProvider, stateDbP
         try {
           if (updateSessionMeta(row.rollout_path, row.id, { provider: "opencodex" }).changed) files++;
         } catch (error) {
-          if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+          tolerateMissingRollout(error, row.rollout_path);
         }
       }
       for (const row of execRows) {
         try {
           if (updateSessionMeta(row.rollout_path, row.id, { source: "cli" }).changed) files++;
         } catch (error) {
-          if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+          tolerateMissingRollout(error, row.rollout_path);
         }
       }
     });
@@ -1963,7 +1896,7 @@ export function countPendingOpencodexHistory(
       : { pendingRows: 0, backupEntries };
   }
   try {
-    const db = new Database(stateDbPath, { readonly: true });
+    const db = openCodexStateForPreflight(stateDbPath);
     try {
       db.exec("PRAGMA busy_timeout = 100");
       // Prove the expected history schema is readable without counting unowned routed rows.

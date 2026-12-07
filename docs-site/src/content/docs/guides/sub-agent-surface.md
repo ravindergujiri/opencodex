@@ -27,12 +27,35 @@ are plaintext. OpenCodex disables the global `multi_agent_v2` override for this 
 Codex applies that override before per-model catalog pins. This is a switch *inside* v2, not a
 fourth catalog mode.
 
+A single model can also take its own surface, whatever the mode:
+`ocx v2 model-mode <model> <v1|v2|v2-plaintext>` sets it and `default` removes it. Every model
+without an entry keeps following the mode. The entry decides which tools that model gets when it
+starts a session, and whether it can delegate further when a v2 parent spawns it: a v1 child runs
+as a leaf worker. A v1 entry needs the global override off, like the switch above.
+
 :::tip[Not sure?]
 Stay on **v1**, the shipped default. Choose **base** or **v2** only when your parent and child models
 sit on the same side of the provider boundary — on both, a task handed from a ChatGPT model to a
 routed one arrives encrypted and fails. The dashboard asks before either, and links to
 [Why v1 is the default](/guides/subagent-v1-default/).
 :::
+
+## Model switches and side-chat compaction
+
+Codex can compact inherited history before the first turn of a side chat or after a model switch.
+One trigger compares the previous and destination models' `comp_hash` compatibility markers:
+when both are present and differ, Codex compacts even if the history fits the destination's context.
+
+OpenCodex represents unknown compatibility for routed models as `comp_hash: null`, instead of
+inventing an `"opencodex"` marker or copying one from a native template. Catalog rebuilds also clear
+those old markers on OpenCodex rows retained during a provider discovery outage. Native models and
+explicit Codex-forward aliases keep their upstream markers, so genuine native incompatibility
+checks still apply. This behavior is independent of the v1/v2 sub-agent surface and the model
+configured to perform compaction.
+
+Normal context and token-limit compaction still applies. This change removes the synthetic
+hash mismatch; it does not select which visible messages a side chat inherits or restore original
+messages from an already compacted context. Provider content support remains a separate constraint.
 
 ## External task input
 
@@ -45,8 +68,7 @@ Generated developer guidance is placed before the current task in both parsed
 messages and saved raw history, preserving the same order when that history is replayed.
 
 Malformed, empty, opaque or incomplete envelopes still fail validation. Actual tool
-results keep their required `call_id`; native passthrough and compaction retain their
-existing raw-input handling. See [the adapter contract](/reference/adapters/#external-task-input-on-translated-responses-routes).
+results keep their required `call_id`; native passthrough and routed (portable) compaction apply the same user-turn mapping to their raw bodies; the direct native `/responses/compact` forward keeps its existing raw-input handling. See [the adapter contract](/reference/adapters/#external-task-input-on-translated-responses-routes).
 
 ## How it works
 
@@ -63,6 +85,65 @@ For a v2 roster, eligibility has three states: an entry stamped `"v2"`, explicit
 with no `multi_agent_version` field is eligible. A genuine `"v1"` pin is excluded because it states
 that the model belongs to the other collaboration surface.
 
+## Which models `spawn_agent` advertises
+
+Codex lists at most five models in the `spawn_agent` tool description, and it chooses them
+itself: it sorts the picker-visible catalog rows by `priority`, lowest first, and takes the first
+five. The roster on the **Subagents** page (`subagentModels`) shapes that list only by giving its
+models the lowest priorities in roster order (`0` through `4` without account selectors). It
+does not limit the list to the roster.
+
+When you feature one to four models, Codex fills the remaining slots with the next rows by
+priority. You did not choose those rows, and the dashboard does not show which ones they are. They
+depend on the catalog:
+
+| Catalog | Rows that fill the remaining slots |
+| --- | --- |
+| No Codex account selectors | Other routed `provider/model` rows. They all share priority `5`, so they appear by provider name and then model id, alphabetically. Unfeatured native GPT rows use `featured.length + 100 + sourcePriority`, preserving native source order behind those routed rows. |
+| Codex account selectors | Account-qualified native rows (`<selector>/<native-model>`), which directly follow the featured rows. Unfeatured routed rows move to priority `1005` and come after them. |
+
+For example, with no account selectors and this roster:
+
+```json
+{ "subagentModels": ["xai/grok-4.5", "anthropic/claude-sonnet-5"] }
+```
+
+| Slot | Model | Priority | Why |
+| ---: | --- | ---: | --- |
+| 1 | `xai/grok-4.5` | `0` | First roster entry |
+| 2 | `anthropic/claude-sonnet-5` | `1` | Second roster entry |
+| 3 | `deepseek/deepseek-v4-flash` | `5` | First remaining routed row alphabetically |
+| 4 | `google/gemini-3-pro` | `5` | Next routed row |
+| 5 | `moonshot/kimi-k3` | `5` | Next routed row |
+| 6+ | `zai/glm-5.2`, then native GPT rows | `5`, then `102 + sourcePriority` | Outside the five |
+
+The native source rank uses current discovery before the pristine backup, exact-model retained
+source rank and upstream snapshot, with fallback `9`. Repeated sync and feature/unfeature preserve
+that unbanded rank. The live list, published catalog and cache agree for equal inputs. See
+[Model ordering](/guides/model-ordering/) for validation and picker-order overrides.
+
+With an empty roster, opencodex pins nothing and the five follow the catalog's normal
+priorities.
+
+The filled slots are ordinary advertisements, so the main agent may pick one of those models.
+The list is also not an allowlist: Codex accepts a catalog model outside the five when the main
+agent names it exactly. To control what Codex advertises:
+
+- Feature five models. With a full roster, no slot is left to fill.
+- Disable a model you never want offered, or leave it out of its provider's `selectedModels`.
+  A disabled or unselected model leaves the picker and cannot fill a slot.
+- `modelPickerOrder` changes the priorities Codex sorts by. A routed-only list moves the listed
+  unfeatured rows to `1000` and up, so the unlisted routed rows fill the slots first. A list that
+  contains a bare native id orders the complete picker, featured rows included: listed rows come
+  first and take the advertised slots before any unlisted row. See
+  [Model ordering](/guides/model-ordering/).
+
+On v2, Codex skips rows pinned `"disabled"` before it takes the five; otherwise the window works
+the same way. The opencodex v2 guidance roster (`{{roster}}`) names only configured roster models
+inside the five, so filler models appear in Codex's tool description and never in opencodex
+guidance. Codex reads the catalog when a session starts, so a roster change applies to new
+sessions.
+
 ## Delegation model and effort
 
 The dashboard's **Sub-agent delegation** controls three related settings:
@@ -70,6 +151,14 @@ The dashboard's **Sub-agent delegation** controls three related settings:
 - `injectionModel` is the preferred worker model named in opencodex guidance.
 - `injectionEffort` is the optional `reasoning_effort` to request for that model.
 - `injectionPrompt` replaces the built-in v2 guidance text.
+
+Not sure which model to delegate to? **Suggest** beside the delegation model asks for a short
+description of the work Codex usually hands off, sizes it with one call to your default Codex model,
+and proposes the cheapest sufficient model and an effort from the list the picker offers, with the
+reasoning and the signals that would move it up or down. Nothing changes until you choose
+**Use this**, which saves exactly like picking the model and effort by hand. Tiers come from
+`codexRoleTiers` or price, as in [role auto-assign](/guides/integrations/#auto-assign), without the
+measured scores role auto-assign can read from configured sources.
 
 `multiAgentGuidanceEnabled` defaults to on and is the master switch for opencodex-authored guidance
 on both surfaces. Turning it off suppresses both the v2 designation block and v1 proactive text.
@@ -82,9 +171,10 @@ developer item exists in that prefix. When guidance changes, leading tool protoc
 the replacement is inserted before current conversational input.
 
 These are instructions to the main agent, not a proxy-side spawn router. On v2, a full-history fork
-inherits the parent model and rejects model or effort overrides. Guidance therefore tells Codex to
-use `fork_turns: "none"` (or a positive partial turn count such as `"3"`) when passing `model` or
-`reasoning_effort`, and to make the task message self-contained.
+inherits the parent model and rejects model or effort overrides. The generated guidance names the
+preferred model and roster but does not prescribe `fork_turns`; when you want that combination
+yourself, the spawn must set `fork_turns: "none"` (or a positive partial turn count such as `"3"`)
+alongside `model` or `reasoning_effort`, with a self-contained task message.
 
 Custom `injectionPrompt` text can use all four placeholders:
 
@@ -105,13 +195,21 @@ On v1, opencodex injects the same proactive delegation guidance as the v2 recomm
 at `max` or `ultra` effort. Only the delegation trigger changes: no separate delegation request is
 needed; user instructions, authority, task scope, and collaboration-tool rules still apply.
 It does not add a preferred model, roster, fallback list, or custom prompt on v1.
+In Codex code mode, opencodex sees the v1 tools when the `exec` tool description lists them. When
+Codex defers them for tool search, which it does for every opencodex catalog model, opencodex
+relies on the deferred-tool list Codex Desktop sends with the conversation; if that list names
+`multi_agent_v1`, the proactive guidance is added. A Codex client that does not send the list gives
+opencodex no sign that v1 is available, so the guidance is not added there.
 
 The default-off `syncCodexSubagentDefaults` option is separate from guidance. When opencodex owns
 active Codex routing, sync or restart can write the selected values as marker-owned
 `[agents] default_subagent_model` and `default_subagent_reasoning_effort` entries in Codex TOML.
-opencodex updates or removes only fields bearing its markers. If either target field is user-owned,
-the pair is left unchanged rather than partially written; ambiguous TOML is rejected without a
-write. External provider managers and user-owned root routing also remain authoritative.
+opencodex updates or removes only fields bearing its markers. If you edit a managed value in place,
+the next sync keeps your value, drops the marker, and treats the field as yours from then on.
+Restore also keeps those edits when they recreate previously injected file contents. If
+either target field is user-owned, the pair is left unchanged rather than partially written;
+ambiguous TOML is rejected without a write. External provider managers and user-owned root
+routing also remain authoritative.
 
 ## Fallback chains
 
@@ -155,6 +253,8 @@ opencodex fails safely instead of forwarding an empty or unreadable task:
   are exhausted, enabled recovery may make the task readable for an available routed target.
   Without successful recovery and an eligible target, unreadable ciphertext is never forwarded.
 - A readable plaintext task keeps the normal route and fallback behavior.
+
+With plaintext V2 enabled, a loopback Responses WebSocket without a local API key can continue its own responses on the same connection and thread. Its continuation state stays in bounded memory until the connection closes, reaches 24 hours from the handshake, or the cache evicts the entry. The proxy keeps this state out of response snapshots and spill files. Another socket, a reconnect or HTTP cannot reuse that state. In plaintext V2, a continuation ID missing from the local cache is refused with `previous_response_not_found`, including on custom Responses gateways and combos. Resend the full conversation without `previous_response_id`; this also applies to callers with a local API key, and a gateway account cannot supply the missing local ownership proof. A delegated child can start a fresh plaintext task on its own connection. Callers with a local API key keep their existing retention policy. Recovered bodies marked non-persistable remain unstored.
 
 Recovery options are to select a native ChatGPT child, explicitly trust a direct key-auth Responses
 relay that can consume the opaque payload, add a native ChatGPT target to the combo, use v1 for
@@ -226,6 +326,7 @@ Use `ocx agent` for delegation, roster, effort-cap, and fallback settings:
 ```bash
 ocx agent status
 ocx agent injection set --model anthropic/claude-sonnet-5 --effort xhigh
+ocx agent injection suggest "read-only searches across the repo" --apply
 ocx agent subagents set gpt-5.6-sol,anthropic/claude-sonnet-5
 ocx agent fallback set gpt-5.6-luna,xai/grok-4.5 --poll-ms 60000
 ocx effort set --subagent max
@@ -276,6 +377,12 @@ a positive partial count before passing a model or effort override.
 
 It may be picker-hidden, outside the five-model display limit, missing from the catalog, or pinned
 to v1. A `"v2"`, `null`, or absent surface value is eligible; a real `"v1"` pin is not.
+
+### Why does `spawn_agent` list models I did not feature?
+
+Codex fills up to five advertised slots from the catalog by priority. With fewer than five
+featured models, the next rows take the remaining slots; see
+[Which models `spawn_agent` advertises](#which-models-spawn_agent-advertises).
 
 ### Do mode changes affect running sessions?
 
@@ -331,8 +438,7 @@ tier that Codex converts to `max`; opencodex then maps or clamps the value for t
 The model context cap is independent of sub-agent mode. Configure it on the Models page; native
 OpenAI models retain their real context windows.
 
-The experimental `plaintextV2AgentMessages` field is unset in a fresh config and runs only when set
-to `true`. The caller must use the Responses wire, and the final destination must use
+The experimental `plaintextV2AgentMessages` field is unset in a fresh config. Explicit `true` or the separately selected `v2-plaintext` mode enables the compiler. That mode also selects V2 for new chats without enabling the global override; leaving it preserves the independent field. Compilation follows the current setting on subsequent eligible requests, including existing V2 sessions. Existing ciphertext is not decrypted or stored history rewritten, and disabling does not delete retained copies. The caller must use the Responses wire, and the final destination must use
 `adapter: "openai-responses"`, `authMode: "forward"`, and the exact base URL
 `https://chatgpt.com/backend-api/codex`. OpenAI API-key providers, custom compatible gateways,
 routes to other providers, and non-Responses callers are excluded. For an eligible new native
@@ -344,3 +450,8 @@ encrypted, but task text can be retained in Codex history, routed-provider reque
 response/debug state. Existing ciphertext is unchanged, and the option depends on undocumented
 ChatGPT and Codex behavior. See
 [Agent configuration: Plaintext v2 agent messages](/reference/configuration/agents/#plaintext-v2-agent-messages).
+If a streamed ChatGPT response carries no content type, or one that is neither `application/json`
+nor a recognizable event stream, opencodex checks a bounded Responses event prefix before restoring
+the message-tool names. An `application/json` response takes the bounded JSON path instead. The
+probe waits at most `stallTimeoutSec` for its prefix, and a body that stays silent, unrecognized, or
+unreadable fails closed rather than reaching Codex as a successful response.

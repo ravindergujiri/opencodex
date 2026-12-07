@@ -3,6 +3,7 @@ import { mkdtempSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createOpenAIChatAdapter } from "../../src/adapters/openai-chat";
+import { providerFetch } from "../../src/server/responses/fetch-helpers";
 import {
   getConfigPath,
   loadConfig,
@@ -34,8 +35,10 @@ import { subscribeAccountSelections } from "../../src/lib/account-selection-even
 import { providerManagementConfigError, safeConfigDTO } from "../../src/server/auth-cors";
 import type { OcxConfig, OcxParsedRequest, OcxProviderConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { providerApiKeySelectionIsCurrent, resolveCurrentProviderApiKeyTransport } from "../../src/providers/api-key-selection";
 
 let home: string;
+const previousHome = process.env.OPENCODEX_HOME;
 
 function makeConfig(provider: Partial<OcxProviderConfig>): OcxConfig {
   const config = {
@@ -68,7 +71,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  delete process.env.OPENCODEX_HOME;
+  if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
+  else process.env.OPENCODEX_HOME = previousHome;
   removeTreeWithRetry(home);
   clearKeyCooldowns();
 });
@@ -113,6 +117,30 @@ describe("rotateKeyOn429", () => {
       expect(getKeyCooldownUntil("p", "k1")).toBeNull();
       expect(events).toEqual(["key-beta-444555666777", "key-alpha-000111222333"]);
     } finally { unsubscribe(); }
+  });
+
+  for (const status of [401, 429] as const) test(`a late ${status} only cools the attempted key when a healthy duplicate is selected`, () => {
+    const activeKey = "key-beta-444555666777";
+    const attemptedKey = "key-alpha-000111222333";
+    const config = makeConfig({
+      apiKey: activeKey,
+      apiKeyPool: [
+        { id: "attempted", key: attemptedKey },
+        { id: "next", key: "key-gamma-888999000111" },
+        { id: "paused-active-copy", key: activeKey, disabled: true },
+        { id: "active-copy", key: activeKey },
+      ],
+    });
+    const now = 1_000_000;
+
+    const result = status === 401
+      ? rotateKeyOn401(config, "p", now, attemptedKey)
+      : rotateKeyOn429(config, "p", null, now, attemptedKey);
+
+    expect(result?.apiKey).toBe(activeKey);
+    expect(config.providers.p.apiKey).toBe(activeKey);
+    expect(loadConfig().providers.p.apiKey).toBe(activeKey);
+    expect(getKeyCooldownUntil("p", "attempted", now)).not.toBeNull();
   });
 
   test("manual and automatic selection events observe committed disk state", () => {
@@ -292,6 +320,7 @@ describe("rotateProviderTransportOn429", () => {
     const initial = resolveOpenCodeGoTransport(
       config.providers["opencode-go"],
       "hashed-parent\0hashed-child",
+      config.providers["opencode-go"],
     );
     const initialSession = initial.headers?.["x-opencode-session"];
     expect(initialSession).toMatch(/^ocx_[0-9a-f]{32}$/);
@@ -460,6 +489,64 @@ describe("rotateKeyOn401", () => {
   describe("proactive key selection", () => {
     const now = 2_000_000;
 
+    test("request-local round-robin keeps parallel keys stable without changing saved selection", async () => {
+      clearKeyCooldowns("distributed");
+      const config = makeConfig({ apiKey: "key-alpha-000111222333", apiKeyPool: pool3(),
+        requestPacing: { enabled: true, keySelection: "round-robin" } });
+      const row = config.providers.p!;
+      config.providers.distributed = row;
+      const selected = Array.from({ length: 6 }, () => selectProactiveApiKeyTransport(config, "distributed", routedProviderConfig("distributed", row), undefined, now)!);
+      expect(selected.map(provider => provider._apiKeyAttempt?.entryId)).toEqual(["k1", "k2", "k3", "k1", "k2", "k3"]);
+      expect(config.providers.distributed!.apiKey).toBe(row.apiKey);
+      expect(loadConfig().providers.p!.apiKey).toBe(row.apiKey);
+      for (const provider of selected) {
+        expect(providerApiKeySelectionIsCurrent(config, "distributed", provider)).toBe(true);
+        expect(resolveCurrentProviderApiKeyTransport(config, "distributed", provider)?.apiKey).toBe(provider.apiKey);
+      }
+      const sent: string[] = [];
+      await Promise.all(selected.map(async provider => {
+        const transport = resolveCurrentProviderApiKeyTransport(config, "distributed", provider)!;
+        transport.fetch = Object.assign(async (_input: unknown, init?: RequestInit) => {
+          sent.push(new Headers(init?.headers).get("authorization")!);
+          return new Response("ok");
+        }, { preconnect() {} }) as typeof fetch;
+        const parsed: OcxParsedRequest = { modelId: "fake-model", context: { messages: [{ role: "user", content: "hi", timestamp: 0 }] }, stream: false, options: {} };
+        const request = createOpenAIChatAdapter(transport).buildRequest(parsed);
+        const response = await providerFetch(transport, undefined, { providerName: "distributed" })(request.url, {
+          method: "POST", headers: request.headers, body: request.body,
+        });
+        await response.text();
+      }));
+      expect(sent).toEqual(selected.map(provider => `Bearer ${provider.apiKey}`));
+      row.apiKeySelectionRevision = "manual-edit";
+      expect(providerApiKeySelectionIsCurrent(config, "distributed", selected[0]!)).toBe(false);
+      expect(resolveCurrentProviderApiKeyTransport(config, "distributed", selected[0]!)).toBeNull();
+    });
+
+    test("distributed 429 and 401 exclude only attempted keys and exhaustion refuses allocation", () => {
+      const config = makeConfig({ apiKey: "key-alpha-000111222333", apiKeyPool: pool3(),
+        requestPacing: { enabled: true, keySelection: "round-robin" } });
+      const row = config.providers.p!;
+      config.providers.distributedFailure = row;
+      clearKeyCooldowns("distributedFailure");
+      let transport = selectProactiveApiKeyTransport(config, "distributedFailure", routedProviderConfig("distributedFailure", row), undefined, now)!;
+      transport = rotateProviderTransportOn429(config, "distributedFailure", transport, { retryAfter: "60", now })!;
+      expect(getKeyCooldownUntil("distributedFailure", "k1", now)).toBe(now + 60_000);
+      transport = rotateProviderTransportOn401(config, "distributedFailure", transport, { now })!;
+      expect(rotateProviderTransportOn429(config, "distributedFailure", transport, { now })).toBeNull();
+      expect(() => selectProactiveApiKeyTransport(config, "distributedFailure", routedProviderConfig("distributedFailure", row), undefined, now)).toThrow("No eligible API key");
+      expect(row.apiKey).toBe("key-alpha-000111222333");
+    });
+
+    test("an active-key permit cannot dispatch a manually replaced key under per-key limits", () => {
+      const config = makeConfig({ apiKey: "key-alpha-000111222333", apiKeyPool: pool3(),
+        requestPacing: { enabled: true, keys: { maxConcurrentRequests: 1 } } });
+      const transport = routedProviderConfig("p", config.providers.p!);
+      expect(selectProactiveApiKeyTransport(config, "p", transport, undefined, now)).toBeNull();
+      config.providers.p!.apiKey = "key-beta-444555666777";
+      expect(resolveCurrentProviderApiKeyTransport(config, "p", transport)).toBeNull();
+    });
+
     test("does nothing without a configured strategy", () => {
       const config = makeConfig({ apiKey: "key-alpha-000111222333", apiKeyPool: pool3() });
       forgetApiKeyRotationCursor("p");
@@ -477,6 +564,45 @@ describe("rotateKeyOn401", () => {
       // No cooldown recorded, so the committed key is healthy and must survive untouched.
       expect(selectProactiveApiKey(config, "p", now)).toBeNull();
       expect(config.providers.p.apiKey).toBe("key-alpha-000111222333");
+    });
+
+    test("keeps an enabled duplicate active when a paused row with the same key comes first", () => {
+      const config = makeConfig({
+        apiKey: "key-alpha-000111222333",
+        apiKeyPool: [
+          { id: "paused-copy", key: "key-alpha-000111222333", disabled: true },
+          { id: "other", key: "key-beta-444555666777" },
+          { id: "active-copy", key: "key-alpha-000111222333" },
+        ],
+      });
+
+      expect(selectProactiveApiKey(config, "p", now)).toBeNull();
+      expect(config.providers.p.apiKey).toBe("key-alpha-000111222333");
+      expect(config.providers.p.apiKeyPool?.find(entry => entry.id === "active-copy")?.disabled).toBeUndefined();
+    });
+
+    test("does not overwrite a healthy duplicate selected on disk during the locked recheck", () => {
+      const activeKey = "key-beta-444555666777";
+      const attemptedKey = "key-alpha-000111222333";
+      const config = makeConfig({
+        apiKey: attemptedKey,
+        apiKeyPool: [
+          { id: "attempted", key: attemptedKey },
+          { id: "next", key: "key-gamma-888999000111" },
+          { id: "paused-active-copy", key: activeKey, disabled: true },
+          { id: "active-copy", key: activeKey },
+        ],
+        apiKeyPoolStrategy: "round-robin",
+      });
+      forgetApiKeyRotationCursor("p");
+      rotateKeyOn429(config, "p", null, now, attemptedKey);
+      expect(setActiveProviderApiKey(config, "p", "active-copy")).toBe(true);
+      // Simulate a request holding its older in-memory snapshot while the transaction
+      // re-reads the healthy manual selection from persisted config.
+      config.providers.p.apiKey = attemptedKey;
+
+      expect(selectProactiveApiKey(config, "p", now)).toBeNull();
+      expect(loadConfig().providers.p.apiKey).toBe(activeKey);
     });
 
     test("moves off a committed key that is already cooling", () => {

@@ -1,18 +1,27 @@
+import { WINDOWS_WRAPPER_PROTOCOL_ENV, WINDOWS_WRAPPER_STAY_OUT_EXIT_CODE } from "./windows-wrapper-exit";
 import { readFileSync } from "node:fs";
-import { TASK, windowsServiceScriptPath, windowsLauncherVbsPath, windowsTaskXmlPath } from "./state";
-import { windowsWscript } from "./windows-scheduler";
+import { TASK, windowsServiceScriptPath, preferredWindowsLauncherPath, windowsTaskXmlPath } from "./state";
+import { windowsWscript } from "./windows-wscript";
 import { join } from "node:path";
 import { BUN_RUNTIME_PATH_ENV, BUN_RUNTIME_SOURCE_ENV } from "../lib/bun-runtime";
+import { REAL_BUN_MIN_BYTES } from "../lib/bun-binary-validator.mjs";
 import { serviceApiTokenFilePath } from "../lib/service-secrets";
 import { windowsEnvIndirectBatchPathList, windowsEnvIndirectBatchValue } from "../lib/win-paths";
 import { cachedCurrentWindowsIdentity, resolveCurrentWindowsPrincipal, WINDOWS_PRINCIPAL_LOOKUP_TIMEOUT_MS } from "../lib/windows-user-principal";
-import { resolveServiceListenPort, resolvedProxyEnv } from "./health";
-import { cliEntry, serviceLogPath, currentCodexSqliteHomeAbsolute } from "./state";
+import { resolveServiceListenPort, resolvedProxyEnv } from "./definition";
+import { cliEntry, filterTransientServicePath, serviceLogPath, currentCodexSqliteHomeAbsolute, currentWindowsServiceCodexHome, currentOpenCodexHome } from "./state";
 
+/**
+ * Escape a value for the quoted `set "NAME=value"` form every wrapper assignment uses.
+ * Inside the quotes cmd treats `^`, `&`, `|`, `<`, `>` and parentheses as literal, so a
+ * caret must stay single: doubling it would point the variable at a different path. Percent
+ * expansion still runs in a batch file, so `%` becomes `%%`. `!` is literal because the
+ * wrapper runs under DisableDelayedExpansion. A quote or line break cannot be represented
+ * and is dropped.
+ */
 function windowsBatchValue(value: string): string {
   return value
     .replace(/%/g, "%%")
-    .replace(/\^/g, "^^")
     .replace(/"/g, "")
     .replace(/[\r\n]/g, "");
 }
@@ -53,6 +62,10 @@ function taskXmlRunLevelAcceptable(principal: string): boolean {
   return value === "leastprivilege" || value === "highestavailable";
 }
 
+/**
+ * Batch wrapper the scheduled task runs: restarts the proxy on exit, restores a transactional-update
+ * backup when the install is gone, and waits while bundled Bun is still npm's placeholder.
+ */
 export function buildWindowsServiceScript(
   entry = cliEntry(),
   port = resolveServiceListenPort(),
@@ -61,28 +74,33 @@ export function buildWindowsServiceScript(
   // Provenance rides along with the entry: a second durableBunRuntime() call here could
   // resolve differently from the binary the caller actually baked.
   const { bun, bunRuntimeSource, cli } = entry;
-  const path = process.env.PATH ?? "";
+  const path = filterTransientServicePath(process.env.PATH ?? "", ";", "win32");
   const lines = [
     "@echo off",
-    "setlocal",
+    "setlocal EnableExtensions DisableDelayedExpansion",
+    'set "ERRORLEVEL="',
     // The wrapper console is hidden by the wscript launcher (window style 0), so switching
     // it to UTF-8 is safe (no leak into user shells) and lets cmd parse UTF-8 remnants.
     "chcp 65001 >nul",
     windowsBatchSet("OCX_SERVICE", "1"),
+    windowsBatchSet(WINDOWS_WRAPPER_PROTOCOL_ENV, "1"),
     windowsBatchSet(BUN_RUNTIME_SOURCE_ENV, bunRuntimeSource),
     windowsBatchSet(BUN_RUNTIME_PATH_ENV, bun, "path"),
     windowsBatchSet("PATH", path, "pathList"),
-    windowsBatchSet("CODEX_HOME", process.env.CODEX_HOME?.trim(), "path"),
-    windowsBatchSet("CODEX_SQLITE_HOME", currentCodexSqliteHomeAbsolute("windows"), "path"),
-    windowsBatchSet("OPENCODEX_HOME", process.env.OPENCODEX_HOME?.trim(), "path"),
+    windowsBatchSet("CODEX_HOME", currentWindowsServiceCodexHome()),
+    windowsBatchSet("CODEX_SQLITE_HOME", currentCodexSqliteHomeAbsolute("windows")),
+    windowsBatchSet("OPENCODEX_HOME", currentOpenCodexHome()),
     ...proxyEnv.map(({ name, value }) => windowsBatchSet(name, value)),
-    windowsBatchSet("OCX_API_TOKEN_FILE", serviceApiTokenFilePath(), "path"),
-    windowsBatchSet("OCX_SERVICE_LOG", serviceLogPath(), "path"),
+    // Absolute like the homes above: a profile-variable form could read the token, or write
+    // the log, under another profile than the home the proxy is pinned to.
+    windowsBatchSet("OCX_API_TOKEN_FILE", serviceApiTokenFilePath()),
+    windowsBatchSet("OCX_SERVICE_LOG", serviceLogPath()),
     windowsBatchSet("OCX_BUN", bun, "path"),
-    windowsBatchSet("OCX_CLI", cli, "path"),
+    windowsBatchSet("OCX_CLI", cli ?? undefined, "path"),
+    // Standalone executables have no npm package tree; recovery is "replace the executable", so no OCX_PKG_DIR/restore_backup wiring.
     // Package root for the transactional-update restore path (#1942): cli is
     // <pkg>\src\cli\index.ts, so the package dir is three levels up.
-    'for %%I in ("%OCX_CLI%\\..\\..\\..") do set "OCX_PKG_DIR=%%~fI"',
+    cli ? 'for %%I in ("%OCX_CLI%\\..\\..\\..") do set "OCX_PKG_DIR=%%~fI"' : null,
     'if exist "%OCX_API_TOKEN_FILE%" (',
     '  set /p OPENCODEX_API_AUTH_TOKEN=<"%OCX_API_TOKEN_FILE%"',
     ")",
@@ -97,27 +115,42 @@ export function buildWindowsServiceScript(
     'if not exist "%OCX_BUN%" (',
     "  call :restore_backup",
     ")",
-    'if not exist "%OCX_BUN%" (',
-    '  >>"%OCX_SERVICE_LOG%" echo [%DATE% %TIME%] installation is incomplete: bundled Bun is missing; reinstall opencodex, then run ocx service repair',
-    "  exit /b 3",
-    ")",
-    'if not exist "%OCX_CLI%" (',
-    "  call :restore_backup",
-    ")",
-    'if not exist "%OCX_CLI%" (',
-    '  >>"%OCX_SERVICE_LOG%" echo [%DATE% %TIME%] installation is incomplete: CLI entry is missing; reinstall opencodex, then run ocx service repair',
-    "  exit /b 3",
-    ")",
-    `"%OCX_BUN%" "%OCX_CLI%" start --port ${port} >>"%OCX_SERVICE_LOG%" 2>&1`,
-    "if %ERRORLEVEL% NEQ 0 (",
-    '  >>"%OCX_SERVICE_LOG%" echo [%DATE% %TIME%] child exited with code %ERRORLEVEL%; restarting in 5s',
+    // Locale dates can contain parentheses. Keep timestamp expansion outside blocks.
+    'if not exist "%OCX_BUN%" goto bun_missing',
+    // An in-place npm install extracts the bun package's tiny placeholder before its postinstall
+    // swaps in the real binary. Executing it fails with exit 216 and, in an interactive session,
+    // a modal "Unsupported 16-Bit Application" dialog that blocks this loop until dismissed.
+    // The install can also remove the file between the exist check and this read; an empty size
+    // would turn the comparison into a syntax error that ends the wrapper.
+    'set "OCX_BUN_BYTES="',
+    'for %%F in ("%OCX_BUN%") do set "OCX_BUN_BYTES=%%~zF"',
+    'if not defined OCX_BUN_BYTES goto bun_not_ready',
+    `if %OCX_BUN_BYTES% LSS ${REAL_BUN_MIN_BYTES} goto bun_not_ready`,
+    cli ? 'if not exist "%OCX_CLI%" (' : null,
+    cli ? "  call :restore_backup" : null,
+    cli ? ")" : null,
+    cli ? 'if not exist "%OCX_CLI%" goto cli_missing' : null,
+    cli ? `"%OCX_BUN%" "%OCX_CLI%" start --port ${port} >>"%OCX_SERVICE_LOG%" 2>&1` : `"%OCX_BUN%" start --port ${port} >>"%OCX_SERVICE_LOG%" 2>&1`,
+    // Stop commands kill the wrapper; a zero child exit alone is not a stop request.
+    `if "%ERRORLEVEL%"=="${WINDOWS_WRAPPER_STAY_OUT_EXIT_CODE}" goto stopped`,
+    '>>"%OCX_SERVICE_LOG%" echo [%DATE% %TIME%] child exited with code %ERRORLEVEL%; restarting in 5s',
     // `timeout` needs console stdin and dies with "Input redirection is not supported"
     // under Task Scheduler, turning the 5s cooldown into a hot restart loop; ping doesn't.
-    "  ping -n 6 127.0.0.1 >nul",
-    "  goto loop",
-    ")",
+    "ping -n 6 127.0.0.1 >nul",
+    "goto loop",
+    ":stopped",
     "endlocal",
-    "goto :eof",
+    "exit /b 0",
+    ":bun_not_ready",
+    '>>"%OCX_SERVICE_LOG%" echo [%DATE% %TIME%] bundled Bun is not ready (%OCX_BUN_BYTES% bytes, npm placeholder or mid-install); waiting for its postinstall, retrying in 5s - if this persists, reinstall opencodex with bun scripts allowed',
+    "ping -n 6 127.0.0.1 >nul",
+    "goto loop",
+    ":bun_missing",
+    '>>"%OCX_SERVICE_LOG%" echo [%DATE% %TIME%] installation is incomplete: bundled Bun is missing; reinstall opencodex, then run ocx service repair',
+    "exit /b 3",
+    cli ? ":cli_missing" : null,
+    cli ? '>>"%OCX_SERVICE_LOG%" echo [%DATE% %TIME%] installation is incomplete: CLI entry is missing; reinstall opencodex, then run ocx service repair' : null,
+    cli ? "exit /b 3" : null,
     "",
     // #1942/#1849: a power loss mid-swap leaves the live package dir missing/broken and
     // a sibling .ocx-backup-* holding the previous version. This wrapper lives OUTSIDE
@@ -130,12 +163,14 @@ export function buildWindowsServiceScript(
     '    if exist "%OCX_PKG_DIR%" rmdir /s /q "%OCX_PKG_DIR%" 2>nul',
     '    move "%OCX_PKG_DIR%\\..\\%%B\\opencodex" "%OCX_PKG_DIR%" >nul 2>&1',
     '    if exist "%OCX_PKG_DIR%\\package.json" (',
-    '      >>"%OCX_SERVICE_LOG%" echo [%DATE% %TIME%] restored previous install from %%B',
-    "      goto :eof",
+    "      goto backup_restored",
     "    )",
     "  )",
     ")",
     '>>"%OCX_SERVICE_LOG%" echo [%DATE% %TIME%] no restorable backup found',
+    "goto :eof",
+    ":backup_restored",
+    '>>"%OCX_SERVICE_LOG%" echo [%DATE% %TIME%] restored previous install from transactional-update backup',
     "goto :eof",
   ].filter((line): line is string => Boolean(line));
   return `${lines.join("\r\n")}\r\n`;
@@ -199,7 +234,7 @@ const WINDOWS_SESSION_RECOVERY_STATE_CHANGES = [
 
 export function buildWindowsTaskXml(
   script = windowsServiceScriptPath(),
-  launcher = windowsLauncherVbsPath(),
+  launcher = preferredWindowsLauncherPath(),
   attemptNonce?: string,
   sessionTriggerUserId = cachedCurrentWindowsIdentity()?.sid,
 ): string {
@@ -285,7 +320,7 @@ export function resolvedWindowsTaskSid(): string {
 /** Render the exact UTF-16 task document published by production registration paths. */
 export function buildWindowsTaskXmlDocument(
   script = windowsServiceScriptPath(),
-  launcher = windowsLauncherVbsPath(),
+  launcher = preferredWindowsLauncherPath(),
   attemptNonce?: string,
   sessionTriggerUserId = resolvedWindowsTaskSid(),
 ): string {
@@ -422,6 +457,25 @@ function taskXmlDecodedLossyValueEquals(xml: string, tag: string, expected: stri
   return taskXmlLossyValueEquals(taskXmlDecodeEntities(value), expected);
 }
 
+/** Accept only the single Exec action emitted for this launcher's task. */
+export function windowsTaskActionMatches(
+  xml: string,
+  launcher: string,
+  wscript = windowsWscript(),
+  allowLossyPaths = false,
+): boolean {
+  const scrubbed = taskXmlWithoutCommentsAndCdata(xml);
+  if (taskXmlElementCount(scrubbed, "Data") > 0 || taskXmlHasPrefixedTag(scrubbed, "Data")
+    || taskXmlHasPrefixedTag(scrubbed, "Actions") || taskXmlHasPrefixedTag(scrubbed, "Exec")
+    || taskXmlElementCount(scrubbed, "Actions") !== 1 || taskXmlElementCount(scrubbed, "Exec") !== 1) return false;
+  const actions = taskXmlSection(scrubbed, "Actions");
+  const exec = /<Exec(?:\s[^>]*)?>([\s\S]*?)<\/Exec>/i.exec(actions);
+  if (!exec || actions.replace(exec[0], "").trim() !== "") return false;
+  const equals = allowLossyPaths ? taskXmlDecodedLossyValueEquals : taskXmlDecodedValueEquals;
+  return equals(exec[1]!, "Command", wscript)
+    && equals(exec[1]!, "Arguments", `/b /nologo "${launcher}"`);
+}
+
 export function taskXmlOptionalValueEquals(xml: string, tag: string, expected: string): boolean {
   // Check the prefixed form first: treating `<t:Enabled>false</t:Enabled>` as an
   // omission would turn an explicitly disabled task into a healthy one.
@@ -460,15 +514,28 @@ export function windowsTaskHasSessionRecoveryTriggers(
   expectedUserId: ExpectedWindowsTaskUserId | undefined,
 ): boolean {
   const scoped = triggers.match(/<SessionStateChangeTrigger(?:\s[^>]*)?>[\s\S]*?<\/SessionStateChangeTrigger>/gi) ?? [];
-  return WINDOWS_SESSION_RECOVERY_STATE_CHANGES.every(stateChange =>
+  return !taskXmlHasPrefixedTag(triggers, "SessionStateChangeTrigger")
+    && scoped.length === taskXmlElementCount(triggers, "SessionStateChangeTrigger")
+    && scoped.every(element => windowsTaskUserIdMatches(element, expectedUserId))
+    && WINDOWS_SESSION_RECOVERY_STATE_CHANGES.every(stateChange =>
     scoped.some(element =>
       taskXmlDecodedValueEquals(element, "StateChange", stateChange)
       && taskXmlOptionalValueEquals(element, "Enabled", "true")
-      && windowsTaskTriggerScopeAcceptable(element, expectedUserId)));
+      && windowsTaskUserIdMatches(element, expectedUserId)));
+}
+
+/** Verify the exported run-as user. Trigger scopes do not identify the task principal. */
+export function windowsTaskPrincipalMatches(xml: string, expectedUserIds: readonly string[]): boolean {
+  const scrubbed = taskXmlWithoutCommentsAndCdata(xml);
+  if (taskXmlHasPrefixedTag(scrubbed, "Principals") || taskXmlElementCount(scrubbed, "Principals") !== 1
+    || taskXmlHasPrefixedTag(scrubbed, "Principal") || taskXmlElementCount(scrubbed, "Principal") !== 1) return false;
+  const principal = taskXmlSection(taskXmlSection(scrubbed, "Principals"), "Principal");
+  return taskXmlElementCount(principal, "GroupId") === 0 && !taskXmlHasPrefixedTag(principal, "GroupId")
+    && windowsTaskUserIdMatches(principal, expectedUserIds);
 }
 
 /**
- * A trigger's scope is acceptable only when it names the expected account exactly.
+ * A principal or trigger names the expected account only when its UserId matches exactly.
  *
  * An unscoped recovery trigger is not identity proof. Production registration resolves a SID
  * before writing XML; a missing scope therefore means the fixed-name task is legacy or foreign
@@ -476,7 +543,7 @@ export function windowsTaskHasSessionRecoveryTriggers(
  * Treating an unknown expected identity as a wildcard would let a fresh status process accept a
  * task bound to another user's session and suppress the repair that should replace it.
  */
-function windowsTaskTriggerScopeAcceptable(
+function windowsTaskUserIdMatches(
   element: string,
   expectedUserId: ExpectedWindowsTaskUserId | undefined,
 ): boolean {
@@ -498,12 +565,19 @@ function windowsTaskTriggerScopeAcceptable(
   return expectedValues.some(value => taskXmlDecodedValueEquals(element, "UserId", value));
 }
 
+function windowsTaskLogonScopeMatches(triggers: string, expectedUserId: ExpectedWindowsTaskUserId | undefined, legacy = false): boolean {
+  if (taskXmlHasPrefixedTag(triggers, "LogonTrigger") || taskXmlElementCount(triggers, "LogonTrigger") !== 1) return false;
+  const logon = taskXmlSection(triggers, "LogonTrigger");
+  if (legacy && !taskXmlHasPrefixedTag(logon, "UserId") && taskXmlElementCount(logon, "UserId") === 0) return true;
+  return windowsTaskUserIdMatches(logon, expectedUserId);
+}
+
 /** Validate the stable OpenCodex action, principal, settings, and logon trigger. */
 function windowsTaskRegistrationBaseHealthy(
   xml: string,
   wscript = windowsWscript(),
-  launcher = windowsLauncherVbsPath(),
-  allowLossyPaths = true,
+  launcher = preferredWindowsLauncherPath(),
+  { allowLossyPaths = true, allowDisabled = false }: { allowLossyPaths?: boolean; allowDisabled?: boolean } = {},
 ): boolean {
   const scrubbed = taskXmlWithoutCommentsAndCdata(xml);
   // taskXmlSection() takes the FIRST match and the schema allows arbitrary XML under
@@ -515,14 +589,14 @@ function windowsTaskRegistrationBaseHealthy(
   const trigger = taskXmlSection(triggers, "LogonTrigger");
   const principal = taskXmlSection(scrubbed, "Principal");
   const settings = taskXmlSection(scrubbed, "Settings");
-  const action = taskXmlSection(scrubbed, "Exec");
   // A self-closing <LogonTrigger /> leaves an empty section, so look for the element
   // itself — scoped to <Triggers> so a decoy elsewhere cannot satisfy it.
   return taskXmlElementCount(triggers, "LogonTrigger") > 0
     && taskXmlOptionalValueEquals(trigger, "Enabled", "true")
     && /<LogonType>\s*InteractiveToken\s*<\/LogonType>/i.test(principal)
     && taskXmlRunLevelAcceptable(principal)
-    && taskXmlOptionalValueEquals(settings, "Enabled", "true")
+    && (taskXmlOptionalValueEquals(settings, "Enabled", "true")
+      || (allowDisabled && taskXmlDecodedValueEquals(settings, "Enabled", "false")))
     && /<MultipleInstancesPolicy>\s*IgnoreNew\s*<\/MultipleInstancesPolicy>/i.test(settings)
     && /<ExecutionTimeLimit>\s*PT0S\s*<\/ExecutionTimeLimit>/i.test(settings)
     // Compare decoded VALUES, not encodings: Task Scheduler canonicalizes the
@@ -533,23 +607,20 @@ function windowsTaskRegistrationBaseHealthy(
     // cannot carry when the profile is named outside the code page (#3064). Only
     // unrepresentable characters are forgiven; every ASCII segment and every
     // separator is still matched literally.
-    && (allowLossyPaths
-      ? taskXmlDecodedLossyValueEquals(action, "Command", wscript)
-        && taskXmlDecodedLossyValueEquals(action, "Arguments", `/b /nologo "${launcher}"`)
-      : taskXmlDecodedValueEquals(action, "Command", wscript)
-        && taskXmlDecodedValueEquals(action, "Arguments", `/b /nologo "${launcher}"`));
+    && windowsTaskActionMatches(xml, launcher, wscript, allowLossyPaths);
 }
 
 /** Validate the security/lifecycle-critical fields of the registered scheduler task. */
 export function windowsTaskRegistrationHealthy(
   xml: string,
   wscript = windowsWscript(),
-  launcher = windowsLauncherVbsPath(),
+  launcher = preferredWindowsLauncherPath(),
   expectedUserId: ExpectedWindowsTaskUserId | null = cachedWindowsTaskUserIds(),
 ): boolean {
   const scrubbed = taskXmlWithoutCommentsAndCdata(xml);
   const triggers = taskXmlSection(scrubbed, "Triggers");
   return windowsTaskRegistrationBaseHealthy(xml, wscript, launcher)
+    && windowsTaskLogonScopeMatches(triggers, expectedUserId ?? undefined)
     // Without these the task can only recover at the next logon, so a disconnected session
     // leaves the proxy down indefinitely. Treating their absence as unhealthy is what lets
     // an already-registered task from an older install get repaired instead of staying broken.
@@ -564,13 +635,27 @@ export function windowsTaskRegistrationHealthy(
 export function windowsTaskRegistrationRefreshableLegacy(
   xml: string,
   wscript = windowsWscript(),
-  launcher = windowsLauncherVbsPath(),
+  launcher = preferredWindowsLauncherPath(),
 ): boolean {
   const scrubbed = taskXmlWithoutCommentsAndCdata(xml);
   const triggers = taskXmlSection(scrubbed, "Triggers");
-  return windowsTaskRegistrationBaseHealthy(xml, wscript, launcher, false)
-    && taskXmlElementCount(triggers, "SessionStateChangeTrigger") === 0
+  return windowsTaskRegistrationBaseHealthy(xml, wscript, launcher, { allowLossyPaths: false })
+    && windowsTaskHasNoSessionRecoveryTriggers(triggers);
+}
+
+function windowsTaskHasNoSessionRecoveryTriggers(triggers: string): boolean {
+  return taskXmlElementCount(triggers, "SessionStateChangeTrigger") === 0
     && !taskXmlHasPrefixedTag(triggers, "SessionStateChangeTrigger");
+}
+
+/** Stop accepts either recognized shape, including a disabled task, with exact ownership. */
+export function windowsTaskRegistrationMatchesForStop(xml: string, launcher: string, userIds: readonly string[]): boolean {
+  if (!windowsTaskRegistrationBaseHealthy(xml, windowsWscript(), launcher, { allowLossyPaths: false, allowDisabled: true })
+    || !windowsTaskPrincipalMatches(xml, userIds)) return false;
+  const triggers = taskXmlSection(taskXmlWithoutCommentsAndCdata(xml), "Triggers");
+  const legacy = windowsTaskHasNoSessionRecoveryTriggers(triggers);
+  return windowsTaskLogonScopeMatches(triggers, userIds, legacy)
+    && (legacy || windowsTaskHasSessionRecoveryTriggers(triggers, userIds));
 }
 
 export interface WindowsSchedulerXmlState {
@@ -587,7 +672,7 @@ export interface WindowsSchedulerXmlState {
 export function readWindowsSchedulerXmlState(
   xml: string,
   wscript?: string,
-  launcher?: string,
+  launcher?: string | null,
   expectedUserId: ExpectedWindowsTaskUserId | null = cachedWindowsTaskUserIds(),
 ): WindowsSchedulerXmlState {
   const installed = xml.length > 0;
@@ -598,7 +683,7 @@ export function readWindowsSchedulerXmlState(
   return {
     installed: true,
     enabled: !hasData && taskXmlOptionalValueEquals(settings, "Enabled", "true"),
-    registrationHealthy: windowsTaskRegistrationHealthy(xml, wscript, launcher, expectedUserId),
+    registrationHealthy: launcher !== null && windowsTaskRegistrationHealthy(xml, wscript, launcher, expectedUserId),
   };
 }
 

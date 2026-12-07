@@ -4,7 +4,7 @@
  * with the target file untouched. The bridged paths already fail closed on the same condition
  * (`declaredToolNames`, src/bridge/sse.ts); these pin the passthrough's equivalent.
  */
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import {
   collectDeclaredNamelessClientCallTypes,
   collectDeclaredBareWireToolNames,
@@ -25,6 +25,15 @@ import { handleResponses } from "../../src/server/responses";
 import { expandPreviousResponseInput } from "../../src/responses/state";
 import type { OcxConfig } from "../../src/types";
 import { createTestTranslatorBudget } from "../helpers/translator-budget";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { readAll, streamFromText } from "../helpers/sse-stream";
+
+// A case that calls handleResponses directly never runs startServer, so it never takes the
+// spend-journal writer lease and its dispatch is refused before it reaches its own contract.
+// Dropped in teardown so a case that throws mid-assertion cannot leave the lease behind.
+let releaseSpendHome: (() => void) | undefined;
+const takeSpendHome = (): void => { releaseSpendHome ??= acquireOwnedSpendHome(); };
+afterEach(() => { releaseSpendHome?.(); releaseSpendHome = undefined; });
 
 /** One SSE event block without its blank-line delimiter. */
 function frame(type: string, payload: Record<string, unknown>): string {
@@ -34,33 +43,6 @@ function frame(type: string, payload: Record<string, unknown>): string {
 /** One SSE event block including its delimiter, ready to concatenate. */
 function sse(type: string, payload: Record<string, unknown>): string {
   return `${frame(type, payload)}\n\n`;
-}
-
-function streamFromText(text: string): ReadableStream<Uint8Array> {
-  const chunk = new TextEncoder().encode(text);
-  let sent = false;
-  return new ReadableStream<Uint8Array>({
-    pull(controller) {
-      if (sent) {
-        controller.close();
-        return;
-      }
-      sent = true;
-      controller.enqueue(chunk);
-    },
-  });
-}
-
-async function readAll(stream: ReadableStream<Uint8Array>): Promise<string> {
-  const reader = stream.getReader();
-  const decoder = new TextDecoder();
-  let text = "";
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    text += decoder.decode(value, { stream: true });
-  }
-  return text;
 }
 
 async function relay(
@@ -335,14 +317,14 @@ describe("hasExplicitWireToolCatalog", () => {
 describe("collectDeclaredNamelessClientCallTypes", () => {
   test("maps supported nameless declarations to their client response call types", () => {
     const callTypes = collectDeclaredNamelessClientCallTypes({
-      tools: [{ type: "local_shell" }, { type: "tool_search" }, { type: "web_search" }],
+      tools: [{ type: "local_shell" }, { type: "shell" }, { type: "tool_search" }, { type: "web_search" }],
       input: [{
         type: "additional_tools",
         tools: [{ type: "computer_use_preview" }, { type: "function", name: "exec" }],
       }],
     });
 
-    expect([...callTypes].sort()).toEqual(["computer_call", "local_shell_call", "tool_search_call"]);
+    expect([...callTypes].sort()).toEqual(["computer_call", "local_shell_call", "shell_call", "tool_search_call"]);
   });
 });
 
@@ -388,7 +370,7 @@ describe("undeclared tool call guard", () => {
     const out = await relay(upstream, declared);
     expect(out).toContain("event: response.failed");
     expect(out).toContain(`"code":"${UNDECLARED_TOOL_CALL_ERROR_CODE}"`);
-    expect(out).toContain('routed provider emitted undeclared client tool \\"other_tool\\"');
+    expect(out).toContain("undeclared client tool"); expect(out).not.toContain("other_tool");
     expect(out).toEndWith("data: [DONE]\n\n");
   });
 
@@ -725,18 +707,14 @@ describe("undeclared tool call guard", () => {
   });
 
   test("relays a declared nameless client call and rejects an undeclared one", async () => {
-    const upstream = sse("response.output_item.added", {
-      output_index: 0,
-      item: {
-        type: "local_shell_call",
-        id: "sh_1",
-        call_id: "call_1",
-        action: { type: "exec", command: ["echo", "ok"] },
-      },
-    });
-
-    expect(await relay(upstream, [], ["local_shell_call"])).toBe(upstream);
-    expect(await relay(upstream, [])).toContain(UNDECLARED_TOOL_CALL_ERROR_CODE);
+    for (const type of ["local_shell_call", "shell_call"]) {
+      const upstream = sse("response.output_item.added", {
+        output_index: 0,
+        item: { type, id: "sh_1", call_id: "call_1" },
+      });
+      expect(await relay(upstream, [], [type])).toBe(upstream);
+      expect(await relay(upstream, [])).toContain(UNDECLARED_TOOL_CALL_ERROR_CODE);
+    }
   });
 
   test("does not classify a server-executed tool search as a client call", async () => {
@@ -754,14 +732,14 @@ describe("undeclared tool call guard", () => {
     expect(await relay(upstream, declared)).toBe(upstream);
   });
 
-  test("bounds a hostile tool name before it reaches the error message", async () => {
+  test("omits an undeclared tool name from the error message", async () => {
     const upstream = sse("response.output_item.added", {
       output_index: 0,
       item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "x".repeat(5_000), arguments: "{}" },
     });
 
     const out = await relay(upstream, declared);
-    expect(out).toContain(`\\"${"x".repeat(100)}\\"`);
+    expect(out).toContain("undeclared client tool"); expect(out).not.toContain("x".repeat(100));
     expect(out).not.toContain("x".repeat(101));
   });
 });
@@ -810,6 +788,7 @@ describe("the reported turn, end to end through handleResponses", () => {
     const savedFetch = globalThis.fetch;
     globalThis.fetch = (async () => upstream()) as typeof fetch;
     try {
+      takeSpendHome();
       return await handleResponses(new Request("http://localhost/v1/responses", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -949,6 +928,7 @@ describe("a refused turn does not become continuation state", () => {
       { headers: { "content-type": "application/json" } },
     )) as typeof fetch;
     try {
+      takeSpendHome();
       return await handleResponses(new Request("http://localhost/v1/responses", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -1056,6 +1036,7 @@ describe("a refused turn does not become continuation state", () => {
     })) as typeof fetch;
     let response: Response;
     try {
+      takeSpendHome();
       response = await handleResponses(new Request("http://localhost/v1/responses", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -1119,6 +1100,7 @@ describe("a refused turn does not become continuation state", () => {
     })) as typeof fetch;
     let response: Response;
     try {
+      takeSpendHome();
       response = await handleResponses(new Request("http://localhost/v1/responses", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -1208,6 +1190,7 @@ describe("real relay and continuation caller normalization (#4176 / #4181)", () 
         }),
       });
 
+      takeSpendHome();
       const turn1Res = await handleResponses(turn1Req, config, { model: "", provider: "" });
       expect(turn1Res.status).toBe(200);
       const clientStreamText = await turn1Res.text();
@@ -1240,6 +1223,7 @@ describe("real relay and continuation caller normalization (#4176 / #4181)", () 
         }),
       });
 
+      takeSpendHome();
       const turn2Res = await handleResponses(turn2Req, config, { model: "", provider: "" });
       expect(turn2Res.status).toBe(200);
       await turn2Res.json();
@@ -1278,6 +1262,7 @@ describe("real relay and continuation caller normalization (#4176 / #4181)", () 
     })) as typeof fetch;
 
     try {
+      takeSpendHome();
       const response = await handleResponses(new Request("http://localhost/v1/responses", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -1291,7 +1276,7 @@ describe("real relay and continuation caller normalization (#4176 / #4181)", () 
 
       expect(response.status).toBe(502);
       const body = await response.json() as { error: { message: string } };
-      expect(body.error.message).toContain('undeclared client tool "default.view_image"');
+      expect(body.error.message).toContain("undeclared client tool"); expect(body.error.message).not.toContain("default.view_image");
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -1315,6 +1300,7 @@ describe("real relay and continuation caller normalization (#4176 / #4181)", () 
     })) as typeof fetch;
 
     try {
+      takeSpendHome();
       const response = await handleResponses(new Request("http://localhost/v1/responses", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -1389,6 +1375,7 @@ describe("empty and absent tool catalogs", () => {
     const savedFetch = globalThis.fetch;
     globalThis.fetch = (async () => upstream()) as typeof fetch;
     try {
+      takeSpendHome();
       return await handleResponses(new Request("http://localhost/v1/responses", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -1531,7 +1518,7 @@ describe("empty and absent tool catalogs", () => {
 
     expect(response.status).toBe(502);
     const topLevelEmptyBody = await response.json() as { error: { message: string } };
-    expect(topLevelEmptyBody.error.message).toContain('undeclared client tool "apply_patch"');
+    expect(topLevelEmptyBody.error.message).toContain("undeclared client tool"); expect(topLevelEmptyBody.error.message).not.toContain("apply_patch");
   });
 
   test("streaming, tools: [] — refuses an upstream client tool call", async () => {
@@ -1547,7 +1534,7 @@ describe("empty and absent tool catalogs", () => {
 
     expect(response.status).toBe(502);
     const embeddedEmptyBody = await response.json() as { error: { message: string } };
-    expect(embeddedEmptyBody.error.message).toContain('undeclared client tool "apply_patch"');
+    expect(embeddedEmptyBody.error.message).toContain("undeclared client tool"); expect(embeddedEmptyBody.error.message).not.toContain("apply_patch");
   });
 
   test("streaming, additional_tools.tools: [] — refuses an upstream client tool call", async () => {
@@ -1569,7 +1556,7 @@ describe("empty and absent tool catalogs", () => {
 
     expect(response.status).toBe(502);
     const rewrittenCatalogBody = await response.json() as { error: { message: string } };
-    expect(rewrittenCatalogBody.error.message).toContain('undeclared client tool "apply_patch"');
+    expect(rewrittenCatalogBody.error.message).toContain("undeclared client tool"); expect(rewrittenCatalogBody.error.message).not.toContain("apply_patch");
   });
 
   test("streaming, a rewritten-away additional_tools catalog remains authoritative", async () => {
@@ -1601,7 +1588,7 @@ describe("empty and absent tool catalogs", () => {
 
     expect(response.status).toBe(502);
     const localShellBody = await response.json() as { error: { message: string } };
-    expect(localShellBody.error.message).toContain('undeclared client tool "local_shell"');
+    expect(localShellBody.error.message).toContain("undeclared client tool"); expect(localShellBody.error.message).not.toContain("local_shell");
   });
 
   test("streaming, additional_tools.tools: [] — refuses a client tool-search call", async () => {
@@ -1627,7 +1614,7 @@ describe("empty and absent tool catalogs", () => {
     const toolSearchBody = await response.text();
 
     expect(toolSearchBody).toContain(UNDECLARED_TOOL_CALL_ERROR_CODE);
-    expect(toolSearchBody).toContain('undeclared client tool \\"tool_search\\"');
+    expect(toolSearchBody).toContain("undeclared client tool"); expect(toolSearchBody).not.toContain("tool_search");
     expect(toolSearchBody).not.toContain("response.completed");
   });
 
@@ -1689,7 +1676,7 @@ describe("empty and absent tool catalogs", () => {
 
     expect(response.status).toBe(502);
     const historySearchBody = await response.json() as { error: { message: string } };
-    expect(historySearchBody.error.message).toContain('undeclared client tool "tool_search"');
+    expect(historySearchBody.error.message).toContain("undeclared client tool"); expect(historySearchBody.error.message).not.toContain("tool_search");
   });
 
   test("a replayed named catalog cannot authorize a deny-all continuation", async () => {
@@ -1727,7 +1714,7 @@ describe("empty and absent tool catalogs", () => {
 
     expect(response.status).toBe(502);
     const namedBody = await response.json() as { error: { message: string } };
-    expect(namedBody.error.message).toContain('undeclared client tool "exec"');
+    expect(namedBody.error.message).toContain("undeclared client tool"); expect(namedBody.error.message).not.toContain("exec");
   });
 
   test("a replayed nameless catalog cannot authorize a deny-all continuation", async () => {
@@ -1772,7 +1759,7 @@ describe("empty and absent tool catalogs", () => {
 
     const namelessBody = await response.text();
     expect(namelessBody).toContain(UNDECLARED_TOOL_CALL_ERROR_CODE);
-    expect(namelessBody).toContain('undeclared client tool \\"local_shell\\"');
+    expect(namelessBody).toContain("undeclared client tool"); expect(namelessBody).not.toContain("local_shell");
     expect(namelessBody).not.toContain("response.completed");
   });
 
@@ -2010,7 +1997,7 @@ describe("empty and absent tool catalogs", () => {
     );
     expect(refused.status).toBe(502);
     const refusedBody = await refused.json() as { error: { message: string } };
-    expect(refusedBody.error.message).toContain('undeclared client tool "apply_patch"');
+    expect(refusedBody.error.message).toContain("undeclared client tool"); expect(refusedBody.error.message).not.toContain("apply_patch");
   });
 
   test("a bare tool_choice restores only its unambiguous namespaced exec", async () => {
@@ -2066,7 +2053,7 @@ describe("empty and absent tool catalogs", () => {
       );
       expect(refused.status).toBe(502);
       const body = await refused.json() as { error: { message: string } };
-      expect(body.error.message).toContain(`undeclared client tool "${name}"`);
+      expect(body.error.message).toContain("undeclared client tool"); expect(body.error.message).not.toContain(name);
     }
   });
 
@@ -2324,6 +2311,7 @@ describe("xAI hosted-call authorization through handleResponses", () => {
       });
     }) as typeof fetch;
     try {
+      takeSpendHome();
       return await handleResponses(new Request("http://localhost/v1/responses", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -2374,6 +2362,6 @@ describe("xAI hosted-call authorization through handleResponses", () => {
 
     expect(response.status).toBe(502);
     const body = await response.json() as { error: { message: string } };
-    expect(body.error.message).toContain('undeclared client tool "x_keyword_search"');
+    expect(body.error.message).toContain("undeclared client tool"); expect(body.error.message).not.toContain("x_keyword_search");
   });
 });

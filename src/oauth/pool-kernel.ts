@@ -1,3 +1,4 @@
+import { isAnthropicInstanceId, type AnthropicInstanceId } from "../providers/anthropic-instance-id";
 import type { OcxAccountPoolRotationStrategy } from "../types";
 import type { GenerationContext } from "../lib/state-store-sweeper";
 
@@ -9,14 +10,15 @@ export const POOL_KEY_ANTHROPIC = "anthropic";
  * with the two dedicated kinds, and so `reconcilePoolRotationState` can recognise
  * the entry as sweepable rather than skipping it as unknown.
  */
-export function genericPoolKey(providerName: string): string {
-  return `generic:${providerName}`;
+export function genericPoolKey(providerName: string, family?: string): string {
+  return family ? `generic:${providerName}:${family}` : `generic:${providerName}`;
 }
 
 interface SelectionState {
   activeKey?: string;
   successes: number;
   currentWeights: Map<string, number>;
+  hasWeightedScores: boolean;
 }
 
 const selectionState = new Map<string, SelectionState>();
@@ -26,7 +28,7 @@ const DEFAULT_STICKY_LIMIT = 1;
 const MIN_STICKY_LIMIT = 1;
 const MAX_STICKY_LIMIT = 100;
 const DEFAULT_STRATEGY: OcxAccountPoolRotationStrategy = "quota";
-const VALID_STRATEGIES = new Set<OcxAccountPoolRotationStrategy>(["quota", "round-robin", "fill-first"]);
+const VALID_STRATEGIES = new Set<OcxAccountPoolRotationStrategy>(["quota", "round-robin", "fill-first", "reset-near-weighted"]);
 
 /** Selection order for an account with no stored preference: one flat tier. */
 export const DEFAULT_ACCOUNT_PRIORITY = 0;
@@ -134,7 +136,7 @@ export function selectPriorityTier(
 function getOrCreateState(poolKey: string): SelectionState {
   let state = selectionState.get(poolKey);
   if (!state) {
-    state = { successes: 0, currentWeights: new Map() };
+    state = { successes: 0, currentWeights: new Map(), hasWeightedScores: false };
     selectionState.set(poolKey, state);
   }
   return state;
@@ -145,16 +147,17 @@ function cloneSelectionState(state: SelectionState): SelectionState {
     activeKey: state.activeKey,
     successes: state.successes,
     currentWeights: new Map(state.currentWeights),
+    hasWeightedScores: state.hasWeightedScores,
   };
 }
 
-function smoothWeightedIndex(ids: readonly string[], state: SelectionState): number {
+function smoothWeightedIndex(ids: readonly string[], state: SelectionState, weights?: readonly number[]): number {
   let best = -1;
   let bestScore = Number.NEGATIVE_INFINITY;
   let total = 0;
-  const weight = 1;
   for (let i = 0; i < ids.length; i++) {
     const id = ids[i]!;
+    const weight = weights?.[i] ?? 1;
     const score = (state.currentWeights.get(id) ?? 0) + weight;
     state.currentWeights.set(id, score);
     total += weight;
@@ -179,10 +182,18 @@ function pickRoundRobinFromState(
   stickyLimit: number,
   state: SelectionState,
   commitSticky: boolean,
+  weightOf?: (id: string) => number,
 ): string | null {
   if (eligibleIds.length === 0) return null;
 
   const limit = normalizeAccountPoolStickyLimit(stickyLimit);
+  const weights = weightOf && eligibleIds.map(id => weightOf(id));
+  const weighted = weights?.some(weight => weight !== weights[0]) ?? false;
+  // A completed weighted pick leaves scores that would skew a fresh equal cycle.
+  if (state.hasWeightedScores && !weighted) {
+    state.currentWeights.clear();
+    state.hasWeightedScores = false;
+  }
 
   if (state.activeKey && eligibleIds.includes(state.activeKey)) {
     return state.activeKey;
@@ -193,7 +204,8 @@ function pickRoundRobinFromState(
     state.successes = 0;
   }
 
-  const index = smoothWeightedIndex(eligibleIds, state);
+  const index = smoothWeightedIndex(eligibleIds, state, weighted ? weights : undefined);
+  state.hasWeightedScores = weighted;
   if (index < 0) return null;
 
   const picked = eligibleIds[index]!;
@@ -208,8 +220,9 @@ export function pickRoundRobinAccount(
   poolKey: string,
   eligibleIds: readonly string[],
   stickyLimit: number,
+  weightOf?: (id: string) => number,
 ): string | null {
-  return pickRoundRobinFromState(eligibleIds, stickyLimit, getOrCreateState(poolKey), true);
+  return pickRoundRobinFromState(eligibleIds, stickyLimit, getOrCreateState(poolKey), true, weightOf);
 }
 
 /**
@@ -220,12 +233,13 @@ export function peekRoundRobinAccount(
   poolKey: string,
   eligibleIds: readonly string[],
   stickyLimit: number,
+  weightOf?: (id: string) => number,
 ): string | null {
   const live = selectionState.get(poolKey);
   const scratch = live
     ? cloneSelectionState(live)
-    : { successes: 0, currentWeights: new Map<string, number>() };
-  return pickRoundRobinFromState(eligibleIds, stickyLimit, scratch, false);
+    : { successes: 0, currentWeights: new Map<string, number>(), hasWeightedScores: false };
+  return pickRoundRobinFromState(eligibleIds, stickyLimit, scratch, false, weightOf);
 }
 
 export function notePoolRotationSuccess(
@@ -265,6 +279,7 @@ export function seedPoolRotationAccount(poolKey: string, accountId: string): voi
   state.activeKey = accountId;
   state.successes = 0;
   state.currentWeights.clear();
+  state.hasWeightedScores = false;
 }
 
 export function clearPoolRotationState(poolKey?: string): void {
@@ -277,7 +292,7 @@ export function clearPoolRotationState(poolKey?: string): void {
 
 export function reconcilePoolRotationState(context: GenerationContext): number {
   if (context.generation <= lastReconciledGeneration) return 0;
-  const anthropicIds = new Set<string>();
+  const anthropicIds = new Map<AnthropicInstanceId, Set<string>>();
   // Live account ids per generic OAuth provider, built from the same
   // `provider\0id` roster the Anthropic pass already walks. Without this the
   // `generic:*` entries fall through as unknown and are never swept, so a removed
@@ -288,8 +303,10 @@ export function reconcilePoolRotationState(context: GenerationContext): number {
     if (separator <= 0) continue;
     const provider = key.slice(0, separator);
     const accountId = key.slice(separator + 1);
-    if (provider === "anthropic") {
-      anthropicIds.add(accountId);
+    if (isAnthropicInstanceId(provider)) {
+      let ids = anthropicIds.get(provider);
+      if (!ids) { ids = new Set(); anthropicIds.set(provider, ids); }
+      ids.add(accountId);
       continue;
     }
     let bucket = genericIds.get(provider);
@@ -301,12 +318,12 @@ export function reconcilePoolRotationState(context: GenerationContext): number {
   }
   let removed = 0;
   for (const [poolKey, state] of selectionState) {
-    const valid = poolKey === POOL_KEY_ANTHROPIC
-      ? anthropicIds
+    const valid = isAnthropicInstanceId(poolKey)
+      ? anthropicIds.get(poolKey) ?? new Set<string>()
       : poolKey === POOL_KEY_CODEX || poolKey.startsWith(`${POOL_KEY_CODEX}:`)
         ? context.codexAccountIds
         : poolKey.startsWith("generic:")
-          ? genericIds.get(poolKey.slice("generic:".length)) ?? new Set<string>()
+          ? genericIds.get(poolKey.slice("generic:".length).split(":")[0]!) ?? new Set<string>()
           : null;
     if (!valid) continue;
     if (valid.size === 0) {
@@ -328,3 +345,6 @@ export function reconcilePoolRotationState(context: GenerationContext): number {
   lastReconciledGeneration = context.generation;
   return removed;
 }
+
+/** Separate cursor and weights for each Anthropic OAuth instance. */
+export function anthropicPoolKey(instance: AnthropicInstanceId): string { return instance; }

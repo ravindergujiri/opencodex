@@ -1,5 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import * as directHttp from "../../src/server/direct-local-http";
+import { opencodeCatalogToken } from "../../src/lib/admin-secrets";
 import * as childProcess from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -51,7 +52,7 @@ describe("ocx opencode provider block", () => {
   test("points at the live proxy port over the OpenAI-compatible surface", () => {
     const block = buildOpencodeProviderBlock(10123, [], []);
     expect(block.options.baseURL).toBe("http://127.0.0.1:10123/v1");
-    expect(block.npm).toBe("@ai-sdk/openai-compatible");
+    expect(block.npm).toBe("@ai-sdk/openai");
   });
 
   test("uses probeHostname for IPv6 and specific-interface binds", () => {
@@ -78,7 +79,7 @@ describe("ocx opencode provider block", () => {
       cfg({ hostname: "0.0.0.0" }),
     );
     expect(block.options.headers).toEqual({ "x-opencodex-api-key": OPENCODE_API_KEY_ENV_REF });
-    expect(block.options.apiKey).toBeUndefined();
+    expect(block.options.apiKey).toBe("opencodex-loopback");
     expect(JSON.stringify(block.options)).not.toContain("sk-");
   });
 
@@ -130,7 +131,7 @@ describe("ocx opencode provider block", () => {
   test("native slugs pick up authoritative context windows from the resolver", () => {
     const block = buildOpencodeProviderBlock(10100, ["gpt-5.6-luna", "unknown-native"], [], slug =>
       slug === "gpt-5.6-luna" ? 1_000_000 : undefined);
-    expect(block.models["gpt-5.6-luna"]?.limit).toEqual({ context: 1_000_000, output: SCHEMA_REQUIRED_OUTPUT_BUDGET });
+    expect(block.models["gpt-5.6-luna"]?.limit).toEqual({ context: 1_000_000, output: 128_000 });
     expect(block.models["unknown-native"]?.limit).toBeUndefined();
   });
 
@@ -263,7 +264,7 @@ describe("ocx opencode proxy model catalog", () => {
       port: 10123, hostname: "127.0.0.1", pid: null, source: "config",
     });
     const fetcher = spyOn(directHttp, "directLocalHttpFetch").mockImplementation(async (input, init) => {
-      expect(new Headers(init?.headers).get("x-opencodex-api-key")).toBe("fixture-admin-token");
+      expect(new Headers(init?.headers).get("x-opencodex-api-key")).toBe(opencodeCatalogToken("fixture-admin-token"));
       expect(String(input)).toBe("http://127.0.0.1:10123/api/models");
       expect(JSON.parse(readFileSync(configPath, "utf8")).providers.pending.initialModelSelection.status).toBe("pending");
       writeFileSync(configPath, JSON.stringify(ready));
@@ -416,10 +417,11 @@ describe("ocx opencode proxy model catalog", () => {
       { id: "high", settings: { reasoningEffort: "high" } },
       { id: "max", settings: { reasoningEffort: "max" } },
     ]);
-    expect(blocks.v2.models["opencode-go/plain"]!.variants).toBeUndefined();
-    // The legacy block never carries variants, and both generations describe the same models:
-    // that is what makes opencode's merge produce one entry per model.
-    expect(blocks.v1.models["opencode-go/glm-5.3"]).not.toHaveProperty("variants");
+    expect(blocks.v2.models["opencode-go/plain"]!.variants).toEqual([]);
+    // Legacy options maps and native settings arrays describe the same models and choices.
+    expect(blocks.v1.models["opencode-go/glm-5.3"]!.variants).toEqual({
+      low: { reasoningEffort: "low" }, high: { reasoningEffort: "high" }, max: { reasoningEffort: "max" },
+    });
     expect(Object.keys(blocks.v2.models)).toEqual(Object.keys(blocks.v1.models));
     expect(Object.keys(blocks.v1.models)).not.toContain("opencode-go/hidden");
   });
@@ -429,16 +431,30 @@ describe("ocx opencode proxy model catalog", () => {
     // image input for these rows and opencode gates attachments client-side, so dropping the
     // field here leaves the image blocked before any request reaches the proxy (#4286).
     const rows = [
-      { namespaced: "gpt-5.6-luna", native: true, provider: "openai", id: "gpt-5.6-luna", inputModalities: ["text", "image"] },
+      { namespaced: "gpt-5.6-luna", native: true, provider: "openai", id: "gpt-5.6-luna", inputModalities: ["text", "image"], supportsTools: true },
       { namespaced: "opencode-go/glm-5.3", provider: "opencode-go", id: "glm-5.3", inputModalities: ["text", "image"] },
-      { namespaced: "opencode-go/text-only", provider: "opencode-go", id: "text-only", inputModalities: ["text"] },
+      { namespaced: "opencode-go/text-only", provider: "opencode-go", id: "text-only", inputModalities: ["text"], supportsTools: false },
       { namespaced: "opencode-go/undeclared", provider: "opencode-go", id: "undeclared" },
       { namespaced: "opencode-go/hidden", provider: "opencode-go", id: "hidden", disabled: true, inputModalities: ["text", "image"] },
     ];
-    const catalog = opencodeCatalogFromProxyRows(rows, cfg());
-    const blocks = buildOpencodeProviderBlocksFromCatalog(10100, catalog, undefined, cfg());
+    // Pool mode, because only an enabled canonical OpenAI provider routes the native row. A
+    // config without one is what the launcher now drops it from, and that state cannot arise on
+    // disk: a fresh install materializes `providers.openai` enabled (pool).
+    const poolConfig = cfg({
+      providers: {
+        mock: { adapter: "openai-chat", baseUrl: "http://x/v1" },
+        openai: {
+          adapter: "openai-responses",
+          baseUrl: "https://chatgpt.com/backend-api/codex",
+          authMode: "forward",
+          codexAccountMode: "pool",
+        },
+      },
+    });
+    const catalog = opencodeCatalogFromProxyRows(rows, poolConfig);
+    const blocks = buildOpencodeProviderBlocksFromCatalog(10100, catalog, undefined, poolConfig);
 
-    for (const block of [blocks.v1, blocks.v2]) {
+    for (const block of [blocks.v1]) {
       expect(block.models["gpt-5.6-luna"]).toMatchObject({
         attachment: true, modalities: { input: ["text", "image"], output: ["text"] },
       });
@@ -454,6 +470,9 @@ describe("ocx opencode proxy model catalog", () => {
       expect(block.models["opencode-go/undeclared"]).not.toHaveProperty("modalities");
       expect(Object.keys(block.models)).not.toContain("opencode-go/hidden");
     }
+    expect(blocks.v2.models["gpt-5.6-luna"]!.capabilities).toMatchObject({ input: ["text", "image"], output: ["text"] });
+    expect(blocks.v2.models["opencode-go/text-only"]!.capabilities).toMatchObject({ input: ["text"], output: ["text"] });
+    expect(blocks.v2.models["opencode-go/undeclared"]!.capabilities).toBeUndefined();
   });
 
   test("the launcher's V1 and V2 blocks share one connection", () => {
@@ -464,8 +483,10 @@ describe("ocx opencode proxy model catalog", () => {
       cfg({ hostname: "0.0.0.0" }),
     );
     // Built in one pass, so a later tweak to one generation cannot desync the endpoint.
-    expect(blocks.v2.settings).toEqual(blocks.v1.options);
-    expect(blocks.v2.settings.headers).toEqual({
+    const { headers, ...settings } = blocks.v1.options;
+    expect(blocks.v2.settings).toEqual(settings);
+    expect(blocks.v2.headers).toEqual(headers);
+    expect(headers).toEqual({
       "x-opencodex-api-key": OPENCODE_API_KEY_ENV_REF,
     });
   });
@@ -525,6 +546,35 @@ describe("ocx opencode proxy model catalog", () => {
       "gpt-5.6-sol",
       "kiro/glm-5",
     ]);
+
+    // Same rows, provider disabled: the proxy refuses the bare slug in either account mode, so
+    // the management catalog must not list it either. `ocx export --client opencode` and
+    // `ocx opencode` both read this function.
+    const disabled = cfg({
+      codexAccountNamespaces: { main: "acct_primary" },
+      providers: {
+        mock: { adapter: "openai-chat", baseUrl: "http://x/v1" },
+        openai: { ...poolConfig.providers.openai!, disabled: true },
+      },
+    });
+    expect(opencodeCatalogFromProxyRows(rows, disabled).map(m => m.namespaced)).toEqual(["kiro/glm-5"]);
+
+    const directWithAccount = cfg({
+      codexAccountNamespaces: { main: "acct_primary" },
+      providers: directConfig.providers,
+    });
+    const accountRows = [
+      ...rows,
+      { namespaced: "main/gpt-5.6-sol", native: true, disabled: false, provider: "openai", id: "main/gpt-5.6-sol", fastRowAvailable: true },
+      { namespaced: "main/gpt-5.6-sol--fast", native: true, disabled: false, provider: "openai", id: "main/gpt-5.6-sol--fast" },
+    ];
+    expect(opencodeCatalogFromProxyRows(accountRows, directWithAccount).map(m => m.namespaced)).toEqual([
+      "kiro/glm-5",
+      "main/gpt-5.6-sol",
+      "main/gpt-5.6-sol--fast",
+    ]);
+    // When providers.openai is disabled, account-qualified native rows are dropped too.
+    expect(opencodeCatalogFromProxyRows(accountRows, disabled).map(m => m.namespaced)).toEqual(["kiro/glm-5"]);
   });
 });
 
@@ -559,6 +609,28 @@ describe("ocx opencode native slug selection", () => {
       },
     });
     expect(opencodeLaunchNativeSlugs(config).length).toBeGreaterThan(0);
+  });
+
+  test("omits native slugs when the canonical OpenAI provider is disabled", () => {
+    // The router answers every bare `gpt-*` with `NoEnabledOpenAiProviderError` in this state,
+    // in both account modes, so advertising the slugs would hand opencode a picker of rows that
+    // cannot run. `ocx integration client enable` and the export roster drop them for the same
+    // reason; the launcher used to be the one surface that did not.
+    for (const codexAccountMode of ["direct", "pool"] as const) {
+      const config = cfg({
+        providers: {
+          mock: { adapter: "openai-chat", baseUrl: "http://x/v1" },
+          openai: {
+            adapter: "openai-responses",
+            baseUrl: "https://chatgpt.com/backend-api/codex",
+            authMode: "forward",
+            codexAccountMode,
+            disabled: true,
+          },
+        },
+      });
+      expect(opencodeLaunchNativeSlugs(config)).toEqual([]);
+    }
   });
 });
 

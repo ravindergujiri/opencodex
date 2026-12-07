@@ -1,8 +1,17 @@
+import { markAnthropicFamilyEnumeration } from "./anthropic-family-headers";
 import { effectiveCodexAuthAccountId, fetchMainAccountInfoSnapshot, listCodexAuthAccountsSnapshot } from "../../codex/auth-api";
 import { MAIN_CODEX_ACCOUNT_ID } from "../../codex/main-account";
 import { getValidAccessToken } from "../../oauth";
-import { getAccountCredential, getAccountSet } from "../../oauth/store";
+import { loadConfig } from "../../config";
+import { configuredAnthropicInstance, type AnthropicInstanceId } from "../anthropic-instance";
+import { isAnthropicPoolEnabledFor } from "../../oauth/anthropic-pool-config";
+import { anthropicCredentialEvidenceKey, captureOAuthAccountSelection, getAccountCredential, getAccountSet } from "../../oauth/store";
+import { hydrateKiroAccountState, persistKiroAccountState } from "../kiro-account-state-disk";
+import { kiroProbeCurrent, kiroProbeIdentity } from "./kiro-account-probe";
 import { fetchMuseKeyQuotaSnapshot } from "../muse-key-quota";
+import { probeAnthropicUsageQuota } from "../claude-cli-usage";
+import { claudeSignedInIdentity, peekClaudeUsageObservation } from "../claude-cli-usage-state";
+import { readXaiLegacyPrivacyError, XAI_LEGACY_PRIVACY_MESSAGE } from "../xai-privacy-mode";
 import { XAI_GROK_CLIENT_VERSION, XAI_GROK_COMPATIBILITY } from "../xai-transport";
 import {
   commitKiroAccountUsageState,
@@ -15,24 +24,37 @@ import { aggregateCodexPoolCapacity, CODEX_CAPACITY_MAX_QUOTA_AGE_MS, type Codex
 import { asRecord, normalizePercent, normalizeResetAt, readQuotaJson, REQUEST_TIMEOUT_MS, toFiniteNumber } from "../quota-wire";
 import { providerCodexAccountMode } from "../registry";
 import {
-  hasQuotaRows,
+  accountReportCurrent, observedQuotaFor,
+  AUTHORITATIVE_EMPTY_QUOTA,
+  TERMINAL_QUOTA_FAILURE,
   providerLabel,
   providerQuotaFromCodexQuota,
   publicCapacityAggregation,
   report,
   tagNativeMainReport,
   type CodexAuthAccountsSnapshotPromise,
+  type ProviderQuotaProbeResult,
   type ProviderQuotaReport,
 } from "./report-cache";
 import {
   accountCacheKey,
+  reserveAnthropicQuotaDispatch,
+  anthropicQuotaDispatchIsCurrent,
+  captureProviderAccountQuotaEpoch,
   accountQuotaCache,
+  commitAnthropicAccountQuota,
+  getCachedProviderAccountQuota,
   hydrateAccountQuotaCache,
   mayCommitAccountQuotaKey,
   persistAccountQuotaCache,
+  anthropicAccountProbeEvidence,
 } from "./account-cache";
 import type { OcxConfig, OcxProviderConfig } from "../../types";
 import type { ProviderQuota, ProviderQuotaWindow } from "../quota-types";
+import {
+  AnthropicQuotaProbeOwnershipError, anthropicCooldownRecoveryFor,
+  type AnthropicQuotaRecoveryResult, type DispatchedAnthropicUsageProbe,
+} from "./anthropic-cooldown-recovery";
 
 const XAI_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing";
 const XAI_CREDITS_URL = `${XAI_BILLING_URL}?format=credits`;
@@ -43,9 +65,11 @@ export async function fetchChatGptForwardQuota(
   providerConfig: OcxProviderConfig,
   forceRefresh: boolean,
   prefetchedSnapshot?: CodexAuthAccountsSnapshotPromise,
-): Promise<ProviderQuotaReport | null> {
+): Promise<ProviderQuotaProbeResult> {
   if (providerCodexAccountMode(provider, providerConfig) === "direct") {
-    const snapshot = await fetchMainAccountInfoSnapshot(forceRefresh);
+    const snapshot = await fetchMainAccountInfoSnapshot(forceRefresh, config);
+    // A parsed return from a replaced credential cannot retain an older cached report either.
+    if (snapshot.infoUnpublished) return TERMINAL_QUOTA_FAILURE;
     const quota = providerQuotaFromCodexQuota(snapshot.info.quota);
     if (quota) quota.updatedAt = Date.now();
     return quota
@@ -152,7 +176,12 @@ export function parseXaiCreditsResponse(value: unknown): { percent: number; rese
   };
 }
 
-async function fetchXaiWeeklyCredits(accessToken: string, userId: string): Promise<ProviderQuota | null> {
+function xaiQuotaPrivacyRefusal(): typeof TERMINAL_QUOTA_FAILURE {
+  console.warn(`[opencodex] xAI quota probe failed with HTTP 403. ${XAI_LEGACY_PRIVACY_MESSAGE}`);
+  return TERMINAL_QUOTA_FAILURE;
+}
+
+async function fetchXaiWeeklyCredits(accessToken: string, userId: string): Promise<ProviderQuota | typeof TERMINAL_QUOTA_FAILURE | null> {
   try {
     const response = await fetch(XAI_CREDITS_URL, {
       redirect: "error",
@@ -166,7 +195,7 @@ async function fetchXaiWeeklyCredits(accessToken: string, userId: string): Promi
       },
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
-    if (!response.ok) return null;
+    if (!response.ok) return await readXaiLegacyPrivacyError(response) ? xaiQuotaPrivacyRefusal() : null;
     const parsed = parseXaiCreditsResponse(await readQuotaJson(response));
     if (!parsed) return null;
     return {
@@ -179,13 +208,14 @@ async function fetchXaiWeeklyCredits(accessToken: string, userId: string): Promi
   }
 }
 
-export async function fetchXaiQuota(provider: string, context: { accessToken: string; upstreamAccountId?: string }): Promise<ProviderQuotaReport | null> {
+export async function fetchXaiQuota(provider: string, context: { accessToken: string; upstreamAccountId?: string }): Promise<ProviderQuotaProbeResult> {
   const { accessToken } = context;
 
   // Prefer the SuperGrok weekly credits window that actually gates prompting (#1283).
   const userId = context.upstreamAccountId?.trim() || xaiUserIdFromAccessToken(accessToken);
   if (userId) {
     const weekly = await fetchXaiWeeklyCredits(accessToken, userId);
+    if (weekly === TERMINAL_QUOTA_FAILURE) return weekly;
     if (weekly) return report(provider, "xai:grok-billing-credits", weekly);
   }
 
@@ -196,7 +226,7 @@ export async function fetchXaiQuota(provider: string, context: { accessToken: st
       headers: { Accept: "application/json", Authorization: `Bearer ${accessToken}` },
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
-    if (!response.ok) return null;
+    if (!response.ok) return await readXaiLegacyPrivacyError(response) ? xaiQuotaPrivacyRefusal() : null;
     const body = asRecord(await readQuotaJson(response));
     const config = asRecord(body?.config);
     if (!config) return null;
@@ -215,35 +245,7 @@ export async function fetchXaiQuota(provider: string, context: { accessToken: st
   }
 }
 
-function parseClaudeBucket(value: unknown): { percent?: number; resetAt?: number } | null {
-  const rec = asRecord(value);
-  if (!rec) return null;
-  const percent = normalizePercent(rec.utilization);
-  const resetAt = normalizeResetAt(rec.resets_at);
-  if (percent === undefined && resetAt === undefined) return null;
-  return { percent, resetAt };
-}
-
-function parseClaudeLimit(value: unknown): { label: string; percent: number; resetAt?: number } | null {
-  const rec = asRecord(value);
-  if (!rec) return null;
-  const percent = normalizePercent(rec.percent);
-  if (percent === undefined) return null;
-  const scope = asRecord(rec.scope);
-  const model = asRecord(scope?.model);
-  const rawLabel = String(model?.display_name ?? "").trim();
-  if (!rawLabel) return null;
-  const lowerLabel = rawLabel.toLowerCase();
-  const label = lowerLabel.includes("fable") ? "Fable"
-    : lowerLabel.includes("opus") ? "Opus"
-      : lowerLabel.includes("sonnet") ? "Sonnet"
-        : rawLabel;
-  const resetAt = normalizeResetAt(rec.resets_at);
-  return { label, percent, ...(resetAt !== undefined ? { resetAt } : {}) };
-}
-
-/** Claude's OAuth usage endpoint, probed with ONE account's own bearer token. */
-const anthropicUsageInflight = new Map<string, Promise<ProviderQuota | null>>();
+const anthropicUsageInflight = new Map<string, Promise<DispatchedAnthropicUsageProbe>>();
 
 /**
  * Anthropic per-credential usage.
@@ -251,97 +253,172 @@ const anthropicUsageInflight = new Map<string, Promise<ProviderQuota | null>>();
  * This endpoint reports quota only. Its body carries `five_hour`, `seven_day`, the
  * model-scoped weekly buckets (`seven_day_fable`/`_opus`/`_sonnet`) and a `limits` array,
  * and **no subscription or tier field** — nor does the OAuth token response, which yields only
- * `account.uuid` and `account.email_address` (`src/oauth/anthropic.ts`). That is why
- * `OAuthAccountSummary.plan` is `null` for Anthropic rather than populated here (#3777); it is
- * a missing upstream field, not an unfinished mapping.
+ * `account.uuid` and `account.email_address` (`src/oauth/anthropic.ts`). Subscription labels
+ * instead come from the authenticated profile in `src/oauth/anthropic-identity.ts`, never
+ * from this quota response.
  *
  * A tier must not be inferred from what is here. Percentages are normalized per account, so a
  * Max x5 seat at 50% is byte-identical to a Max x20 seat at 50%, and the presence of a
  * model-scoped window tracks entitlement rather than seat size. Populate `plan` only when
  * upstream returns the tier itself.
  */
-export async function fetchAnthropicUsageQuota(accessToken: string): Promise<ProviderQuota | null> {
-  const joinable = anthropicUsageInflight.get(accessToken);
+export async function fetchAnthropicUsageQuota(
+  accessToken: string,
+  requireFreshDispatch = false,
+): Promise<ProviderQuota | null> {
+  return fetchAnthropicUsageQuotaForInstance("anthropic", accessToken, requireFreshDispatch);
+}
+
+export async function fetchAnthropicUsageQuotaForInstance(
+  instance: AnthropicInstanceId,
+  accessToken: string,
+  requireFreshDispatch = false,
+): Promise<ProviderQuota | null> {
+  return (await fetchAnthropicUsageProbeForInstance(instance, accessToken, requireFreshDispatch)).quota;
+}
+
+/** The shared flight with failure, retirement and physical-dispatch ownership evidence. */
+export async function fetchAnthropicUsageProbeForInstance(
+  instance: AnthropicInstanceId,
+  accessToken: string,
+  requireFreshDispatch = false,
+): Promise<DispatchedAnthropicUsageProbe> {
+  // Recovery evidence must be requested after the claimed cooldown. Joining an older request
+  // can return after the 429 while still describing provider state from before that refusal.
+  const accounts = getAccountSet(instance)?.accounts.filter(row => row.credential.access === accessToken) ?? [];
+  const credentialIdentity = accounts.map(row => [row.id, anthropicCredentialEvidenceKey(row)]);
+  const key = `${instance}\0${captureProviderAccountQuotaEpoch(instance)}\0${JSON.stringify(credentialIdentity)}\0${accessToken}`;
+  const joinable = requireFreshDispatch ? undefined : anthropicUsageInflight.get(key);
   if (joinable) return joinable;
 
-  const probe = (async (): Promise<ProviderQuota | null> => {
-    const response = await fetch("https://api.anthropic.com/api/oauth/usage", {
-      headers: {
-        Accept: "application/json, text/plain, */*",
-        "Content-Type": "application/json",
-        "User-Agent": "claude-cli/2.1.63 (external, cli)",
-        "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05",
-        Authorization: `Bearer ${accessToken}`,
-      },
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-    if (!response.ok) return null;
-    const body = asRecord(await readQuotaJson(response));
-    if (!body) return null;
-    const fiveHour = parseClaudeBucket(body.five_hour);
-    const sevenDay = parseClaudeBucket(body.seven_day);
-    const fable = parseClaudeBucket(body.seven_day_fable);
-    const opus = parseClaudeBucket(body.seven_day_opus);
-    const sonnet = parseClaudeBucket(body.seven_day_sonnet);
-    const customWindows: ProviderQuotaWindow[] = [];
-    if (fable?.percent !== undefined) customWindows.push({ label: "Fable", percent: fable.percent, ...(fable.resetAt !== undefined ? { resetAt: fable.resetAt } : {}) });
-    if (opus?.percent !== undefined) customWindows.push({ label: "Opus", percent: opus.percent, ...(opus.resetAt !== undefined ? { resetAt: opus.resetAt } : {}) });
-    if (sonnet?.percent !== undefined) customWindows.push({ label: "Sonnet", percent: sonnet.percent, ...(sonnet.resetAt !== undefined ? { resetAt: sonnet.resetAt } : {}) });
-    const knownLabels = new Set(customWindows.map(window => window.label.toLowerCase()));
-    const limits = Array.isArray(body.limits) ? body.limits : [];
-    for (const rawLimit of limits) {
-      const limitRecord = asRecord(rawLimit);
-      // `session` and `weekly_all` mirror the canonical five-hour and weekly
-      // buckets above; only model-scoped weekly limits add a third window.
-      if (String(limitRecord?.kind ?? "").trim().toLowerCase() !== "weekly_scoped") continue;
-      const limit = parseClaudeLimit(rawLimit);
-      if (!limit || knownLabels.has(limit.label.toLowerCase())) continue;
-      knownLabels.add(limit.label.toLowerCase());
-      customWindows.push(limit);
-    }
-    const quota: ProviderQuota = {
-      // Claude's 5-hour window is a first-class rate limit, same as the Codex login 5h/weekly
-      // rows: report it in the canonical fields so the dashboard renders it with the standard
-      // "5-hour limit" label and ordering instead of as a generic extra window.
-      ...(fiveHour?.percent !== undefined ? { fiveHourPercent: fiveHour.percent } : {}),
-      ...(fiveHour?.resetAt !== undefined ? { fiveHourResetAt: fiveHour.resetAt } : {}),
-      ...(sevenDay?.percent !== undefined ? { weeklyPercent: sevenDay.percent } : {}),
-      ...(sevenDay?.resetAt !== undefined ? { weeklyResetAt: sevenDay.resetAt } : {}),
-      ...(customWindows.length > 0 ? { customWindows } : {}),
-      updatedAt: Date.now(),
-    };
-    // Empty / schema-changed payloads must not cache as "success with no bars".
-    return hasQuotaRows(quota) ? quota : null;
-  })().finally(() => {
-    if (anthropicUsageInflight.get(accessToken) === probe) anthropicUsageInflight.delete(accessToken);
+  // Joiners inherit the ordering of the physical request, even after a competing observation.
+  const dispatch = reserveAnthropicQuotaDispatch();
+  const probe = probeAnthropicUsageQuota(accessToken).then(result => ({
+    ...result, dispatch,
+    isQuotaDispatchCurrent: (id: string) =>
+      anthropicQuotaDispatchIsCurrent(accountCacheKey(instance, id), dispatch, result.quota?.monthlyPercent !== undefined),
+  })).finally(() => {
+    if (anthropicUsageInflight.get(key) === probe) anthropicUsageInflight.delete(key);
   });
-  anthropicUsageInflight.set(accessToken, probe);
+  anthropicUsageInflight.set(key, probe);
   return probe;
 }
 
-export async function fetchAnthropicQuota(provider: string): Promise<ProviderQuotaReport | null> {
+/** Pool switch plus each seat's routability, in store order; a change retires a cached pooled report. */
+function anthropicPoolState(config: OcxConfig, instance: AnthropicInstanceId): string {
+  const accounts = getAccountSet(instance)?.accounts ?? [];
+  return JSON.stringify([isAnthropicPoolEnabledFor(config, instance),
+    accounts.map(row => [row.id, row.paused === true, row.needsReauth === true, anthropicCredentialEvidenceKey(row)])]);
+}
+
+/**
+ * Pooled Anthropic report: the same display-only configured-weight estimate the Codex pool row
+ * carries, so the Providers overview shows pool-wide 5-hour/weekly bars, the next recovery and the
+ * effective account instead of the active seat alone.
+ *
+ * Only when the account pool is enabled and holds more than one account: with the pool off,
+ * requests are served by the active account, so its own reading is the provider's quota. Each
+ * account reads its last-good per-account row (the active one was just refreshed above); Anthropic
+ * reports no seat tier, so every routable account weighs 1. Paused, reauth and stale accounts are
+ * excluded and surface as incomplete coverage, exactly as for Codex.
+ */
+function anthropicPoolReport(
+  provider: string,
+  instance: AnthropicInstanceId,
+  config: OcxConfig,
+  activeAccountId: string,
+  activeQuota: ProviderQuota,
+): ProviderQuotaReport | null {
+  if (!isAnthropicPoolEnabledFor(config, instance)) return null;
+  const accounts = getAccountSet(instance)?.accounts ?? [];
+  if (accounts.length < 2) return null;
+  const capacity = aggregateCodexPoolCapacity(accounts.map(row => ({
+    isMain: false,
+    active: row.id === activeAccountId,
+    weight: 1,
+    paused: row.paused === true,
+    needsReauth: row.needsReauth === true,
+    quota: (row.id === activeAccountId ? activeQuota : getCachedProviderAccountQuota(instance, row.id)) as CodexCapacityQuota | null,
+  })));
+  if (!capacity.aggregation || !capacity.quota) return null;
+  return report(
+    provider,
+    "anthropic:oauth-usage",
+    capacity.quota as ProviderQuota,
+    publicCapacityAggregation(capacity.aggregation, "aggregate"),
+  );
+}
+
+/** `config` is the caller's live object; currency re-reads it instead of reloading the file. */
+export async function fetchAnthropicQuota(provider: string, config: OcxConfig = loadConfig()): Promise<ProviderQuotaReport | null> {
+  const instance = configuredAnthropicInstance(config, provider);
+  const target = config.providers[provider];
+  if (!instance || target?.disabled || target && target.authMode !== "oauth") return null;
+  const targetIdentity = JSON.stringify(target);
+  const targetCurrent = () => configuredAnthropicInstance(config, provider) === instance
+    && JSON.stringify(config.providers[provider]) === targetIdentity;
+  const recovery = anthropicCooldownRecoveryFor(instance);
   // Capture the account we intend to probe before awaiting — a mid-flight active
   // switch must not seed the wrong account's cache with this response.
-  const probedAccountId = getAccountSet("anthropic")?.activeAccountId;
-  const probedAccountKey = probedAccountId ? accountCacheKey("anthropic", probedAccountId) : null;
+  const selection = captureOAuthAccountSelection(instance);
+  const probedAccountId = selection?.accountId;
+  const initialRow = getAccountSet(instance)?.accounts.find(row => row.id === probedAccountId);
+  const epoch = captureProviderAccountQuotaEpoch(instance);
+  const incarnation = probedAccountId ? recovery.reserveAnthropicAccountIncarnation(probedAccountId) : undefined;
+  const probedAccountKey = probedAccountId ? accountCacheKey(instance, probedAccountId) : null;
   const writerGeneration = captureConfigGeneration();
   let accessToken: string;
   try {
-    accessToken = await getValidAccessToken("anthropic");
+    accessToken = await getValidAccessToken(instance);
   } catch {
     return null;
   }
-  const quota = await fetchAnthropicUsageQuota(accessToken);
-  if (!quota) return null;
+  if (!probedAccountId || !probedAccountKey) return null;
+  const currentRow = getAccountSet(instance)?.accounts.find(row => row.id === probedAccountId);
+  if (!initialRow || !currentRow || initialRow.loginId !== currentRow.loginId || initialRow.addedAt !== currentRow.addedAt
+    || epoch !== captureProviderAccountQuotaEpoch(instance) || recovery.anthropicAccountIncarnation(probedAccountId) !== incarnation) return null;
+  let result: AnthropicQuotaRecoveryResult | null;
+  try {
+    result = await recovery.probeAnthropicQuotaWithRecovery(probedAccountId, accessToken,
+      fresh => {
+        if (!targetCurrent()) throw new AnthropicQuotaProbeOwnershipError("quota target changed");
+        recovery.assertAnthropicQuotaSendAllowed(probedAccountId, accessToken);
+        return fetchAnthropicUsageProbeForInstance(instance, accessToken, fresh);
+      },
+      () => targetCurrent() && mayCommitAccountQuotaKey(probedAccountKey, writerGeneration));
+  } catch (error) {
+    if (error instanceof AnthropicQuotaProbeOwnershipError) return null;
+    throw error;
+  }
+  if (!result?.isCurrent()) return null;
+  const { quota, isCurrent: anthropicCurrent } = result;
   // Share the active-account probe with the per-account cache so Providers-page
   // loads do not double-hit Anthropic's rate-limited usage endpoint.
-  if (probedAccountId && probedAccountKey) {
-    const stillOwnsToken = getAccountCredential("anthropic", probedAccountId)?.access === accessToken;
-    if (stillOwnsToken && mayCommitAccountQuotaKey(probedAccountKey, writerGeneration)) {
-      accountQuotaCache.set(probedAccountKey, { ts: Date.now(), quota });
-    }
+  const stillOwnsToken = getAccountCredential(instance, probedAccountId)?.access === accessToken;
+  if (stillOwnsToken && anthropicCurrent() && mayCommitAccountQuotaKey(probedAccountKey, writerGeneration)) {
+    // The snapshot writer serializes the whole cache, including other accounts on a cold start.
+    hydrateAccountQuotaCache();
+    const ts = Date.now();
+    const evidence = anthropicAccountProbeEvidence(instance, probedAccountId, ts, result);
+    commitAnthropicAccountQuota(probedAccountKey, {
+      ts, ...evidence, isCurrent: anthropicCurrent, ...result.failureFields,
+    }, quota?.monthlyPercent === undefined, result.dispatch);
+    result.publishDecisionQuota();
+    persistAccountQuotaCache();
   }
-  return report(provider, "anthropic:oauth-usage", quota);
+  if (!quota) return null;
+  const pooledReport = anthropicPoolReport(provider, instance, config, probedAccountId, quota);
+  const quotaReport = pooledReport ?? report(provider, "anthropic:oauth-usage", quota);
+  // The estimate carries no reset times, so reset detection keeps observing the active seat's reading.
+  if (pooledReport) observedQuotaFor.set(pooledReport, quota);
+  // Current only while the pool switch and membership are unchanged: pausing, resuming or reauthorizing
+  // an inactive seat changes the aggregate, and turning the pool on or adding a seat changes the report.
+  const poolState = anthropicPoolState(config, instance);
+  if (quotaReport) {
+    accountReportCurrent.set(quotaReport, () => anthropicCurrent() && anthropicPoolState(config, instance) === poolState
+      && getAccountSet(instance)?.activeAccountId === probedAccountId);
+  }
+  return quotaReport;
 }
 
 /**
@@ -352,8 +429,10 @@ export async function fetchAnthropicQuota(provider: string): Promise<ProviderQuo
  * concurrent account switch cannot file this answer under the wrong account.
  */
 export async function fetchKiroQuota(provider: string): Promise<ProviderQuotaReport | null> {
+  hydrateKiroAccountState();
   const probedAccountId = getAccountSet("kiro")?.activeAccountId;
   if (!probedAccountId) return null;
+  const identity = kiroProbeIdentity(probedAccountId);
   const probedAccountKey = accountCacheKey("kiro", probedAccountId);
   const writerGeneration = captureConfigGeneration();
   let snapshot: KiroUsageSnapshot | null;
@@ -363,9 +442,11 @@ export async function fetchKiroQuota(provider: string): Promise<ProviderQuotaRep
     return null;
   }
   if (!snapshot) return null;
+  if (!kiroProbeCurrent(probedAccountId, identity)) return null;
   if (mayCommitAccountQuotaKey(probedAccountKey, writerGeneration)) {
-    accountQuotaCache.set(probedAccountKey, { ts: Date.now(), quota: snapshot.quota });
-    commitKiroAccountUsageState(probedAccountKey, snapshot);
+    accountQuotaCache.set(probedAccountKey, { ts: Date.now(), quota: snapshot.quota, identity });
+    commitKiroAccountUsageState(probedAccountKey, snapshot, identity);
+    persistKiroAccountState();
   }
   return report(provider, "kiro:usage-limits", snapshot.quota);
 }
@@ -383,6 +464,8 @@ export async function fetchKiroQuota(provider: string): Promise<ProviderQuotaRep
 export async function fetchMuseKeyQuota(provider: string): Promise<ProviderQuotaReport | null> {
   const probedAccountId = getAccountSet(provider)?.activeAccountId;
   if (!probedAccountId) return null;
+  // A paused account is excluded from every automatic upstream use; a key mint is one.
+  if (getAccountSet(provider)?.accounts.find(account => account.id === probedAccountId)?.paused === true) return null;
   const oauthAccessToken = getAccountCredential(provider, probedAccountId)?.muse?.oauthAccessToken;
   // An imported or pasted credential has no account token and never will: it is
   // capability, not provider id, that decides whether a probe is possible.
@@ -423,6 +506,63 @@ export async function fetchPassiveProviderQuota(provider: string): Promise<Provi
   return built ? { ...built, observed: true } : null;
 }
 
+/**
+ * Provider-level row for the Claude Code CLI subscription: the signed-in account's last usage the
+ * admission recorded, in the same shape `fetchPassiveProviderQuota` returns.
+ *
+ * Cache-only. OpenCodex stores no Claude credential and this path must never spawn the CLI or
+ * probe an endpoint on a dashboard load; the admission already reads Anthropic's usage endpoint
+ * before a launch. A forced quota refresh re-reads the local sign-in and this snapshot, not the
+ * upstream. `updatedAt` stays the observation time, which is the age the quota card renders.
+ *
+ * The row belongs to one account. Signed out, an unreadable sign-in, or a sign-in with no recorded
+ * snapshot is authoritative empty, which clears another account's cached row. A cached row stops
+ * being current as soon as any later sign-in read (a turn's admission included) names another account.
+ */
+export async function fetchClaudeCliObservedQuota(provider: string, forceRefresh: boolean): Promise<ProviderQuotaProbeResult> {
+  // Lazy: the adapter's sign-in reader (Keychain, child process) stays off the core request path.
+  const { currentClaudeIdentityKey } = await import("../../adapters/claude-cli/usage-admission");
+  await currentClaudeIdentityKey(forceRefresh);
+  return heldClaudeCliObservedQuota(provider);
+}
+
+/** Resolve against the latest recorded identity without accessing credentials or probing. */
+export function heldClaudeCliObservedQuota(provider: string): ProviderQuotaProbeResult {
+  const identity = claudeSignedInIdentity();
+  if (!identity) return AUTHORITATIVE_EMPTY_QUOTA;
+  const observation = peekClaudeUsageObservation({ identity });
+  if (!observation?.quota) return AUTHORITATIVE_EMPTY_QUOTA;
+  const built = report(provider, `${provider}:subscription-observation`, observation.quota);
+  if (!built) return AUTHORITATIVE_EMPTY_QUOTA;
+  // Tagged here rather than inside report(), which every probed path shares.
+  const row = { ...built, observed: true };
+  accountReportCurrent.set(row, () => claudeSignedInIdentity() === identity);
+  return row;
+}
+
+/** Refresh only Claude CLI rows in a held response; other providers keep their cached readings. */
+export function refreshHeldClaudeCliReports(config: OcxConfig, reports: ProviderQuotaReport[]): ProviderQuotaReport[] {
+  const claude = Object.entries(config.providers).filter(([, provider]) => provider.adapter === "claude-cli" && provider.disabled !== true);
+  if (!claude.length) return reports;
+  const names = new Set(claude.map(([name]) => name));
+  const current = claude.map(([name]) => heldClaudeCliObservedQuota(name))
+    .filter((item): item is ProviderQuotaReport => item !== null && item !== TERMINAL_QUOTA_FAILURE && item !== AUTHORITATIVE_EMPTY_QUOTA);
+  return [...reports.filter(item => !names.has(item.provider)), ...current];
+}
+
+/**
+ * Before the provider-report cache fast path: re-read the Claude Code sign-in (the admission's
+ * one-minute identity cache bounds this to one Keychain read a minute), so a cached Claude CLI
+ * row stops being current within a minute of a sign-out or account switch. Returns undefined when
+ * no Claude CLI provider is enabled: awaiting even a resolved promise would add a tick to every
+ * other read and reorder its in-flight join.
+ */
+export function refreshClaudeCliSignIn(config: OcxConfig): Promise<unknown> | undefined {
+  if (!Object.values(config.providers).some(provider => provider.adapter === "claude-cli" && provider.disabled !== true)) return undefined;
+  // Lazy: the adapter's sign-in reader (Keychain, child process) stays off the core request path.
+  return import("../../adapters/claude-cli/usage-admission").then(admission => admission.currentClaudeIdentityKey());
+}
+
 // ---------------------------------------------------------------------------
 // Per-account quota (multiauth)
 // ---------------------------------------------------------------------------
@@ -434,7 +574,6 @@ export async function fetchCursorQuota(provider: string, accessToken: string): P
   const authHeaders = {
     Accept: "application/json",
     Authorization: `Bearer ${accessToken}`,
-    "User-Agent": "opencodex-quota",
   } as const;
 
   // Prefer dashboard period usage (Pro/Team/Ultra spend allowance in USD cents).
