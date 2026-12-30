@@ -24,6 +24,8 @@ import {
   serviceStateFilesFor,
 } from "./install-state-contract.mjs";
 import type { ServiceStateRecordEvidence } from "./state-record.mjs";
+import { resolveServiceListenPort } from "./definition";
+import { selectorNodePath, selectorPackageRoot } from "./selector-runtime";
 import { assertServiceStateLocksOwned, withServiceStateLocks, type ServiceStateLockHooks } from "./state-lock";
 import { withOwnershipMutationLease, type OwnershipMutationLeaseOptions } from "./ownership-mutation-lease.mjs";
 import {
@@ -50,17 +52,27 @@ export const serviceSourceDir = dirname(import.meta.dir);
 
 export type ServiceBackend = "scheduler" | "native";
 
-export function cliEntry(runtime: DurableBunRuntime = durableBunRuntime()): { bun: string; bunRuntimeSource: BunRuntimeSource; cli: string | null } {
+export function cliEntry(runtime: DurableBunRuntime = durableBunRuntime()): {
+  bun: string;
+  bunRuntimeSource: BunRuntimeSource;
+  cli: string | null;
+  /** The package runtime a Desktop-runtime scheduler wrapper falls back to (#8938). */
+  fallback?: { bun: string; cli: string };
+} {
   // Bake the bundled Bun (manager-owned global package directory, survives `ocx update`) rather than
   // a transient system Bun, so launchd/systemd/schtasks keep resolving even if a
   // standalone Bun is later removed. The CLI entry lives at src/cli/index.ts.
   //
   // Path and provenance come from ONE resolution so the marker can never describe a
   // different binary than the one actually baked.
+  const recorded = runtime.desktop && runtime.fallback?.source !== "standalone" ? runtime.fallback : undefined;
+  const fallbackCli = recorded ? recorded.cli ?? (isStandaloneBinary() ? undefined : join(serviceSourceDir, "cli", "index.ts")) : undefined;
+  const fallback = recorded && fallbackCli ? { bun: recorded.path, cli: fallbackCli } : undefined;
   return {
     bun: runtime.path,
     bunRuntimeSource: runtime.source,
     cli: runtime.source === "standalone" || isStandaloneBinary() ? null : join(serviceSourceDir, "cli", "index.ts"),
+    ...(fallback ? { fallback } : {}),
   };
 }
 
@@ -292,6 +304,10 @@ export interface ServiceInstallState {
    * checking the old pair would report a stale service that is in fact healthy.
    */
   launcherPath?: string;
+  /** The Node that the service definition names for the startup selector, see selector-runtime.ts. */
+  selectorNodePath?: string;
+  /** The port in the service definition. The selector checks it before a rollback, because the configured one can differ. */
+  listenPort?: number;
   /** v2: which Windows backend was chosen at install; absent (v1/legacy) means scheduler. */
   backend?: ServiceBackend;
   winswVersion?: string;
@@ -384,6 +400,7 @@ export function parseServiceInstallState(value: unknown): ServiceInstallState | 
 function installProvenanceRecord(backend: ServiceBackend, launcherPath: string | null | undefined, runtime: DurableBunRuntime): ServiceInstallState {
   const { bun, cli } = cliEntry(runtime);
   const codexHome = currentCodexHome();
+  const selectorNode = selectorPackageRoot(cli) ? selectorNodePath(readServiceInstallState()?.selectorNodePath) : undefined;
   return {
     version: 2,
     codexHome,
@@ -393,6 +410,8 @@ function installProvenanceRecord(backend: ServiceBackend, launcherPath: string |
     cliPath: cli,
     ownershipProtocolVersion: SERVICE_OWNERSHIP_PROTOCOL_VERSION,
     ...(launcherPath ? { launcherPath } : {}),
+    ...(selectorNode ? { selectorNodePath: selectorNode } : {}),
+    listenPort: resolveServiceListenPort(),
     backend,
     ...(backend === "native" ? { winswVersion: WINSW_VERSION, winswSha256: WINSW_SHA256 } : {}),
   };

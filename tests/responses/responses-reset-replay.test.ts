@@ -16,6 +16,8 @@ import {
   steeringOutputType,
 } from "../../src/responses/client-tool-items";
 
+import { refetchAfterProtocolSafeReset, REPLAY_REFUSAL_MESSAGE } from "../../src/lib/upstream-retry";
+
 const prelude = 'event: response.created\ndata: {"type":"response.created","response":{"id":"first","output":[]}}\n\n';
 const completed = 'event: response.completed\ndata: {"type":"response.completed","response":{"id":"second","output":[]}}\n\n';
 const responseLog = { model: "test", provider: "test" };
@@ -33,7 +35,6 @@ describe("early reset selection", () => {
     jest.useRealTimers();
   });
 
-  /** A prelude, then a connection reset once `gate` opens. */
   function gatedOriginal(gate: Promise<void>, state: { waiting?: () => void; cancels: number; hangCancel?: boolean }) {
     let sent = false;
     return new Response(new ReadableStream<Uint8Array>({
@@ -46,7 +47,6 @@ describe("early reset selection", () => {
       cancel() { state.cancels++; return state.hangCancel ? new Promise<void>(() => {}) : undefined; },
     }, { highWaterMark: 0 }), { headers: originalHeaders });
   }
-  /** A prelude, then a clean close once `gate` opens: the prelude-only EOF this PR recovers. */
   function cleanEofOriginal(gate: Promise<void>, state: { waiting?: () => void }) {
     let sent = false;
     return new Response(new ReadableStream<Uint8Array>({
@@ -128,6 +128,51 @@ describe("early reset selection", () => {
     expect(replacement.cancelled).toBe(false);
     expect(rest.text).toBe(completed);
     expect(rest.error).toBeUndefined();
+  });
+
+  test.each([
+    { committed: false, directive: false }, { committed: true, directive: false },
+    { committed: false, directive: true }, { committed: true, directive: true },
+  ])("hardening: an authorized replacement refusal wins (committed $committed, directive $directive)", async ({ committed, directive }) => {
+    useFakeTimers();
+    const gate = Promise.withResolvers<void>();
+    const waiting = Promise.withResolvers<void>();
+    const code = "upstream_response_refused";
+    let replacementSends = 0;
+    const selected = selectProtocolSafeResetResponse(
+      cleanEofOriginal(gate.promise, { waiting: waiting.resolve }), responseLog,
+      (error, _stage, signal, accepts) => refetchAfterProtocolSafeReset(async () => {
+        replacementSends++;
+        return Response.json({ error: { ...(directive ? {} : { code }), message: "provider-private-detail" } }, {
+          status: 503, headers: directive ? { "x-should-retry": "false" } : undefined,
+        });
+      }, error, {
+        abortSignal: signal, authorize: () => true, acceptTerminalRefusal: true,
+        acceptResponse: candidate => candidate.headers.get("content-type") === "text/event-stream" && accepts(candidate),
+      }),
+      { keepalive: "none", heartbeatIntervalMs: 15_000 },
+    );
+    await waiting.promise;
+    if (committed) jest.advanceTimersByTime(15_000);
+    gate.resolve();
+    const published = await selected;
+    const body = await published.text();
+    expect(replacementSends).toBe(1);
+    if (committed) {
+      expect(published.status).toBe(200);
+      const frames = body.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
+      expect(frames).toMatchObject([{ type: "response.failed", response: {
+        status: "failed", retryable: false, output: [],
+        error: directive
+          ? { code: "upstream_reset_replay_refused", message: REPLAY_REFUSAL_MESSAGE }
+          : { code, message: REPLAY_REFUSAL_MESSAGE },
+      } }]);
+      expect(body).not.toContain("provider-private-detail");
+    } else {
+      expect(published.status).toBe(503);
+      expect(published.headers.get("x-should-retry")).toBe(directive ? "false" : null);
+      expect(JSON.parse(body).error.code).toBe(directive ? undefined : code);
+    }
   });
 
   test("a matching replacement still continues behind a committed head", async () => {
@@ -244,7 +289,6 @@ describe("early reset selection", () => {
     jest.advanceTimersByTime(1);
     const published = await selected;
     order.push("returned");
-    // The owner is bound before the caller can publish the head.
     expect(order).toEqual(["commit:original", "returned"]);
     expect([...published.headers]).toEqual([...new Headers(originalHeaders)]);
     const reader = published.body!.getReader();
@@ -276,7 +320,6 @@ describe("early reset selection", () => {
       async () => { started.resolve(); return pending.promise; },
       { heartbeatIntervalMs: 15_000, inspectionWindowMs: 250, onCommit: (_r, owner) => commits.push(owner) });
     await started.promise;
-    // The original is already dead; only the replacement's own head is outstanding.
     jest.advanceTimersByTime(14_999);
     await flush();
     expect(commits).toEqual([]);
@@ -307,8 +350,6 @@ describe("early reset selection", () => {
 });
 
 describe("deferred response metadata", () => {
-  // A `Response` built from a string closes cleanly, so every case in this block is the
-  // prelude-only EOF path: the strict identity subset applies behind a committed head.
   const baseHeaders = { "content-type": "text/event-stream", "x-request-id": "id-one", "x-codex-turn-state": "turn-one", "x-ratelimit-remaining-requests": "7", "openai-model": "model-one" };
   test.each([
     ["status", { status: 201, headers: baseHeaders }],
@@ -343,7 +384,6 @@ describe("deferred response metadata", () => {
     const result = deferProtocolSafeResetRecovery(original, responseLog,
       async () => new Response(completed, replacementInit), { keepalive: "none" });
     expect(await result.text()).toBe(completed);
-    // The head the client already holds never changes, even when the body behind it does.
     expect([...result.headers]).toEqual([...original.headers]);
   });
 
@@ -708,7 +748,6 @@ describe("ambiguousResendAllowanceFor", () => {
     expect(grant.selfContained).toBe(true);
     expect(grant.claim()).toBe(true);
     expect(grant.claim()).toBe(false);
-    // Both questions were asked at the same ceiling, against the one request-wide counter.
     expect(limits).toEqual([1, 1]);
   });
 

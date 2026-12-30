@@ -77,7 +77,6 @@ export interface ExportSpecFacts {
 export interface IntegrationSpecFacts {
   currentStore?: unknown;
   sourcePreservingYaml?: unknown;
-  writerLock?: unknown;
 }
 
 /** Everything the generator reads, injectable so tests can mutate one input at a time. */
@@ -198,7 +197,15 @@ function exportProtocols(id: string, meta: ExportClientMetadata, inputs: MatrixI
       continue;
     }
     for (const value of values) {
-      const text = String(value);
+      let text = String(value);
+      if (field.jsonKey) {
+        try {
+          text = String(JSON.parse(text)?.[field.jsonKey]);
+        } catch {
+          problems.push(`${id}: ${field.path} is not valid JSON`);
+          continue;
+        }
+      }
       const key = field.match === "suffix"
         ? Object.keys(field.values).find(suffix => text.endsWith(suffix))
         : Object.prototype.hasOwnProperty.call(field.values, text) ? text : undefined;
@@ -348,7 +355,7 @@ export function collectRows(inputs: MatrixInputs = defaultInputs()): MatrixRow[]
     const notes: NoteKey[] = [spec.loopbackOnly ? "loopbackOnly" : "remoteWithKey"];
     if (integration?.currentStore) notes.push("currentStore");
     if (integration?.sourcePreservingYaml) notes.push("sourcePreservingYaml");
-    if (integration?.writerLock) notes.push("writerLock");
+    if (integration) notes.push("writerLock");
     if (spec.validateApply) notes.push("validateApply");
     if (meta.clientSelected) notes.push("clientSelected");
     rows.push({ id, label: meta.label, native: false, configExport: spec.format.toUpperCase(), managed: integration !== undefined, protocols, curated: meta.clientSelected !== undefined, test: meta.test, notes, guide: meta.guide });

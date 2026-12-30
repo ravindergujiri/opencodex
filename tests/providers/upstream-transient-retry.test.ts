@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   fetchWithTransientRetry,
+  hasClientReplayVeto,
   isNonReplayableResponse,
   isNonReplayableUpstreamCode,
   isTransientUpstreamStatus,
@@ -13,13 +14,27 @@ import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 
 function bodyResponse(status: number, headers?: Record<string, string>): Response {
-  // ReadableStream body so cancel() is observable.
+  // Ordinary failures must finish so the bounded refusal probe can authorize a retry.
+  const res = new Response(status === 204 ? null : "upstream fixture", { status, headers });
   let cancelled = false;
-  const stream = new ReadableStream({
-    cancel() { cancelled = true; },
+  const observeCancellation = () => {
+    const body = res.body;
+    if (!body) return;
+    const cancel = body.cancel.bind(body);
+    body.cancel = reason => { cancelled = true; return cancel(reason); };
+  };
+  observeCancellation();
+  const clone = res.clone.bind(res);
+  return Object.assign(res, {
+    clone() {
+      const copy = clone();
+      // Real clone() can replace the original body with a tee branch. Observe that
+      // branch, not the probe reader's cancellation or a stream that is already closed.
+      observeCancellation();
+      return copy;
+    },
+    __wasCancelled: () => cancelled,
   });
-  const res = new Response(status === 204 ? null : stream, { status, headers });
-  return Object.assign(res, { __wasCancelled: () => cancelled });
 }
 
 describe("isTransientUpstreamStatus", () => {
@@ -45,10 +60,6 @@ describe("transientRetryPolicyFor", () => {
   });
 
   test("key-auth adapters and canonical ChatGPT forward qualify", () => {
-    // The Responses passthrough lane reads this policy now, so a key-auth provider on that
-    // adapter can tune its own ladder. Before #4893 it was rejected here AND ignored there,
-    // so the option was inert in both directions while the same provider on `openai-chat`
-    // honoured it.
     expect(transientRetryPolicyFor({
       ...base,
       adapter: "openai-responses",
@@ -75,7 +86,6 @@ describe("transientRetryPolicyFor", () => {
         } as unknown as OcxProviderConfig)).toBeNull();
       }
     }
-    // An omitted authMode is the documented key-auth default for custom providers.
     expect(transientRetryPolicyFor({ adapter: "openai-chat", transientRetryOn5xx: {} } as unknown as OcxProviderConfig))
       .toEqual({ enabled: true, attempts: 3, holdMaxMs: 10_000 });
   });
@@ -119,29 +129,52 @@ describe("fetchWithTransientRetry", () => {
     expect(res.status).toBe(504);
   });
 
+  test("an inconclusive never-closing body forbids resend and requires the client veto", async () => {
+    let sends = 0;
+    const reported: number[] = [];
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const response = new Response(new ReadableStream<Uint8Array>({
+      start(value) { controller = value; },
+    }), { status: 503 });
+    try {
+      const result = await fetchWithTransientRetry(async () => {
+        sends += 1;
+        return response;
+      }, { attempts: 3, slowAttemptMs: 60_000, onSendsConsumed: count => reported.push(count) });
+      expect(sends).toBe(1);
+      expect(reported).toEqual([1]);
+      expect(result).toBe(response);
+      expect(result.status).toBe(503);
+      expect(isNonReplayableResponse(result)).toBe(true);
+      expect(hasClientReplayVeto(result)).toBe(true);
+      expect(result.bodyUsed).toBe(false);
+      expect(result.body?.locked).toBe(false);
+    } finally {
+      controller.close();
+      await response.body?.cancel();
+    }
+  });
+
   test("the structured codes name the post-send verdicts and the proxy's own refusal", () => {
     expect(isNonReplayableUpstreamCode("upstream_no_response")).toBe(true);
     expect(isNonReplayableUpstreamCode("upstream_closed_before_response")).toBe(true);
     expect(isNonReplayableUpstreamCode("upstream_reset_replay_refused")).toBe(true);
+    expect(isNonReplayableUpstreamCode("upstream_response_refused")).toBe(true);
     expect(isNonReplayableUpstreamCode("upstream_error")).toBe(false);
     expect(isNonReplayableUpstreamCode(undefined)).toBe(false);
   });
 
   test("attempts is one total-send budget, not a per-layer multiplier", async () => {
-    // The two layers used to multiply: attempts:3 meant 3 transient rounds each independently
-    // retrying 3 connection resets, so a single call could emit up to 9 upstream sends. All
-    // 503s here, so a per-layer count would keep going well past the budget.
     let sends = 0;
     const res = await fetchWithTransientRetry(async () => {
       sends += 1;
       return bodyResponse(503);
     }, { attempts: 3, slowAttemptMs: 60_000 });
 
-    // Exactly the budget: 3 real upstream requests, never 9.
     expect(sends).toBe(3);
     expect(res.status).toBe(503);
-    // Exhaustion returns the last response with its body intact.
     expect((res as Response & { __wasCancelled: () => boolean }).__wasCancelled()).toBe(false);
+    expect(await res.text()).toBe("upstream fixture");
   });
 
   test("onSendsConsumed reports the real count so callers can share one budget", async () => {
@@ -168,7 +201,6 @@ describe("fetchWithTransientRetry", () => {
       return bodyResponse(503);
     }, { attempts: remaining, slowAttemptMs: 60_000, onSendsConsumed: n => reported.push(n) });
 
-    // One send, not a fresh three: the request-scoped total stays at the configured 3.
     expect(legTwoSends).toBe(1);
     expect(reported).toEqual([2, 1]);
     expect(reported.reduce((a, b) => a + b, 0)).toBe(3);
@@ -227,6 +259,7 @@ describe("fetchWithTransientRetry", () => {
     expect(calls).toBe(2);
     expect(res.status).toBe(200);
     expect(first.__wasCancelled()).toBe(true);
+    expect(first.bodyUsed).toBe(true);
   });
 
   test("a slow attempt is returned, unless it is an authoritative pre-output refusal", async () => {
@@ -248,12 +281,28 @@ describe("fetchWithTransientRetry", () => {
     expect(calls).toBe(2);
   });
 
+  test("an authoritative pre-output marker still respects a terminal replay refusal in the body", async () => {
+    const payload = { error: { code: "upstream_response_refused" } };
+    const response = Response.json(payload, { status: 503 });
+    markAuthoritativePreOutputRefusal(response);
+    let calls = 0;
+    const result = await fetchWithTransientRetry(async () => {
+      calls++;
+      await Bun.sleep(20);
+      return response;
+    }, { attempts: 2, slowAttemptMs: 5 });
+    expect(calls).toBe(1);
+    expect(result).toBe(response);
+    expect(await result.json()).toEqual(payload);
+  });
+
   test("exhausts attempts on persistent 502 and returns the final 502 with body intact", async () => {
     let calls = 0;
     const res = await fetchWithTransientRetry(async () => { calls++; return bodyResponse(502); }, { slowAttemptMs: 60_000 });
     expect(calls).toBe(3);
     expect(res.status).toBe(502);
     expect(res.body).not.toBeNull();
+    expect(await res.text()).toBe("upstream fixture");
   });
 
   test("does not retry non-transient statuses", async () => {
@@ -299,13 +348,6 @@ describe("fetchWithTransientRetry", () => {
   });
 });
 
-/**
- * The native Chat surface answers from its own classifier rather than the bridge formatter, so
- * the refusal reaches the client only if that classifier preserves it. It did not: 429 maps to
- * `rate_limit_error`, which already carries a code, and the only branch that copied an upstream
- * code required the classified one to be empty. The client was therefore told the provider
- * throttled the turn and handed a two-second Retry-After for a rate limit that never happened.
- */
 describe("native Chat completions and the replay refusal", () => {
   const originalFetch = globalThis.fetch;
   afterEach(() => { globalThis.fetch = originalFetch; });
@@ -323,6 +365,7 @@ describe("native Chat completions and the replay refusal", () => {
         "replay-refusal-fixture": {
           adapter: "openai-chat",
           baseUrl: "https://replay-refusal.example.test/v1",
+          proxy: "direct",
           authMode: "key",
           apiKey: "sk-replay-refusal",
         },

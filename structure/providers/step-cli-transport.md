@@ -37,7 +37,13 @@ Restored Responses history supplies neither replacement text nor an answer to a 
 The parser marks where current input starts in parsed history. Removing hosted-search pairs adjusts that position;
 retaining the pairs keeps their generated results out of held-call matching. A new result can resume the call without user text.
 After acquiring the conversation lock, a cancelled turn leaves held state untouched. Cancellation
-also stops new query starts, busy retries and input that has yet to be sent.
+also stops new query starts, busy retries and input that has yet to be sent. Per-conversation
+serialization (`withConversationLock` in `src/adapters/step-cli/conversation.ts`) keeps one shared
+lock record per active handle, tracking the live running-plus-queued turn count against
+`MAX_QUEUED_TURNS + 1` and refusing arrivals past the cap with `ConversationQueueFullError` without
+disturbing active or queued turns. Each turn decrements the shared counter on completion or failure
+and deletes the map entry once the count reaches zero, so rolling overlapping turns reclaim queue
+capacity immediately.
 
 Child response errors are classified at the transport boundary. The adapter emits locally defined
 error codes and messages for login failures, subscription limits, busy queries, timeouts and
@@ -178,12 +184,14 @@ from the roster: they hold no chat tools and answer `model_invalid` on a text tu
 system prompt cannot be replaced through this protocol, so the client's instructions are prepended to
 the turn and the registry note says so.
 
-Tests: `tests/adapters/step-cli-frames.test.ts`, `tests/adapters/step-cli-session.test.ts`,
-`tests/adapters/step-cli-tool-bridge.test.ts` and `tests/providers/step-cli-provider.test.ts`. The
+Tests: tests/adapters/step-cli-frames.test.ts, tests/adapters/step-cli-session.test.ts,
+tests/adapters/step-cli-tool-bridge.test.ts and tests/providers/step-cli-provider.test.ts. The
 session tests drive a scripted peer, so permission hand-off, tool capture, the held reverse request
 and the single release of a tool result are all asserted without a real CLI or a real model call.
-Caller/query/catalog isolation is covered by `tests/adapters/step-cli-ownership.test.ts` and
-`tests/adapters/step-cli-query-race.test.ts`; shutdown races and a real dispatcher/descendant fixture
-are covered by `tests/adapters/step-cli-process-lifecycle.test.ts`. Cleanup failure, bounded recovery,
+Caller/query/catalog isolation is covered by tests/adapters/step-cli-ownership.test.ts and
+tests/adapters/step-cli-query-race.test.ts; shutdown races and a real dispatcher/descendant fixture
+are covered by tests/adapters/step-cli-process-lifecycle.test.ts. Cleanup failure, bounded recovery,
 handle quarantine, already-started shutdown drains, the async receipt deadline and the concurrency cap are covered by
-`tests/adapters/step-cli-cleanup-ownership.test.ts`.
+tests/adapters/step-cli-cleanup-ownership.test.ts. Turn orchestration, held-result ordering and
+conversation-lock queue capacity (including rolling overlapping and failed-turn release) are covered
+by tests/adapters/step-cli-run-turn.test.ts.

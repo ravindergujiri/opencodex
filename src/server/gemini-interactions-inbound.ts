@@ -1,11 +1,4 @@
-/**
- * Gemini Interactions API inbound: POST /v1beta/interactions and /v1/interactions.
- *
- * Same shape as the generateContent inbound (./gemini-inbound): the create body is translated into
- * an internal Chat Completions request handled by the ordinary Chat path, this handler owns the
- * final request-log row, and errors use the Google {error:{code,message,status}} body with a fixed
- * message chosen by status. Streams use the Interactions SSE vocabulary.
- */
+import { rethrowRequestContainerCapacity } from "./request-container-budget";
 import {
   InteractionsCodecError,
   chatCompletionAnswer,
@@ -48,18 +41,17 @@ function cancelledNonStream(finalLog: NativeFinalLog): Response {
 }
 
 /** Header telling a client whether a requested store was kept; a later chain on an unkept turn is 404. */
-export const INTERACTION_STORED_HEADER = "x-opencodex-interaction-stored";
+const INTERACTION_STORED_HEADER = "x-opencodex-interaction-stored";
 
 /**
  * Who owns a stored interaction: the salted principal of the data-plane key the caller presented
  * (also on a loopback bind, where admission itself reads no key), or one shared "loopback" owner for
  * a keyless loopback caller. Rotating a key mints a new principal, so its chains then answer 404.
  */
-export function interactionOwner(req: Request, config: OcxConfig, admission: DataPlaneAdmission | undefined): string | undefined {
+function interactionOwner(req: Request, config: OcxConfig, admission: DataPlaneAdmission | undefined): string | undefined {
   return resolveContextPrincipal(req, config, admission) ?? (admission?.kind === "loopback" ? KEYLESS_INTERACTION_OWNER : undefined);
 }
 
-/** POST /v1beta/interactions. `req` is the admitted, session-promoted request. */
 export async function handleGeminiInteraction(
   req: Request,
   config: OcxConfig,
@@ -75,6 +67,7 @@ export async function handleGeminiInteraction(
     plan = interactionsToChat(originalBody);
   } catch (error) {
     if (req.signal.aborted) return failBeforeInner(ids, logCtx, 499, "request cancelled");
+    rethrowRequestContainerCapacity(error);
     if (error instanceof DecompressedBodyTooLargeError) return failBeforeInner(ids, logCtx, 413, "request body too large");
     if (isTranslatorBudgetExceededError(error)) return failBeforeInner(ids, logCtx, 502, "request translation buffer exceeded the safe limit");
     return failBeforeInner(ids, logCtx, 400, error instanceof InteractionsCodecError ? error.message : "invalid JSON body");

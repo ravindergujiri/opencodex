@@ -1,11 +1,10 @@
 export declare const CHILD_RELEASE_DIGESTS_PATH: string;
-export declare const CHILD_RELEASE_REPOSITORY: string;
 export declare const CHILD_CACHE_ARTIFACT_FILES: readonly string[];
 export declare function childReleaseAssetUrl(version: string, file: string): string;
 /** "ocx-child-builds": the fill's own directory under OPENCODEX_HOME. */
 export declare const CHILD_FILL_DIR: string;
 export declare function childBinaryCacheDir(opencodexHome: string, version: string): string;
-export declare function compareReleaseVersions(left: string, right: string): -1 | 0 | 1 | null;
+export declare function compareReleaseVersions(left: string, right: string, maxLength?: number): -1 | 0 | 1 | null;
 
 /**
  * Why the startup step's ownership claim stopped a fill before any write: an ocx-child-builds directory
@@ -59,3 +58,9 @@ export interface FillLockHolder {
 export declare function parseFillLock(text: string, mtimeMs: number): FillLockHolder | null;
 export declare function fillLockHolderKeeps(holder: FillLockHolder, nowMs: number, holderIo?: import("../lib/process-holder.mjs").ProcessHolderIo): boolean;
 export declare function fillLockRecord(token: string, holderIo?: import("../lib/process-holder.mjs").ProcessHolderIo): string;
+
+export type ChildBuildFetchOutcome =
+  | { readonly kind: "skipped"; readonly reason: "unsupported_platform" | "invalid_target" | "invalid_version" | "no_digests" | "invalid_digests" | "not_listed" | "busy" | ChildCacheClaimRefusal }
+  | { readonly kind: "filled"; readonly cached: readonly string[]; readonly fetched: readonly string[]; readonly failed: readonly string[] };
+/** One build of the running version, fetched and verified on demand (ocx link update of an ocx-child). */
+export declare function fetchChildBuildForTarget(options: ChildCacheFillOptions & { readonly file: string }): Promise<ChildBuildFetchOutcome>;

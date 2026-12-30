@@ -2,7 +2,7 @@ import { handleRestartScopeAfterWrite, readRestartScope } from "./restart-scope"
 import { pullRemoteCatalog, RemoteCatalogError } from "../codex/catalog/remote";
 import { hasHelpFlag, printSubcommandUsage } from "./help";
 
-export interface CatalogPullEnvelope {
+interface CatalogPullEnvelope {
   schemaVersion: 1;
   ok: boolean;
   status: "updated" | "unchanged" | "failed";
@@ -79,6 +79,8 @@ export async function handleCatalogCommand(args: string[]): Promise<number> {
       const processResult = outcome.appServers;
       const restart = processResult?.restart;
       desktopAppRestarted = outcome.desktopApp?.relaunch === "started";
+      restartIncomplete = outcome.restartIncomplete === true;
+      codexRestarted = outcome.sshAppServerRestarted === true;
       // A desktop restart that was asked for and did not relaunch is an incomplete
       // restart, exactly like a surviving app-server. Without this the pull reports
       // ok: true while the picker the operator was fixing is still stale.

@@ -11,8 +11,9 @@ keep their existing projection.
 
 `src/bridge/response-json.ts` and `src/bridge/sse.ts` always emit a string citation
 title, falling back to its URL, so new history avoids the deterministic
-missing-title refusal that replay repair handles for older history.
-`tests/responses/responses-url-citation-title-repair.test.ts` covers generated
+missing-title refusal that replay repair handles for older history. An [undeclared call](responses-wire-shapes.md)
+fails the current turn even when its earlier text and citations are valid.
+tests/responses/responses-url-citation-title-repair.test.ts covers generated
 JSON/SSE, outbound HTTP/WebSocket bodies, copy-on-write and the third-party control.
 
 This normalization prevents old bridge history from repeatedly failing with a

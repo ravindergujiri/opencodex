@@ -11,7 +11,9 @@ import { nativeOpenAiContextTier, nativeOpenAiMaxInputTokens } from "../../src/c
 import { shouldUpgradeToUpstreamEntry } from "../../src/codex/catalog/metadata";
 import { applyNativeVisibility, augmentRoutedModelsWithMetadata, augmentRoutedModelsWithRegistryOpenAiApiRows, buildCatalogEntries, buildComboCatalogOmission, catalogModelSlug, clampCatalogModelsToCodexSupport, clampEntryToCodexSupportedEfforts, clampedDefaultEffort, CODEX_ACCOUNT_BOUND_CATALOG_KIND, CODEX_NATIVE_ALIAS_CATALOG_KIND, comboCatalogOmissionReason, deriveComboCatalogModel, exactComboCatalogSlugs, filterCatalogVisibleModels, filterSupportedNativeSlugs, gatherRoutedModels as gatherRoutedModelsDirect, isDatedVariantId, isMediaGenerationModelId, loadBundledCodexCatalog, materializeBundledCodexCatalog, mergeCatalogEntriesForSync, NATIVE_DAYBREAK_BLUE_MODEL, NATIVE_GPT6_ASTRA_MODEL, NATIVE_OPENAI_MODELS, nativeDefaultReasoningEffort, nativeInputModalities, nativeOpenAiCapabilitySourceSlug, nativeOpenAiContextWindow, nativeReasoningEfforts, normalizeRoutedCatalogEntry, resetCatalogRuntimeStateForTests, resetOpenAiApiCatalogWarningStateForTests, resolveComboCatalogMember, shouldExposeRoutedModel, upstreamNativeEntry } from "../../src/codex/catalog";
 import { accountBoundNativeOpenAiSlugsBySelector, observedAccountBoundNativeEntries } from "../../src/codex/catalog";
-import { applyProviderConfigHints, fetchProviderModels, mergeConfiguredModelsIntoLiveCatalog } from "../../src/codex/catalog/provider-fetch";
+import { applyProviderConfigHints } from "../../src/codex/catalog/model-hints";
+import { fetchProviderModels } from "../../src/codex/catalog/provider-models";
+import { mergeConfiguredModelsIntoLiveCatalog } from "../../src/codex/catalog/model-visibility";
 import {
   CODEX_CUSTOM_MODEL_CATALOG_KIND,
   CODEX_PROVIDER_MODEL_CATALOG_KIND,
@@ -53,12 +55,8 @@ import {
   clampCatalogModelsToObservedCodexSupport,
   supportedCodexReasoningEffortsFromObservedCatalog,
 } from "../../src/codex/catalog/effort";
-import {
-  CANONICAL_NATIVE_CATALOG_CONTENT_POLICY,
-  mergeCatalogEntriesFromObservedState,
-  syncCatalogModels,
-  type ObservedCatalogMergeInput,
-} from "../../src/codex/catalog/sync";
+import { CANONICAL_NATIVE_CATALOG_CONTENT_POLICY, mergeCatalogEntriesFromObservedState, type ObservedCatalogMergeInput } from "../../src/codex/catalog/build-entries";
+import { syncCatalogModels } from "../../src/codex/catalog/retained-sync";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { saveConfig } from "../../src/config";
 import { SUBAGENT_MODELS_VERSION } from "../../src/config/subagent-models";
@@ -3539,7 +3537,7 @@ describe("Codex catalog routed normalization", () => {
       "low", "medium", "high", "xhigh", "max", "ultra",
     ]);
     expect(gpt56?.context_window).toBe(272_000);
-    expect(gpt56?.max_context_window).toBe(922_000);
+    expect(gpt56?.max_context_window).toBe(872_000);
     expect(gpt56?.auto_compact_token_limit).toBe(244_800);
     expect((gpt55?.supported_reasoning_levels as { effort: string }[]).map(l => l.effort)).toEqual([
       "low", "medium", "high", "xhigh", "max", "ultra",
@@ -3732,10 +3730,10 @@ describe("Codex catalog routed normalization", () => {
   test("nativeOpenAiContextWindow applies the openai cap as a ceiling only when provided", () => {
     expect(nativeOpenAiContextWindow("gpt-5.6-sol")).toBe(272_000);
     expect(nativeOpenAiContextWindow("gpt-5.6-sol", 272_000)).toBe(272_000);
-    // A 500k cap raises the 272k default; a 2M cap clamps to the measured 922k ceiling.
+    // A 500k cap raises the 272k default; a 2M cap clamps to the native 872k ceiling.
     expect(nativeOpenAiContextWindow("gpt-5.6-sol", 500_000)).toBe(500_000);
     // A cap ABOVE the native value is a ceiling, not a floor.
-    expect(nativeOpenAiContextWindow("gpt-5.6-sol", 2_000_000)).toBe(922_000);
+    expect(nativeOpenAiContextWindow("gpt-5.6-sol", 2_000_000)).toBe(872_000);
     // Non-5.6 natives have no long-window opt-in: a cap may only lower.
     expect(nativeOpenAiContextWindow("gpt-5.5", 200_000)).toBe(200_000);
     expect(nativeOpenAiContextWindow("gpt-5.5", 2_000_000)).toBe(272_000);
@@ -3932,7 +3930,7 @@ describe("Codex catalog routed normalization", () => {
       displayName: "Daybreak Blue",
       catalogKind: CODEX_CUSTOM_MODEL_CATALOG_KIND,
       codexForwardNativeCapabilityAlias: true,
-      contextWindow: 922_000,
+      contextWindow: 872_000,
       inputModalities: ["text", "image"],
       reasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
       defaultReasoningEffort: "low",
@@ -3944,9 +3942,9 @@ describe("Codex catalog routed normalization", () => {
     expect(daybreak).toMatchObject({
       slug: `openai/${NATIVE_DAYBREAK_BLUE_MODEL}`,
       display_name: "Daybreak Blue",
-      context_window: 922_000,
-      max_context_window: 922_000,
-      auto_compact_token_limit: 829_800,
+      context_window: 872_000,
+      max_context_window: 872_000,
+      auto_compact_token_limit: 784_800,
       comp_hash: "3000",
       tool_mode: "code_mode_only",
       use_responses_lite: true,
@@ -4329,12 +4327,12 @@ describe("Codex catalog routed normalization", () => {
 
     expect(bare).toMatchObject({
       context_window: 272_000,
-      max_context_window: 922_000,
+      max_context_window: 872_000,
       auto_compact_token_limit: 120_000,
     });
     expect(account).toMatchObject({
       context_window: 272_000,
-      max_context_window: 922_000,
+      max_context_window: 872_000,
       auto_compact_token_limit: 120_000,
       opencodex_catalog_kind: CODEX_ACCOUNT_BOUND_CATALOG_KIND,
     });
@@ -6030,11 +6028,7 @@ describe("Codex catalog routed normalization", () => {
 
     expect((routed?.supported_reasoning_levels as { effort: string }[]).map(l => l.effort))
       .toEqual(expect.arrayContaining(["low", "high", "max"]));
-    // The opt-in survives normalizeRoutedCatalogEntry's delete only because
-    // applyCatalogModelMetadata runs after it in buildCatalogEntries' routed
-    // branch (src/codex/catalog/sync.ts). Swap that order and every opted-in
-    // routed provider silently stops receiving reasoning.effort from Codex,
-    // while the picker keeps advertising the ladder.
+    // Applying catalog metadata before normalization would drop the opt-in while still advertising the ladder.
     expect(routed?.supports_reasoning_summaries).toBe(true);
   });
 
@@ -6848,7 +6842,7 @@ describe("OpenAI API trusted catalog augmentation", () => {
     "gpt-5.5", "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
     "gpt-5.6-sol-pro", "gpt-5.6-terra-pro", "gpt-5.6-luna-pro",
     "daybreak-red-latest", "daybreak-blue-latest",
-    "gpt-6-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna",
+    "gpt-6-astra", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna",
   ];
 
   test("Astra API registry metadata reaches the emitted catalog independently of native limits", async () => {
@@ -6860,7 +6854,7 @@ describe("OpenAI API trusted catalog augmentation", () => {
     const entries = buildCatalogEntries(nativeTemplate(), [], models);
     expect(entries.find(row => row.slug === "openai-apikey/gpt-6-astra")).toMatchObject({
       context_window: 1_050_000, auto_compact_token_limit: 922_000,
-      additional_speed_tiers: ["fast"],
+      additional_speed_tiers: ["fast", "flex"],
       // Routed catalogs advertise OCX's synthetic Ultra; the API wire ladder above stops at max.
       supported_reasoning_levels: ["low", "medium", "high", "xhigh", "max", "ultra"].map(effort => expect.objectContaining({ effort })),
     });
@@ -7234,7 +7228,7 @@ test("provider-configured cap applies to discovered window and does not get over
 
 describe("auto_review_model configuration (#1225)", () => {
   test("applyAutoReviewModelOverride sets auto_review_model_override across all entries", () => {
-    const { applyAutoReviewModelOverride } = require("../../src/codex/catalog/sync");
+    const { applyAutoReviewModelOverride } = require("../../src/codex/catalog/auto-review");
     const entries = [
       { slug: "gpt-5.5", auto_review_model_override: null },
       { slug: "opencode-go/deepseek-v4-flash", auto_review_model_override: null },
@@ -7246,7 +7240,7 @@ describe("auto_review_model configuration (#1225)", () => {
   });
 
   test("applyAutoReviewModelOverride clears routed state when autoReviewModel is null or empty", () => {
-    const { applyAutoReviewModelOverride } = require("../../src/codex/catalog/sync");
+    const { applyAutoReviewModelOverride } = require("../../src/codex/catalog/auto-review");
     const entries = [
       { slug: "gpt-5.5", auto_review_model_override: "existing-model" },
       { slug: "opencode-go/glm-5.2", auto_review_model_override: "old-model" },
@@ -7261,7 +7255,7 @@ describe("auto_review_model configuration (#1225)", () => {
   });
 
   test("applyAutoReviewModelOverride rejects invalid format with control chars or inner spaces", () => {
-    const { applyAutoReviewModelOverride, isValidAutoReviewModel } = require("../../src/codex/catalog/sync");
+    const { applyAutoReviewModelOverride, isValidAutoReviewModel } = require("../../src/codex/catalog/auto-review");
     const entries = [
       { slug: "gpt-5.5", auto_review_model_override: "native-preserved" },
     ];
@@ -7279,7 +7273,7 @@ describe("auto_review_model configuration (#1225)", () => {
   });
 
   test("writeRetainedCatalogSync stamps auto_review_model_override into persisted catalog", () => {
-    const { applyAutoReviewModelOverride } = require("../../src/codex/catalog/sync");
+    const { applyAutoReviewModelOverride } = require("../../src/codex/catalog/auto-review");
     const { readConfiguredAutoReviewModel } = require("../../src/codex/catalog/parsing");
 
     // Simulate a config-driven write path: entries are regenerated from a template,
@@ -7306,7 +7300,7 @@ describe("auto_review_model configuration (#1225)", () => {
 });
 
 describe("provider-level auto_review_model overrides", () => {
-  const { applyConfiguredAutoReviewModelOverride } = require("../../src/codex/catalog/sync");
+  const { applyConfiguredAutoReviewModelOverride } = require("../../src/codex/catalog/auto-review");
 
   function entries(): Array<Record<string, unknown>> {
     return [

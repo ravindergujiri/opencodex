@@ -2,6 +2,7 @@ import type { ChildItemState, ChildJob, ChildJobItem, ChildOp } from "../link/ch
 import { CATALOG_FANOUT, CHILD_CODEX_RESTART, CHILD_UPDATES, type ChildPolicyRead } from "../link/child-policy";
 import { CliUsageError, RuntimeApiError, printData, rejectArgs, takeFlag, takeIntegerOption, takeJsonFlag, takeOption } from "./runtime-api";
 import type { LinkCliDeps } from "./link";
+import { parseStrictSemver } from "../lib/strict-semver";
 
 type LinkRequest = <T>(path: string, init: RequestInit, deps: LinkCliDeps) => Promise<T>;
 
@@ -11,12 +12,12 @@ export interface LinkCheckDeps extends LinkCliDeps {
   now?: () => number;
 }
 
-export const LINK_CHECK_POLL_MS = 2_000;
+const LINK_CHECK_POLL_MS = 2_000;
 export const OLD_HOME_MESSAGE = "This Home does not support Child operations; update the Home.";
 export const NO_ELIGIBLE_LINKS_MESSAGE = "This Home has no links.";
 export const RUNTIME_ROLE_CLIENT_MESSAGE = "This machine is a Child; run Child operations on its Home.";
-export const LINK_NOT_HOME_INITIATED_MESSAGE = "This link was started from the Child, so the Home cannot run operations on it.";
-export const LINK_OPERATION_IN_PROGRESS_MESSAGE = "Another operation is running on this link; wait for it to finish, then try again.";
+const LINK_NOT_HOME_INITIATED_MESSAGE = "This link was started from the Child, so the Home cannot run operations on it.";
+const LINK_OPERATION_IN_PROGRESS_MESSAGE = "Another operation is running on this link; wait for it to finish, then try again.";
 export const LOOPBACK_REQUIRED_MESSAGE = "Child operations from the CLI need a Home bound to loopback; on this Home they are not available, and the dashboard has no controls for them.";
 const CONFLICT_MESSAGES: Readonly<Record<string, string>> = {
   no_eligible_links: NO_ELIGIBLE_LINKS_MESSAGE,
@@ -28,15 +29,16 @@ const CONFLICT_MESSAGES: Readonly<Record<string, string>> = {
 /** How long one item may run once it has started: the sum of its runner's own SSH bounds plus a margin. */
 export const CHILD_ITEM_WAIT_MS: Readonly<Record<ChildOp, number>> = {
   observe: 120_000,                 // wp2's value: one 60 s plan probe, one read-only inspection
-  sync: 420_000,                    // platform probe 30 s + two pinned syncs of 180 s
+  sync: 540_000,                    // platform probe 30 s + two pinned syncs of 180 s + one refresh observe (plan 60 s + Desktop check 60 s)
   "restart-codex": 420_000,
-  update: 2_100_000,                // probe 30 s + identity sync 180 s + plan 60 s + apply 900 s + 120 s grace
+  update: 3_000_000,                // probe 30 s + identity sync 180 s + plan 60 s + Desktop check 60 s (#9395)
+                                    // + apply (Desktop 1 740 s, orchestrated at most 900 s) + 120 s grace
                                     // + post-update sync with retry 2 × 360 s + 30 s
 };
 /** Never poll longer than this from submission, queued or not; the Home keeps a finished job one hour. */
-export const CHILD_JOB_WAIT_CAP_MS = 10_800_000;
+const CHILD_JOB_WAIT_CAP_MS = 10_800_000;
 
-export type LinkChildVerb = "update" | "sync" | "restart-codex";
+type LinkChildVerb = "update" | "sync" | "restart-codex";
 export const LINK_CHILD_OPS_USAGE = [
   "  ocx link update (--link-id <id> | --all) --yes [--no-wait] [--json]",
   "  ocx link sync (--link-id <id> | --all) [--no-wait] [--json]",
@@ -88,6 +90,17 @@ export function validateChildJob(value: unknown): ChildJob {
         // A wp3 Home always sends restart.requested; an older document may not.
         ...(key === "restart" && nested.requested !== undefined ? { requested: text(nested.requested, `item ${index} restart.requested`) } : {}),
         ...(nested.reason === undefined ? {} : { reason: nullableText(nested.reason, `item ${index} ${key}.reason`) }) };
+    }
+    // #9395: a Desktop Child's update evidence. outcome is an open enum kept for display; the digest and version are exact.
+    if (raw.desktop !== undefined && raw.desktop !== null) {
+      const desktop = raw.desktop;
+      if (!isRecord(desktop)) return fail(`item ${index} desktop`);
+      const sha = nullableText(desktop.artifactSha256, `item ${index} desktop.artifactSha256`);
+      if (sha !== null && !/^[0-9a-f]{64}$/.test(sha)) fail(`item ${index} desktop.artifactSha256`);
+      const runtimeVersion = nullableText(desktop.runtimeVersion, `item ${index} desktop.runtimeVersion`);
+      if (runtimeVersion !== null && parseStrictSemver(runtimeVersion) === null) fail(`item ${index} desktop.runtimeVersion`);
+      item.desktop = { outcome: text(desktop.outcome, `item ${index} desktop.outcome`) as NonNullable<ChildJobItem["desktop"]>["outcome"],
+        artifactSha256: sha, runtimeVersion };
     }
     return item;
   });
@@ -198,7 +211,7 @@ export async function runLinkCheck(args: string[], deps: LinkCheckDeps, request:
   return submitChildJob({ op: "observe", linkIds: all ? "all" : linkIds }, !noWait, deps, request);
 }
 
-export function parseChildOpArgs(verb: LinkChildVerb, args: string[], usage: string):
+function parseChildOpArgs(verb: LinkChildVerb, args: string[], usage: string):
   { body: { op: LinkChildVerb; linkIds: string[] | "all"; restart?: "app-server" | "codex"; ignoreActivity?: true }; wait: boolean } {
   takeJsonFlag(args);
   const noWait = takeFlag(args, "--no-wait");
@@ -245,7 +258,7 @@ export async function runLinkChildOp(verb: LinkChildVerb, args: string[], deps: 
 }
 
 /** Exactly {policy: {four knobs}, warning}; anything else is an invalid response (strict, like the policy file). */
-export function validatePolicyRead(value: unknown): ChildPolicyRead {
+function validatePolicyRead(value: unknown): ChildPolicyRead {
   const fail = (): never => { throw new Error("invalid link API response: child policy"); };
   if (!isRecord(value) || Object.keys(value).length !== 2 || !isRecord(value.policy)) return fail();
   const { policy, warning } = value;
@@ -311,4 +324,3 @@ export async function runLinkActivity(args: string[], deps: LinkCliDeps, request
     ? `Nothing held ${linkId}.`
     : `Cleared ${holds} activity hold${holds === 1 ? "" : "s"}${unknown ? ` and the unknown state (${unknown})` : ""} on ${linkId}; automatic and activity-gated restarts of this Child may run again.`]);
 }
-

@@ -23,7 +23,7 @@ import { trustedWindowsSystemDirectory } from "../service/desktop-supervision.mj
  * files inside; the owner's implicit right to rewrite the descriptor reduced to reading it.
  */
 export const PROTECTED_STAGING_SDDL = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RC;;;OW)";
-export const STAGING_PREFIX = "ocx-desktop-update-";
+const STAGING_PREFIX = "ocx-desktop-update-";
 
 export interface StagingDirectoryDeps {
   /** Whether this process runs with an elevated token; a throw counts as elevated. */
@@ -60,7 +60,7 @@ function loadSystemLibraries<A extends Parameters<typeof dlopen>[1], K extends P
   }
 }
 
-function processIsElevated(): boolean {
+export function processIsElevated(): boolean {
   const lib = loadSystemLibraries({
     OpenProcessToken: { args: ["u64", "u32", "ptr"], returns: "i32" },
     GetTokenInformation: { args: ["u64", "u32", "ptr", "u32", "ptr"], returns: "i32" },

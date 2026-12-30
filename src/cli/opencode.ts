@@ -15,6 +15,7 @@
  * carries opencode's documented `{env:VAR}` reference and the real value is passed
  * only through the child process environment.
  */
+import { negotiateBeforeLaunch } from "../server/runtime-discovery";
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -56,36 +57,25 @@ import { selfLaunchArgv } from "../lib/self-launch-argv";
 import { withoutSiblingMarker } from "../codex/sibling-start";
 import { parseJsonc } from "../lib/jsonc";
 import { withoutSupervisorMarkers } from "../lib/supervisor-markers";
+import { classifyOpencodeLaunch, probeOpencodeService, withStandalone, type OpencodeServiceState } from "./opencode-service";
 export { parseJsonc };
 
 /**
  * The provider-block serializer, its constants, and the config-path helpers now live in
  * `src/clients/config-export.ts`, shared with every other client-config export surface.
- * They are re-exported here so the launcher's long-standing import surface is unchanged.
  */
 export {
   OPENCODE_API_KEY_ENV,
   OPENCODE_API_KEY_ENV_REF,
-  OPENCODE_PROVIDER_BLOCK_DEFAULT_CONFIG,
   OPENCODE_PROVIDER_ID,
   SCHEMA_REQUIRED_OUTPUT_BUDGET,
   buildOpencodeProviderBlockFromCatalog,
   opencodeGlobalConfigPath,
   opencodeProxyBaseUrl,
-  opencodeV2ProviderBlock,
-} from "../clients/config-export";
-export type {
-  OpencodeCatalogModel,
-  OpencodeGeneratedConfig,
-  OpencodeLaunchEnv,
-  OpencodeModelEntry,
-  OpencodeProviderBlock,
-  OpencodeProviderBlocks,
-  OpencodeV2ProviderBlock,
 } from "../clients/config-export";
 
 /** One proxy-routed model destined for the generated provider block. */
-export interface OpencodeRoutedModel {
+interface OpencodeRoutedModel {
   provider: string;
   id: string;
   /** Authoritative context window (CatalogModel.contextWindow); optional. */
@@ -238,12 +228,8 @@ export function buildOpencodeV2ProviderBlock(
   hostname?: string,
   config: OcxConfig = OPENCODE_PROVIDER_BLOCK_DEFAULT_CONFIG,
 ): OpencodeV2ProviderBlock {
-  return opencodeBlocks(
-    port,
-    opencodeLaunchCatalog(nativeSlugs, routedModels, nativeContextWindow),
-    hostname,
-    config,
-  ).v2;
+  const catalog = opencodeLaunchCatalog(nativeSlugs, routedModels, nativeContextWindow);
+  return opencodeV2ProviderBlock(opencodeProxyBaseUrl(port, hostname), catalog, config);
 }
 
 /**
@@ -257,20 +243,11 @@ export function buildOpencodeProviderBlocksFromCatalog(
   hostname?: string,
   config: OcxConfig = OPENCODE_PROVIDER_BLOCK_DEFAULT_CONFIG,
 ): OpencodeProviderBlocks {
-  return opencodeBlocks(port, catalogModels, hostname, config);
-}
-
-function opencodeBlocks(
-  port: number,
-  catalogModels: readonly OpencodeCatalogModel[],
-  hostname?: string,
-  config: OcxConfig = OPENCODE_PROVIDER_BLOCK_DEFAULT_CONFIG,
-): OpencodeProviderBlocks {
   return opencodeProviderBlocks(opencodeProxyBaseUrl(port, hostname), catalogModels, config);
 }
 
 /** Default deadline for authenticated GET /api/models during `ocx opencode` launch. */
-export const OPENCODE_PROXY_MODELS_TIMEOUT_MS = 8_000;
+const OPENCODE_PROXY_MODELS_TIMEOUT_MS = 8_000;
 
 function opencodeManagementOrigin(live: LiveProxy, override?: string): string {
   if (!override && (!Number.isInteger(live.port) || live.port < 1 || live.port > 65535)) {
@@ -430,7 +407,7 @@ export function opencodeCatalogFromProxyRows(
   return catalog;
 }
 
-export type OpencodeRuntimeConfigError = { error: string };
+type OpencodeRuntimeConfigError = { error: string };
 
 /** True when mergeOpencodeRuntimeConfig rejected inherited inline config. */
 export function isOpencodeRuntimeConfigError(
@@ -622,7 +599,7 @@ export function opencodeApiKey(config: OcxConfig, env: OpencodeLaunchEnv = proce
 
 async function ensureProxyForOpencode(config: OcxConfig): Promise<LiveProxy | null> {
   const live = await findLiveProxy();
-  if (live) return live;
+  if (live) return negotiateBeforeLaunch(live);
   const cfgPort = config.port;
   const pinPort = typeof cfgPort === "number" && cfgPort > 0 ? cfgPort : 10100;
   const child = spawn(process.execPath, selfLaunchArgv(["start", "--port", String(pinPort)]), {
@@ -639,7 +616,7 @@ async function ensureProxyForOpencode(config: OcxConfig): Promise<LiveProxy | nu
   const deadline = Date.now() + 8_000;
   while (Date.now() < deadline) {
     const started = await findLiveProxy();
-    if (started) return started;
+    if (started) return negotiateBeforeLaunch(started);
     await new Promise(resolve => setTimeout(resolve, 250));
   }
   return null;
@@ -660,7 +637,12 @@ export function opencodeNotFoundHint(
   return platform === "win32" && code === 9009 && !signal ? OPENCODE_INSTALL_HINT : null;
 }
 
-export async function cmdOpencode(args: string[]): Promise<number> {
+interface OpencodeLaunchDeps {
+  /** Whether an opencode background service is running (#9045); stubbed in tests. */
+  serviceStatus?: (env: NodeJS.ProcessEnv) => Promise<OpencodeServiceState>;
+}
+
+export async function cmdOpencode(args: string[], deps: OpencodeLaunchDeps = {}): Promise<number> {
   const startupConfig = loadConfig();
   const live = await ensureProxyForOpencode(startupConfig);
   if (!live) {
@@ -687,21 +669,45 @@ export async function cmdOpencode(args: string[]): Promise<number> {
   const blocks = buildOpencodeProviderBlocksFromCatalog(live.port, catalog, live.hostname, config);
   const baseUrl = blocks.v1.options.baseURL;
   const modelCount = Object.keys(blocks.v1.models).length;
-  console.error(`✅ opencode wired to ${baseUrl} — ${modelCount} model(s) under provider \`${OPENCODE_PROVIDER_ID}\`.`);
-  console.error("   Your existing opencode config files are left untouched; only the runtime provider blocks are injected.");
-  const providerOverride = opencodeProviderOverridePath(process.cwd());
-  if (providerOverride) {
-    console.error(`ℹ ${providerOverride} also defines our provider key; the runtime layer from ocx opencode overrides it for this launch.`);
-  }
-
   const builtEnv = buildOpencodeEnv(blocks, apiKey, process.env);
   if ("error" in builtEnv) {
     console.error(`❌ ${builtEnv.error}`);
     return 1;
   }
   const env = builtEnv;
+
+  // An opencode v2 client attaches to a running background service, which never sees the runtime
+  // layer in this environment (#9045). Move launches that accept it to a private --standalone server.
+  let launchArgs = args;
+  let reachesService = true;
+  const mode = classifyOpencodeLaunch(args);
+  if (mode !== "standalone") {
+    const probeEnv = Object.fromEntries(Object.entries(env).filter(([name]) =>
+      name !== OPENCODE_CONFIG_CONTENT_ENV && name !== OPENCODE_API_KEY_ENV)) as NodeJS.ProcessEnv;
+    const service = await (deps.serviceStatus ?? probeOpencodeService)(probeEnv);
+    if (service.kind === "running") {
+      const where = service.url ? ` at ${service.url}` : "";
+      if (mode === "eligible") {
+        launchArgs = withStandalone(args);
+        console.error(`ℹ An opencode background service is running${where}; launching with --standalone so this instance loads the OpenCodex provider.`);
+      } else {
+        reachesService = false;
+        console.error(`⚠ An opencode background service is running${where}; it will not load the OpenCodex provider for this command. `
+          + "Run an interactive or `run` launch through ocx opencode, or write a static block with `ocx export --client opencode`.");
+      }
+    }
+  }
+  if (reachesService) {
+    console.error(`✅ opencode wired to ${baseUrl} — ${modelCount} model(s) under provider \`${OPENCODE_PROVIDER_ID}\`.`);
+    console.error("   Your existing opencode config files are left untouched; only the runtime provider blocks are injected.");
+    const providerOverride = opencodeProviderOverridePath(process.cwd());
+    if (providerOverride) {
+      console.error(`ℹ ${providerOverride} also defines our provider key; the runtime layer from ocx opencode overrides it for this launch.`);
+    }
+  }
+
   return await new Promise<number>(resolve => {
-    const inv = commandInvocation("opencode", args);
+    const inv = commandInvocation("opencode", launchArgs);
     const child = spawn(inv.file, inv.args, { stdio: "inherit", env: env as NodeJS.ProcessEnv, ...inv.options });
     child.on("error", (err: NodeJS.ErrnoException) => {
       if (err.code === "ENOENT") {

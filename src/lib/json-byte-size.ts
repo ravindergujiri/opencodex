@@ -1,6 +1,5 @@
 import { TRANSLATOR_MAX_TURN_BYTES, TranslatorBudgetExceededError } from "./translator-budget";
 
-/** Count one JSON string formed from parts without joining, serializing or encoding it. */
 export function jsonStringPartsUtf8Bytes(parts: readonly string[], limit = TRANSLATOR_MAX_TURN_BYTES): number {
   let bytes = 0;
   let highSurrogate = false;
@@ -36,6 +35,19 @@ export function jsonUtf8Bytes(
   value: unknown,
   limit = TRANSLATOR_MAX_TURN_BYTES,
   shape?: { maxDepth: number; maxNodes: number },
+): number {
+  return measureJson(value, limit, shape, true);
+}
+
+export function jsonUtf8BytesWithoutStringValues(value: unknown, limit = TRANSLATOR_MAX_TURN_BYTES): number {
+  return measureJson(value, limit, undefined, false);
+}
+
+function measureJson(
+  value: unknown,
+  limit: number,
+  shape: { maxDepth: number; maxNodes: number } | undefined,
+  countStringValues: boolean,
 ): number {
   let bytes = 0;
   const add = (count: number) => {
@@ -74,7 +86,7 @@ export function jsonUtf8Bytes(
       throw new RangeError("JSON data exceeds structural limits");
     }
     if (item === null) { add(4); return; }
-    if (typeof item === "string") { string(item); return; }
+    if (typeof item === "string") { if (countStringValues) string(item); else add(2); return; }
     if (typeof item === "boolean") { add(item ? 4 : 5); return; }
     if (typeof item === "number") { add(Number.isFinite(item) ? String(item).length : 4); return; }
     if (Array.isArray(item)) { add(2); stack.push({ array: item, index: 0 }); return; }

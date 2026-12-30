@@ -1,13 +1,5 @@
-/**
- * `POST /api/providers/probe-capabilities`: cheaply test what one model on one configured provider
- * accepts, by reusing the single-request completion diagnostic with a body variant (an image part,
- * or a reasoning effort). Probes run sequentially and never retry. Results carry codes and HTTP
- * statuses only, never upstream bodies. With `apply: true`, conclusive results are written back as
- * per-model declarations and labeled in `modelCapabilityProbes`.
- *
- * "Accepted" means the upstream did not refuse the request, not that it honored the field: a
- * gateway that silently ignores `reasoning_effort` reads as accepting every effort.
- */
+import { assertPersistedConfigNotNewer } from "../../config/persisted-mutation";
+import { isConfigWriteRefusal } from "../../config/write-refusal";
 import type { OcxConfig, OcxProviderConfig } from "../../types";
 import { PROVIDER_REGISTRY } from "../../providers/registry";
 import { assessUrlDestination } from "../../lib/destination-policy";
@@ -26,11 +18,12 @@ import { jsonResponse } from "../auth-cors";
 import type { ManagementContext } from "./context";
 import { managementBodyTooLargeResponse, readManagementJsonBody } from "./body";
 import {
-  providerCompletionTestApplicability, providerCompletionTestNativeModel, runProviderCompletionTest,
-  type ProviderCompletionTestDependencies, type ProviderCompletionTestResult,
+  providerCompletionTestApplicability, providerCompletionTestEffectiveWire, providerCompletionTestNativeModel,
+  runProviderCompletionTest, type ProviderCompletionTestDependencies, type ProviderCompletionTestResult,
 } from "./provider-completion-test";
 
-export const CAPABILITY_PROBE_MAX_EFFORTS = 6;
+const CAPABILITY_PROBE_MAX_EFFORTS = 6;
+const CAPABILITY_PROBE_WIRES = ["openai-chat", "openai-responses"] as const;
 const DEFAULT_EFFORTS = ["low", "medium", "high"];
 const BODY_KEYS = new Set(["name", "model", "checks", "efforts", "confirmMetered", "apply"]);
 const LOCAL_DESTINATIONS = new Set(["localhost", "loopback", "private"]);
@@ -43,7 +36,7 @@ type Check = "image" | "reasoning";
 type Classification = Check | "baseline";
 type ProbeError = { code: string; status?: number };
 type Outcome = { status: "accepted" | "rejected" | "inconclusive"; error?: ProbeError; stop: boolean };
-export type ProviderCapabilityProbeResult = {
+type ProviderCapabilityProbeResult = {
   applicable: true; sent: true; metered: boolean; provider: string; model: string;
   /** Plain prompt sent first; unless accepted, every variant is inconclusive (a 400 is not about the variant). */
   baseline: { status: Outcome["status"]; error?: ProbeError };
@@ -55,7 +48,7 @@ export type ProviderCapabilityProbeResult = {
 const invalid = (error = "invalid capability probe request") => jsonResponse({ error }, 400);
 
 /** API-key auth to a non-local destination is billed per request; everything else is not. */
-export function providerProbeIsMetered(name: string, row: OcxProviderConfig): boolean {
+function providerProbeIsMetered(name: string, row: OcxProviderConfig): boolean {
   const authKind = PROVIDER_REGISTRY.find(entry => entry.id === name)?.authKind;
   if ((row.authMode ?? authKind ?? "key") !== "key") return false;
   const kind = typeof row.baseUrl === "string" ? assessUrlDestination(row.baseUrl)?.kind : undefined;
@@ -106,7 +99,6 @@ function parseBody(body: unknown, config: OcxConfig) {
     if (efforts.length > CAPABILITY_PROBE_MAX_EFFORTS) return null;
   }
   const apply = raw.apply === true;
-  // Applied results become per-model config keys, which have a stricter shape than a request model.
   if (apply && (!isValidModelDiscoveryModelId(model) || ["__proto__", "prototype", "constructor"].includes(model))) return null;
   const name = raw.name;
   return { name, model, checks, efforts, apply, confirmMetered: raw.confirmMetered === true, known: Object.hasOwn(config.providers, name) && !!config.providers[name] };
@@ -138,6 +130,10 @@ function writeBack(
   }
   if (applied.reasoningEfforts) {
     next.modelReasoningEfforts = { ...(next.modelReasoningEfforts ?? {}), [model]: [...applied.reasoningEfforts] };
+    if (next.userReasoningEffortModels?.includes(model)) {
+      next.userReasoningEffortModels = next.userReasoningEffortModels.filter(id => id !== model);
+      if (!next.userReasoningEffortModels.length) delete next.userReasoningEffortModels;
+    }
     // Same rule as PUT /api/model-settings: a stored default the new ladder cannot select is cleared.
     const storedDefault = next.modelDefaultReasoningEfforts?.[model];
     if (typeof storedDefault === "string" && !applied.reasoningEfforts.includes(storedDefault)) {
@@ -155,20 +151,22 @@ function writeBack(
   config.providers[name] = next;
 }
 
-/** Where the probe's requests went: the provider's destination and the native model id. */
-type ProbeAuthority = Pick<OcxProviderConfig, "adapter" | "baseUrl" | "authMode"> & { native: string };
+/** Where the probe's requests went: the effective wire, destination and native model id. */
+type ProbeAuthority = Pick<OcxProviderConfig, "adapter" | "baseUrl" | "authMode"> & { native: string; wire: string };
 const SAME_AUTH_MODE = { submitted: new Set<never>(), namesAuthMode: true } as const;
 function probeAuthority(config: OcxConfig, name: string, model: string): ProbeAuthority | null {
   const row = Object.hasOwn(config.providers, name) ? config.providers[name] : undefined;
   if (!row) return null;
   try {
-    return { adapter: row.adapter, baseUrl: row.baseUrl, authMode: row.authMode, native: providerCompletionTestNativeModel(config, name, model) };
+    const wire = providerCompletionTestEffectiveWire(config, name, model, CAPABILITY_PROBE_WIRES);
+    if (!wire) return null;
+    return { adapter: row.adapter, baseUrl: row.baseUrl, authMode: row.authMode, native: providerCompletionTestNativeModel(config, name, model), wire };
   } catch { return null; }
 }
-/** A retargeted provider (new destination, auth mode, or alias target) must not receive these results. */
+/** A retargeted provider (new effective wire, destination, auth mode, or alias target) must not receive these results. */
 function sameProbeAuthority(config: OcxConfig, name: string, model: string, captured: ProbeAuthority): boolean {
   const current = probeAuthority(config, name, model);
-  return current !== null && current.native === captured.native
+  return current !== null && current.native === captured.native && current.wire === captured.wire
     && providerOverwriteKeepsDestination(current, captured, SAME_AUTH_MODE);
 }
 class ProbeAuthorityChangedError extends Error {}
@@ -187,7 +185,8 @@ export async function handleProviderCapabilityProbeRoute(
   if (!parsed) return invalid();
   if (!parsed.known) return jsonResponse({ error: "unknown provider" }, 404);
   const { name, model, checks, apply } = parsed;
-  const blocked = providerCompletionTestApplicability(config, name, model);
+  // Anthropic stays outside the capability probe's image/reasoning variants.
+  const blocked = providerCompletionTestApplicability(config, name, model, CAPABILITY_PROBE_WIRES);
   if (blocked) return jsonResponse({ ...blocked, sent: false, provider: name, model });
   const authority = probeAuthority(config, name, model);
   if (!authority) return jsonResponse({ error: "unknown provider" }, 404);
@@ -198,6 +197,7 @@ export async function handleProviderCapabilityProbeRoute(
   if (metered && !parsed.confirmMetered) {
     return jsonResponse({ applicable: true, sent: false, requiresConfirmation: true, metered: true, plannedRequests });
   }
+  if (apply) assertPersistedConfigNotNewer();
   if (inFlight.has(name)) return jsonResponse({ error: "capability probe already running for this provider" }, 409);
   inFlight.add(name);
   try {
@@ -210,7 +210,9 @@ export async function handleProviderCapabilityProbeRoute(
         retargeted = stopped = true;
         return { status: "inconclusive" as const, error: { code: "provider_changed" }, stop: true };
       }
-      const outcome = classify(await runProviderCompletionTest({ config, name, model, signal: req.signal, ...(variant ? { variant } : {}) }, probeDeps), check);
+      const outcome = classify(await runProviderCompletionTest({
+        config, name, model, signal: req.signal, allowedWires: CAPABILITY_PROBE_WIRES, ...(variant ? { variant } : {}),
+      }, probeDeps), check);
       stopped = outcome.stop;
       return outcome;
     };
@@ -255,6 +257,7 @@ export async function handleProviderCapabilityProbeRoute(
         delete result.applied;
         return notApplied();
       }
+      if (isConfigWriteRefusal(error)) throw error;
       if (!(error instanceof ConfigWritePublishedError)) {
         delete result.applied;
         return jsonResponse({ ...result, error: "capability probe results could not be saved" }, 500);

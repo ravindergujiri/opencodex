@@ -16,7 +16,7 @@ Valid function definitions marked `defer_loading` lower to ordinary callable fun
 Responses/Chat destinations; the flag never drops the function or alone triggers compatibility
 rejection. `src/claude/compatibility.ts` still rejects unsupported top-level deferral, schema-less
 deferred declarations and server-executed discovery in enforce mode. This is eager-loading
-degradation, not native deferred discovery. `tests/claude-integration/claude-translated-tool-restrictions.test.ts`
+degradation, not native deferred discovery. tests/claude-integration/claude-translated-tool-restrictions.test.ts
 covers both physical fallback wires, sidecar availability, restriction combinations and duplicates,
 forced choice, original Anthropic declarations and deferred-function admission.
 
@@ -51,10 +51,10 @@ prefix wildcard, and must name only direct Responses destinations verified to su
 settle on a destination that flattens the item back into initial tools. Native passthrough
 and compatibility-enforcement admission are unchanged. Malformed lists are rejected on write;
 load salvage drops only this optional setting, preserving providers and other client settings.
-`tests/claude-integration/claude-inbound-tool-loading.test.ts` covers the real Responses parser,
+tests/claude-integration/claude-inbound-tool-loading.test.ts covers the real Responses parser,
 prefix stability, authorization boundaries, configuration salvage, and real late subagent fallback
 in both opt-in directions, including a fallback onto Chat that retains every original tool.
-`tests/claude-integration/claude-tool-loading-destinations.test.ts` covers excluded physical
+tests/claude-integration/claude-tool-loading-destinations.test.ts covers excluded physical
 destinations, an ordinary gateway positive control and provider-ID selector migration.
 
 A Responses destination that accepts the request but silently drops `additional_tools` must not
@@ -99,9 +99,9 @@ Definitions travel as text, so provider-side strict schema enforcement does not 
 The shared selector helpers are `isToolLoadingModelSelectors` and `toolLoadingModelMatches`;
 both settings and `toolSearch` are typed in `src/types/claude-tool-loading.ts`, which
 `OcxClaudeCodeConfig` extends.
-`tests/claude-integration/claude-chat-tool-dispatch.test.ts` covers projection, prefix stability on
+tests/claude-integration/claude-chat-tool-dispatch.test.ts covers projection, prefix stability on
 the real Chat adapter output, bail-out cases and the stream rewrite, including unloaded and
-undeclared names; `tests/claude-integration/claude-chat-tool-dispatch-routes.test.ts` covers byte
+undeclared names; tests/claude-integration/claude-chat-tool-dispatch-routes.test.ts covers byte
 identity when off, Responses and combo routes, late fallback in both directions, streaming and
 non-streaming client responses for loaded, unloaded and undeclared names, caller restrictions
 before dispatch with direct-only controls, both parse paths and configuration salvage/migration.
@@ -113,3 +113,32 @@ This opt-in does not stabilize Claude models routed through a Responses gateway 
 provider with `adapter: "anthropic"`, per-model `modelAdapters` keeping non-Claude models on
 Responses, and `protocols.rollout.managedMessagesNative`; native Messages keep Claude Code's
 deferred definitions and `tool_reference` results unchanged. No code path changes for it.
+
+## Tool changes in system messages
+
+`activeMessagesTools` (`src/claude/active-tools.ts`) computes the tools that `tool_addition` and `tool_removal` blocks in
+system messages leave active. The native scope check and the forced-choice rule read it directly. Every decoder that
+translates a Messages body reads `withActiveMessagesTools` instead: the bridge, the settings-only body, the direct
+decoder, the route evidence and the server-tool and Advisor carriers. The native lane forwards the caller's body.
+
+- A body without such changes is returned as the same object, so its catalog and cached prefix do not change.
+- A client definition for one turn keeps the declaration it shadows; only the first of the two is sent. Hosted
+  declarations and the caller's own duplicates are never merged, because one restricted declaration restricts all.
+- With every tool withdrawn the catalog stays and the choice becomes `none`, because some providers reject a history
+  of tool calls without tools. A forced choice is never softened.
+- `auto` is omitted when no remaining tool has a Responses form.
+
+tests/claude-integration/messages-active-tools-translation.test.ts pins this.
+
+## Opt-in Claude Code compact guidance
+
+`src/claude/compact-guidance.ts` reads only literal `claudeCode.compactGuidance: true`. The bridge
+(`src/claude/inbound.ts`) and the direct decoder (`src/protocols/codecs/messages-ir.ts`) apply
+`claudeCompactGuidanceText` at the final position without copying either input array. Native
+passthrough and native Messages routes forward the caller's body. A final user message qualifies only
+when its whole text (string content or last text block) opens with the text-only compact preamble,
+lists all nine numbered summary sections in order through `9. Optional Next Step:`, and ends with the
+closing tool reminder.
+One fixed paragraph is inserted before `Additional Instructions:` when present, otherwise before
+the reminder, so `/compact <instructions>` text stays last. Nothing is truncated and the caller's
+body is not mutated. A verbatim copy of the complete template is indistinguishable from a compact (#9691).

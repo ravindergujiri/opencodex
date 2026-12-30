@@ -1,9 +1,8 @@
-/** Offline wire contracts for #7816; no model task-selection claim. */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createOpenAIChatAdapter } from "../../src/adapters/openai-chat";
 import { createResponsesPassthroughAdapter } from "../../src/adapters/openai-responses/passthrough";
 import { CHECKPOINT_CONTINUATION_NOTE, COMPACT_PROMPT, SUMMARY_PREFIX, decodeCompactionSummary, encodeCompactionSummary } from "../../src/responses/compaction";
-import { frameCompactionHistory, HISTORICAL_REQUEST_END, HISTORICAL_REQUEST_START } from "../../src/responses/compaction-history-framing";
+import { frameCompactionHistory, HISTORICAL_REQUEST_END, HISTORICAL_REQUEST_END_SHORT, HISTORICAL_REQUEST_START, HISTORICAL_REQUEST_START_SHORT } from "../../src/responses/compaction-history-framing";
 import { parseRequest } from "../../src/responses/parser";
 import { encodeRetainedCompaction } from "../../src/responses/retained-compaction";
 import { handleResponses } from "../../src/server/responses";
@@ -73,7 +72,6 @@ describe("default portable compaction and replacement replay (#7816)", () => {
       expect(sent[0]!.tools).toBeUndefined();
       expect(sent[0]!.tool_choice).toBeUndefined();
       expect(JSON.stringify(sent[0])).not.toContain(HISTORICAL_REQUEST_START);
-      // Reproduce the reporter's replacement history, without a separately retained external envelope.
       const replay = [structuredClone(requestA), checkpoints[0]];
       const canonical = structuredClone(replay);
       const continued = await send(replay);
@@ -177,8 +175,9 @@ describe("retained external task input", () => {
     for (const statelessResponses of [false, true]) {
       const outbound = wire([orphan, old, checkpoint], keyProviderConfig({ statelessResponses }).providers.gw!);
       expect(outbound.input[0]).toEqual(statelessResponses ? { ...item, content: [
-        { type: "input_text", text: HISTORICAL_REQUEST_START }, ...item.content, { type: "input_text", text: HISTORICAL_REQUEST_END },
+        { type: "input_text", text: HISTORICAL_REQUEST_START_SHORT }, ...item.content, { type: "input_text", text: HISTORICAL_REQUEST_END_SHORT },
       ] } : item);
+      expect(JSON.stringify(outbound.input).split(HISTORICAL_REQUEST_END)).toHaveLength(2);
     }
   });
 });

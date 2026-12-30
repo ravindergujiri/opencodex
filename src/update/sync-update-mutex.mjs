@@ -5,6 +5,7 @@ import { serviceStateFilesFor } from "../service/install-state-contract.mjs";
 import { homedir } from "node:os";
 import { assertNotRealHomeUnderTest, isTestHomeGuardArmed } from "./test-home-guard.mjs";
 import { observeRecordedHolder } from "../lib/process-holder.mjs";
+import { claimEmptyHome } from "../lib/config-ownership-create.mjs";
 
 
 function paths(home) { return [join(home, "sync-update")]; }
@@ -44,6 +45,21 @@ function holderKind(holder) {
     ? holder.holderKind : "unknown";
 }
 
+/**
+ * Whether a path-based stat (lstat/stat) and an fstat of an open descriptor name the same file.
+ * On Windows, Node builds that bundle libuv 1.49 or 1.50 report `dev` 0 from path-based stats
+ * while fstat reports the volume serial for the same file (libuv fixed this in 1.51.0). A zero
+ * device on the path side is therefore not a mismatch; the file id must still match, and a zero
+ * device on the descriptor side still is one. Where both stats come from the same record, as on
+ * POSIX, the two devices are equal and the exception never applies.
+ */
+export function pathStatMatchesDescriptor(pathStat, descriptorStat) {
+  if (pathStat.ino !== descriptorStat.ino) return false;
+  if (pathStat.dev === descriptorStat.dev) return true;
+  const zero = value => value === 0 || value === 0n;
+  return zero(pathStat.dev) && !zero(descriptorStat.dev);
+}
+
 /** Non-blocking and never joins the separate service-ownership lease. */
 export function tryAcquireUpdateSyncMutex(home, kind, deps = {}) {
   assertNotRealHomeUnderTest(home);
@@ -68,8 +84,17 @@ export function inspectUpdateSyncMutex(home) {
     try { lstatSync(lock); } catch (error) {
       return error?.code === "ENOENT" ? "free" : "unknown";
     }
-    return holderKind(inspectOwnershipMutationLease(paths(home), { processImage: () => null, lockPath: lock }));
+    const holder = inspectOwnershipMutationLease(paths(home), { processImage: () => null, lockPath: lock });
+    return holder?.record === "complete" && holder.alive === false ? "free" : holderKind(holder);
   } catch { return "unknown"; }
+}
+
+/** How long a live updater has held the mutex, or null when none does. */
+export function updateMutexAgeMs(home) {
+  try {
+    const holder = inspectOwnershipMutationLease(paths(home), { processImage: () => null, lockPath: mutexPath(home) });
+    return holder?.alive === true && holder.record === "complete" && holder.holderKind === "update" ? holder.ageMs : null;
+  } catch { return null; }
 }
 
 /** A delegated child may reuse only its live parent's sync lease. */
@@ -79,6 +104,17 @@ export function parentHoldsSyncMutex(home, claimedPid = process.env.OCX_SYNC_MUT
     const holder = inspectOwnershipMutationLease(paths(home), { processImage: () => null, lockPath: mutexPath(home) });
     return holder?.alive === true && holder.record === "complete" && holder.holderKind === "sync" && String(holder.pid) === claimedPid && holder.delegatePid === process.pid;
   } catch { return false; }
+}
+
+/** A start/stop child may bypass the launcher fence only when its parent owns the update lease. */
+export function parentOwnsUpdateMutex(home, claimedPid) {
+  try {
+    const pid = Number(claimedPid);
+    const holder = inspectOwnershipMutationLease(paths(home), { lockPath: mutexPath(home), processImage: () => null });
+    return holder?.record === "complete" && holder.holderKind === "update"
+      && holder.pid === pid && holder.holderAlive === true;
+  }
+  catch { return false; }
 }
 
 /** Shared wire format for launcher and Bun sync admission refusals. */
@@ -92,6 +128,9 @@ export function refuseSync(reason, args, hint = []) {
 }
 
 export function acquireSyncGuard(home, args) {
+  assertNotRealHomeUnderTest(home);
+  // Before the mutex puts its lock in the home: a home that is not empty can no longer be claimed.
+  claimEmptyHome(home);
   const lease = tryAcquireUpdateSyncMutex(home, "sync");
   if (lease.kind !== "acquired") return { kind: "refused", exit: refuseSync(lease.holder === "sync" ? "sync-in-progress" : "update-in-flight", args) };
   const detail = {};
@@ -159,7 +198,7 @@ export function inspectUpdateMarker(home, { now = Date.now, platform = process.p
     if (!before.isFile() || before.size > 4096) return "unknown";
     fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     const opened = fstatSync(fd);
-    if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino || opened.size !== before.size) return "unknown";
+    if (!opened.isFile() || !pathStatMatchesDescriptor(before, opened) || opened.size !== before.size) return "unknown";
     const buffer = Buffer.alloc(4097);
     const count = readSync(fd, buffer, 0, buffer.length, 0);
     if (count > 4096 || count !== opened.size) return "unknown";

@@ -12,6 +12,17 @@ Native steering follows [the shared WebSocket contract](../transports/streaming-
 xAI uses the same shared credential and delivery policies through the Responses
 [core module ownership](../transports/responses.md#core-module-ownership). This surface retains its existing behavior.
 
+### Grok Build Responses SSE
+
+On Grok Build-marked Responses streams, `src/server/grok-responses-control-frame.ts` filters four
+control types that the strict decoder cannot accept: `codex.rate_limits`,
+`codex.response.metadata`, `response.metadata`, and `keepalive`. It recognizes the final SSE
+`event:` name or the JSON `type`. The explicit list preserves other Responses events and comment
+heartbeats. The proxy observes the original stream before this rewrite, and ordinary Responses
+delivery is unchanged. The same Grok-only module normalizes nested `response.created_at` and
+`response.completed_at` to integer form on `response.*` events when the value is a nonnegative safe
+integer, preserving invalid or already-canonical payloads.
+
 One Responses capability is seeded for xAI alone: `requiresPairedResponsesToolResults`, which
 answers a replayed tool call whose output never arrived. It is deliberately not the same flag as
 `requiresAdjacentResponsesToolResults`, which xAI also carries and shares with the Kimi presets.
@@ -26,7 +37,7 @@ tool-result repair), or a `previous_response_id` continuation whose history live
 (`[Tool Result]`, `[Tool Error]`, `[tool_result]`, `[Tool Call]`, trailing whitespace allowed) or a
 `[Tool call:` line counts (`isWholeLineEchoMarker` in `src/lib/tool-envelope-echo-filter.ts`): prose that
 merely starts with a result or error marker, such as `[Tool Result] shows the build passed.`, is an
-answer and reaches the client whole (`tests/adapters/tool-envelope-echo-whole-line.test.ts`). The same filter preserves leading prose and
+answer and reaches the client whole (tests/adapters/tool-envelope-echo-whole-line.test.ts). The same filter preserves leading prose and
 normalizes text-done events, completed snapshots, non-streaming JSON, and the stored
 continuation snapshot. It does not rotate an xAI upstream conversation. Stream text and pending
 delta metadata share the request's translator budget until relay teardown. Only cumulative streams retain a raw snapshot cursor.
@@ -46,7 +57,36 @@ Shared parsing and streaming follow the [request-copy](../transports/byte-accoun
 
 ## Responses request compatibility
 
-`src/providers/xai-transport.ts` recognizes the exact HTTPS hosts `api.x.ai`, `us.api.x.ai` and `cli-chat-proxy.grok.com` on the standard port as xAI Responses destinations. The Responses passthrough's `stripUnsupportedOutputInclude` removes only the rejected `output.encrypted_content` include entry, omits `include` when nothing remains, and preserves other entries. The same exact-entry normalization applies to Meta at `api.meta.ai`; unrelated destinations remain unchanged. `tests/providers/xai/xai-responses-adjacency.test.ts` covers the global, US regional and non-xAI request bodies; `tests/providers/xai/xai-transport.test.ts` rejects lookalikes, HTTP and nonstandard ports.
+`src/providers/xai-transport.ts` recognizes the exact HTTPS hosts `api.x.ai`, `us.api.x.ai` and `cli-chat-proxy.grok.com` on the standard port as xAI Responses destinations. The Responses passthrough's `stripUnsupportedOutputInclude` removes only the rejected `output.encrypted_content` include entry, omits `include` when nothing remains, and preserves other entries. The same exact-entry normalization applies to Meta at `api.meta.ai`; unrelated destinations remain unchanged. tests/providers/xai/xai-responses-adjacency.test.ts covers the global, US regional and non-xAI request bodies; tests/providers/xai/xai-transport.test.ts rejects lookalikes, HTTP and nonstandard ports.
+
+### Reasoning ciphertext refusal
+
+A thread switched to Grok can replay reasoning `encrypted_content` another provider minted when no
+serving record proves the switch. xAI refuses it before inference with HTTP 400
+`{"code":"invalid-argument","error":"Could not decrypt the provided encrypted_content..."}` and
+`x-should-retry: false`. The veto keeps that request from being resent, so the client receives the
+original 400. The passthrough remembers up to 256 distinct reasoning digests for five minutes per
+thread and serving identity. Because xAI does not name the failing ciphertext, the observation
+fingerprints every reasoning `encrypted_content` in the rejected outbound request. A client-initiated
+follow-up omits matching items and their item IDs, which can include a valid ciphertext that accompanied the refused one. If the observation or its union with a live selection cannot fit, the entire observation
+is skipped. A fitting veto extends the shared deadline of the combined selection. A veto cannot
+create or renew a blanket rejection.
+An opaque compaction-blob decode refusal, another status or another wording records nothing. Custom gateway native compact and
+routed compact use the same memo: native compact records it from the untouched buffered refusal
+using the send's own outbound body and bound scope, then applies the selective reader after final
+route binding to a fresh per-attempt body copy; routed compact records it in
+`src/server/responses/adapter-dispatch.ts`. If applying a rejection memo leaves no readable
+continuation, including a blanket memo or a compact whose only remaining history was a refused item
+and an opaque compaction checkpoint, compaction returns HTTP 400 `context_length_exceeded` with
+advice to resume on the original provider or start from a readable summary. Both native and routed
+compaction apply the resolved destination policy: empty messages, `compaction_trigger`,
+`additional_tools`, and `configuration_update` do not count as readable history; reasoning
+`content` counts only when the resolved destination preserves it while reasoning items are not
+dropped; and a compaction checkpoint counts only when it decodes to readable summary text or the
+destination decodes the native blob without a serving-identity strip. An opaque checkpoint that
+projects to `OPAQUE_COMPACTION_NOTE` never counts as history. Routed compaction then sends its
+synthetic prompt without counting it as readable conversation history. Coverage comes from tests/responses/responses-xai-ciphertext-veto-memo.test.ts and
+tests/responses/responses-xai-compact-ciphertext-veto.test.ts.
 
 ### Reasoning-model sampling parameters
 
@@ -56,7 +96,7 @@ reasoning ids (`grok-4.7`, `grok-4.6`, `grok-4.5`, `grok-4.3`, `grok-4.20-multi-
 `grok-4.20-0309-reasoning`, `grok-build-0.1`) into `noPenaltyModels`, so the openai-chat
 adapter, the Chat passthrough and the Responses passthrough omit `presence_penalty` / `frequency_penalty` for them.
 `grok-4.20-0309-non-reasoning` and `grok-composer-2.5-fast` keep caller penalties.
-Regression coverage: `tests/providers/xai/xai-transport.test.ts`
+Regression coverage: tests/providers/xai/xai-transport.test.ts
 ("xAI reasoning models reject penalty parameters").
 
 The same ids are seeded into `noStopModels` (provider config, registry, derive fill, resolved
@@ -66,7 +106,7 @@ translated from `stop_sequences` (`stripRejectedSamplingParams` in
 `src/adapters/openai-responses/request-strips.ts`), because `grok-4.20-multi-agent-0309` has only
 the Responses wire. Claude Code auto-mode always sends `stop_sequences`; forwarding it made its
 classifier mark Grok temporarily unavailable. Regression coverage:
-`tests/providers/xai/xai-no-stop.test.ts`.
+tests/providers/xai/xai-no-stop.test.ts.
 
 `grok-4.7-build-fast` joins these lists, `preserveReasoningContentModels`, the grok-4.7
 context/effort/vision rows and grok-4.7's OAuth Responses wire default, because xAI documents Grok
@@ -74,7 +114,7 @@ context/effort/vision rows and grok-4.7's OAuth Responses wire default, because 
 API) and the 2026-09-30 probe confirmed identical capabilities
 (`devlog/_fin/260930_grok47_build_unify/010_probe-evidence.md`). It stays out of the lineup seed and
 `modelSupportsServiceTier`, and it is not published as a row of its own; see "Grok 4.7 Fast lane" below.
-Regression coverage: `tests/providers/xai/grok-47-build-fast-metadata.test.ts`.
+Regression coverage: tests/providers/xai/grok-47-build-fast-metadata.test.ts.
 
 ### Legacy privacy mode 403
 
@@ -86,8 +126,12 @@ Privacy Mode.
 Chat and Responses preserve the 403 permission envelope and record an upstream account-policy
 refusal. The refusal leaves pause and reauthentication state intact. A 403 with the exact marker
 on an operator-granted reset replacement also returns the fixed guidance on both Responses paths
-and keeps the response non-replayable. An exact upstream `x-should-retry: false` survives the
-fixed response and combo reconstruction. Cancellation during the replacement body read returns
+and keeps the response non-replayable. Native reset selection accepts a confirmed Legacy 403
+with or without `x-should-retry: false`. After the stream commits its headers, the replacement
+delivers `permission_denied` and the fixed guidance in `response.failed` with
+`response.retryable: false`. An explicit replay-refusal code takes precedence over the privacy
+marker. An exact upstream `x-should-retry: false` survives HTTP projection and combo
+reconstruction. Cancellation during the replacement body read returns
 a non-replayable 499. Replayable Responses combo refusals use the existing HTTP 403 failover
 eligibility with no cooldown from the account's privacy setting. On exhaustion, confirmed
 context-window and applicable quota verdicts take precedence over the fixed guidance. Wrapped,
@@ -95,7 +139,7 @@ bare-string and provider-test error bodies all use proxy-owned copy when the mar
 Catalog discovery logs the guidance alongside its normal fallback. The billing probe logs the
 same guidance, drops the stale quota
 row and stops before the monthly fallback when the weekly endpoint proves the account setting.
-Coverage: `tests/server/server-xai-oauth-401-replay.test.ts`.
+Coverage: tests/server/server-xai-oauth-401-replay.test.ts.
 
 ### Policy-refusal 403
 
@@ -106,7 +150,7 @@ exact normalized phrases after unwrapping JSON and `Provider error 403:` bodies;
 model-access wording stays an error, and those xAI cues are checked by the refusal matcher alone so
 the global subscription classifier is unchanged. The rewrite itself is owned by
 [policy-refusal.ts](../transports/responses.md#core-module-ownership). Regression coverage:
-`tests/server/errors-adapter-failure.test.ts` ("xAI policy-refusal 403").
+tests/server/errors-adapter-failure.test.ts ("xAI policy-refusal 403").
 
 `src/adapters/xai-web-search.ts` omits `auto`/`none` tool selection after normalization if no tools
 remain in either the top-level catalog or `additional_tools`. Cached-only search removal follows
@@ -116,7 +160,7 @@ The whole web-search normalization also runs for any `grok-*` model whose final 
 exactly `https://opencode.ai/zen/go/v1/responses`: OpenCode Go relays Grok to xAI and returns xAI's
 schema errors verbatim (`external_web_access` and `search_context_size` -> 400,
 `web_search_preview` -> 422), while sibling Go models accept the OpenAI fields and keep them.
-Regression coverage: `tests/providers/opencode-go-grok46-responses.test.ts`.
+Regression coverage: tests/providers/opencode-go-grok46-responses.test.ts.
 `src/adapters/openai-responses/request-strips.ts` preserves valid xAI custom-call item ids and
 repairs missing/invalid ids from a stable digest of the JSON-encoded `(call_id, name, input)`
 string tuple. Incomplete tuples remain unchanged, and call/result pairing uses the original call id.
@@ -128,7 +172,7 @@ Other destinations retain their existing item-id behavior, including OpenAI `sto
 for the raw `/v1/models` list. It preserves the supplied ladder and labels, selecting the
 configured default when present and otherwise medium, high, then the first tier. An empty ladder
 emits no Grok effort fields; native and routed rows use this same projection from
-`src/server/index/serve-options.ts`. `tests/providers/xai/grok-models-effort-list.test.ts`
+`src/server/index/serve-options.ts`. tests/providers/xai/grok-models-effort-list.test.ts
 covers the HTTP discovery contract.
 
 Grok's Responses path shares `src/responses/apply-patch-envelope.ts` for freeform restoration.
@@ -148,8 +192,10 @@ The shared Responses path follows the [bounded multipart recovery contract](../s
   call items fold pending reasoning into the same turn.
 - **Grok CLI credential ownership:** `source:"local-cli"` xAI credentials re-read
   `~/.grok/auth.json` (read-only) before any refresh and adopt a newer usable generation with
-  zero IdP calls (`shouldAdoptGrokGeneration`, later-expiresAt authority); an IdP refresh
-  detaches the credential to `source:"oauth"`.
+  zero IdP calls (`shouldAdoptGrokGeneration`, later-expiresAt authority) only when the file
+  proves the same user, or neither side names a user and the row is active. A named row does not
+  absorb a file that names someone else or names nobody. An IdP refresh detaches the credential
+  to `source:"oauth"`.
 - **Browser login callback:** Grok's browser login uses the shared `OAuthCallbackFlow` listener
   on a per-provider FIXED loopback port, so every response it sends closes its connection. A
   retired flow that kept a pooled socket would capture the NEXT login's callback and reject it
@@ -198,13 +244,15 @@ The shared Responses path follows the [bounded multipart recovery contract](../s
   polls that ID and requires its own successful completion. Cancellation with an xAI flow ID targets only that attempt; malformed IDs are rejected and unknown or successfully completed IDs do not affect a later flow. Discovery HTTP 429/5xx and network failures classify as `provider_unreachable`. An older proxy without an ID cannot
   safely support the waiting CLI path. The inherited browser-callback, code-exchange
   and refresh requests keep the runtime's default redirect policy. Regression coverage:
-  `tests/providers/xai/xai-device-login.test.ts`, `tests/oauth/oauth-login-cli-errors.test.ts`,
-  `tests/oauth/oauth-code-login.test.ts`.
+  tests/providers/xai/xai-device-login.test.ts, tests/oauth/oauth-login-cli-errors.test.ts,
+  tests/oauth/oauth-code-login.test.ts.
 - **Two-lock refresh transaction:** per-provider+account intent lock held across the IdP
   exchange plus a short global store-write lock + async mutation funnel around every
   `auth.json` load-merge-persist (`src/oauth/store.ts`); generation-guarded persist
-  (`expectedGeneration` ??superseded adoption), conditional `needsReauth`, bounded jittered
-  retry for transient token-endpoint failures.
+  (`expectedGeneration` ??superseded adoption), conditional `needsReauth`. A refresh retries
+  HTTP 429 with bounded jitter and sends its token once for every other failure, as the
+  [refresh token safety contract](generic-account-pool.md#refresh-token-safety) requires. Device
+  polling and the code exchange carry no refresh token and keep their own retry rules.
   Newly created legacy-store recovery copies follow the [backup ownership contract](../config.md#restore);
   an ownership-registration failure (a `false` return or thrown error) warns without discarding downgrade recovery.
 - **Reactive 401 replay:** both the adapter recovery loop and native Responses passthrough branch
@@ -244,8 +292,8 @@ byte-identical payloads pass through unchanged.
 - **Authentication:** `Authorization: Bearer <xai OIDC access token>` + `X-XAI-Token-Auth: xai-grok-cli`. No cookies required.
 - **Safety & Idempotency:** `src/grok/reset-coupon-ledger.ts` serializes open, claim, and settlement under the shared config mutation transaction. A durable atomic `open` → `attempted` claim admits exactly one request before upstream dispatch. The streamed atomic writer flushes the temporary file before rename; the coupon ledger additionally requires a successful POSIX parent-directory flush before admitting dispatch. A flush error refuses redemption even if the renamed claim is already visible. Windows retains mandatory file flush and the shared writer’s platform limitation for directory flush. Version-two opens prove pre-dispatch state. Version-one `open` records and `failed` records with `redeem_failed` are read as uncertain attempts; definitive terminal outcomes retain their replay. Subsequent writes use version two. Settlement checks the expected state, account and token in the same transaction: preflight refusals settle only `open`, confirmed redemption settles only `attempted`, and terminal records are immutable. A late refusal inspects the winner in the same config mutation transaction: an identity-matching definitive terminal result is replayed as HTTP 200 with its original code, token and settlement timestamp; an unresolved or identity-mismatched winner returns `operation_state_changed`. Neither path replaces the winner’s record. A lost atomic claim reads the durable winner under the config mutation transaction: a matching definitive outcome uses the same replay response; an unresolved or identity-mismatched operation, or a failed read of the winner, returns `attempt_in_progress`, without another redemption. After a confirmed redemption, only a `ConfigMutationLockError` caused by `SQLITE_BUSY` permits up to five local settlement attempts with four 20 ms waits; any other error or a changed state/account/token stops immediately. Redemption is never retried. Existing operations replay even at the 256-record capacity; records expire after the 30-day retention window. Unreadable or malformed ledgers refuse new dispatch and preserve their bytes. Supplied token IDs are validated as non-empty strings before credential reads or journal opening. Within retention, omitted-account same-ID retries recover the recorded account; executable open retries without a token reuse the recorded token. Explicit identity mismatches still refuse.
 - **Uncertain attempts:** An unconfirmed transport response retains an `attempted` claim and returns HTTP 502 with `attempt_unresolved` and the effective operation ID. A failed settlement never permits dispatch again: the claim or a terminal record already made visible by rename remains the retry authority. A recent attempt returns `attempt_in_progress`; after 90 seconds, reconciliation inspects the remaining-reset list without redeeming again. Every unconfirmed attempt stays `attempt_unresolved`, whether its token is listed, missing, expired or of unknown validity. Availability cannot identify which request consumed a coupon. Only a confirmed redemption response establishes success; neither a stale timestamp nor a listed token proves the original request cannot still complete. A redemption or inspection reply is confirmed only when `decodeGrpcWebResponse` reports `framingComplete` (no unknown flag, partial header, or frame after the trailer) and every collected `statusValues` entry is the same decimal status; anything else throws `no confirmed gRPC status`; for a redemption the route maps that to 502 `attempt_unresolved` with the claim left `attempted`.
-- **Pre-open refusals (#6897):** Once a caller supplies an operation ID, the route validates it before the token and keeps the caller on it. `preOpenRefusal` returns 409 `attempt_in_progress` with the ID for an invalid token, unknown account, or failed omitted-account lookup, since a concurrent holder may own the operation. A definitive `auth_failed` goes through `refuseGrokResetCouponBeforeOpen`, which replays an existing record only under the same token binding as a normal replay and reserves an absent ID as `failed` with the requested token under the config mutation lock with the same retention pruning and 256-record capacity as an open. Ledger open failure returns 503 `ledger_unavailable` with the ID, and an open refused for capacity returns 503 `capacity` with the ID when the caller supplied one, because the ID could not be reserved. Records coded `attempt_mark_failed`, `operation_token_mismatch`, `ledger_unavailable` or `capacity` are never replayed as definitive. Initial replay replays only outcomes accepted by `isTerminalGrokCouponReplay`; other recorded states return 409 `attempt_unresolved`. Claim-write and settlement exceptions return the uncertain response, and a failed remaining-reset list first settles the unclaimed operation as `fetch_resets_failed`. Migration deletes the code from a version-one `attempted` record, and an `open` or `attempted` record that still carries a code is rejected as malformed with its bytes preserved. The CLI exits nonzero for any settled code other than `redeemed` and prints the preserve `--operation-id` hint for unconfirmed or unrecognized codes.
-- **Surfaces:** `ocx account grok-reset-coupons` in the terminal, and the dashboard at Providers > xAI Grok > Accounts, where each OAuth row carries a ticket badge with its remaining count and opens a redemption dialog (`gui/src/hooks/useGrokResetCoupons.ts`, `gui/src/components/provider-workspace/GrokResetCoupons.tsx`). The dashboard reads one `GET /api/grok/reset-coupons` per account with at most three in flight, always sends an explicit `tokenId` and a client-minted `operationId`, and treats redemption truth as the settled `code` rather than HTTP 200; a replayed *failure* returns 200 with `replayed: true`. The CLI also mints its operation ID before sending and includes same-ID retry guidance on uncertain delivery, including `operation_state_changed` responses. After transport rejection, an unknown-outcome response, or a concurrent confirmation while the original POST is pending, the dashboard retains the original attempt in its account controller across modal close/reopen. An `operation_state_changed` response retains the original attempt as uncertain. The modal derives uncertainty from the controller so a confirmed success or definitive failure retires the active attempt and clears the matching hold before any refresh GET is awaited, including in a reopened modal. Completion of an older request cannot retire a newer active attempt. Refresh is GET-only and does not authorize another consume POST. A definitive failure clears only the matching speculative pending hold, allowing a new explicitly confirmed operation; real unknown outcomes remain held. Holds live in one module-level store shared by every hook instance (`useSyncExternalStore`) and are mirrored to `sessionStorage` under `ocx.grok-coupon-holds.v1`, keyed by API base and account; the in-memory map stays authoritative when storage is unavailable, and hydration accepts only entries with a non-empty token and a UUIDv4 operation ID, and fills only keys with no in-memory hold, so a stored entry never replaces a live hold. The pending hold is written before the POST, so a remount or reload during dispatch cannot mint a second operation, and a clear only removes the hold whose `operationId` matches. Holds last for the browser tab session, not across browser restarts. The client treats `attempt_mark_failed`, `operation_token_mismatch`, and `ledger_unavailable`/`capacity` with an `operationId` as unresolved alongside the existing codes, and a 200 reply counts as definitive only when its settled code is one the ledger records as an outcome (`redeemed`, `auth_failed`, `fetch_resets_failed`, `no_coupons_available`, `coupon_unavailable`, `token_unresolved`); any other code keeps the hold, and the CLI applies the same allowlist. The backend preserves an uncertain attempt and never blindly dispatches the same operation again.
+- **Pre-open refusals (#6897):** Once a caller supplies an operation ID, the route validates it before the token and keeps the caller on it. `preOpenRefusal` returns 409 `attempt_in_progress` with the ID for an invalid token, unknown account, or failed omitted-account lookup, since a concurrent holder may own the operation. A definitive `auth_failed` goes through `refuseGrokResetCouponBeforeOpen`, which replays an existing record only under the same token binding as a normal replay and reserves an absent ID as `failed` with the requested token under the config mutation lock with the same retention pruning and 256-record capacity as an open. Ledger open failure returns 503 `ledger_unavailable` with the ID, and an open refused for capacity returns 503 `capacity` with the ID when the caller supplied one, because the ID could not be reserved. Records coded `attempt_mark_failed`, `operation_token_mismatch`, `ledger_unavailable` or `capacity` are never replayed as definitive. Initial replay replays only outcomes accepted by `isTerminalGrokCouponReplay`; other recorded states return 409 `attempt_unresolved`. Claim-write and settlement exceptions return the uncertain response, and a failed remaining-reset list first settles the unclaimed operation as `fetch_resets_failed`. Migration deletes the code from a version-one `attempted` record, and an `open` or `attempted` record that still carries a code is rejected as malformed with its bytes preserved.
+- **Surfaces:** The terminal command `ocx account grok-reset-coupons` inspects inventory; only a current human dashboard session can redeem. In the dashboard at Providers > xAI Grok > Accounts, each OAuth row carries a ticket badge with its remaining count and opens a redemption dialog (`gui/src/hooks/useGrokResetCoupons.ts`, `gui/src/components/provider-workspace/GrokResetCoupons.tsx`). The dashboard reads one `GET /api/grok/reset-coupons` per account with at most three in flight, always sends an explicit `tokenId` and a client-minted `operationId`, and treats redemption truth as the settled `code` rather than HTTP 200; a replayed *failure* returns 200 with `replayed: true`. After transport rejection, an unknown-outcome response, or a concurrent confirmation while the original POST is pending, the dashboard retains the original attempt in its account controller across modal close/reopen. An `operation_state_changed` response retains the original attempt as uncertain. The modal derives uncertainty from the controller so a confirmed success or definitive failure retires the active attempt and clears the matching hold before any refresh GET is awaited, including in a reopened modal. Completion of an older request cannot retire a newer active attempt. Refresh is GET-only and does not authorize another consume POST. A definitive failure clears only the matching speculative pending hold, allowing a new explicitly confirmed operation; real unknown outcomes remain held. Holds live in one module-level store shared by every hook instance (`useSyncExternalStore`) and are mirrored to `sessionStorage` under `ocx.grok-coupon-holds.v1`, keyed by API base and account; the in-memory map stays authoritative when storage is unavailable, and hydration accepts only entries with a non-empty token and a UUIDv4 operation ID, and fills only keys with no in-memory hold, so a stored entry never replaces a live hold. The pending hold is written before the POST, so a remount or reload during dispatch cannot mint a second operation, and a clear only removes the hold whose `operationId` matches. Holds last for the browser tab session, not across browser restarts. The client treats `attempt_mark_failed`, `operation_token_mismatch`, and `ledger_unavailable`/`capacity` with an `operationId` as unresolved alongside the existing codes, and a 200 reply counts as definitive only when its settled code is one the ledger records as an outcome (`redeemed`, `auth_failed`, `fetch_resets_failed`, `no_coupons_available`, `coupon_unavailable`, `token_unresolved`); any other code keeps the hold. The backend preserves an uncertain attempt and never blindly dispatches the same operation again.
 
 Usage consumers preserve positive incomplete-history metadata as specified in [usage accounting](../dashboard-and-usage.md#usage-accounting); readable totals are not represented as a complete ledger. Upstream API-key usage follows the [physical-attempt account attribution contract](../dashboard-and-usage.md#upstream-key-account-attribution), independently of subscription quota observations.
 
@@ -277,7 +325,7 @@ Devin CLI credential path composition in `src/oauth/devin/cli-import.ts` follows
 
 [Anthropic seed image metadata](../runtime.md#capability-aware-image-admission) is provider-scoped; xAI model metadata and transport behavior remain unchanged.
 
-Provider-scoped catalog hints remain isolated by provider in `src/providers/registry/entries-core.ts`. The
+Provider-scoped catalog hints remain isolated by provider in `data/providers/registry.v1.json`. The
 OpenCode Go `deepseek-v4.1-flash` 1,048,576-token context hint does not change xAI model metadata or
 transport behavior.
 The first-party DeepSeek `deepseek-flash` native `text`/`image` declaration is likewise scoped to
@@ -290,7 +338,7 @@ metadata or routing.
 The Crusoe fixed-key registry row, discovery predicate, effort ladder, and input-modality map are
 also provider-scoped and do not alter xAI model metadata, OAuth routing, or wire behavior.
 
-The Opper pool seeds in `src/providers/registry/entries-extended.ts` are also provider-scoped and
+The Opper pool seeds in `data/providers/registry.v1.json` are also provider-scoped and
 do not alter xAI discovery, model metadata, or transport behavior.
 
 Native Chat applies qualifying effort ceilings independently of model pins; pin selection precedes the cap and only pins or cap rewrites enter wire mapping. The [catalog effort contract](../catalog.md#ultra-reasoning-level) records the V1/compaction exemptions and caller-preservation boundary.
@@ -345,8 +393,8 @@ upstream `model` echo (`grok-4.7-build-fast`, as plain turns already relay `grok
 translated deliveries answer with `grok-4.7`. Key auth never switches lanes, because build-fast is not
 on the public API, so it keeps priority processing. An explicit `xai/grok-4.7-build-fast` request, a
 `retainModels` entry or a combo target keeps working and stays visible where the user configured it.
-Regression coverage: `tests/providers/xai/grok-47-fast-model.test.ts`,
-`tests/providers/xai/grok-47-fast-model-wire.test.ts`.
+Regression coverage: tests/providers/xai/grok-47-fast-model.test.ts,
+tests/providers/xai/grok-47-fast-model-wire.test.ts.
 
 The upstream tier echo relays to the client on every Chat Completions delivery shape
 (`src/chat/outbound.ts` projections and `src/server/chat-native-sse.ts` chunks), matching

@@ -1,3 +1,4 @@
+import { discoverRuntimeCapabilities, RuntimeDiscoveryUnavailable } from "../server/runtime-discovery";
 import { execFileSync, spawn } from "node:child_process";
 import { isIP } from "node:net";
 import { existsSync } from "node:fs";
@@ -20,9 +21,9 @@ import type { UpdateRestartCandidate } from "./update-restart-candidate";
 import { INCOMPLETE_INSTALL_RECOVERY } from "./restart-failure";
 import { computeVersionSkew } from "./version-skew";
 import { createSupervisionLatch, inspectDesktopSupervision } from "../service/desktop-supervision.mjs";
-import { classifyUpdateRestartSystemdSupervision, probeUpdateRestartSupervision, resolveUpdateRestartSupervisor, runBoundedUpdateRestartSupervisor, UPDATE_RESTART_SYSTEMD_ARGS, type UpdateRestartSupervisionDeps } from "./update-restart-supervision";
+import { classifyUpdateRestartSystemdSupervision, linuxSystemdBooted, probeUpdateRestartSupervision, resolveUpdateRestartSupervisor, runBoundedUpdateRestartSupervisor, UPDATE_RESTART_SYSTEMD_ARGS, type UpdateRestartSupervisionDeps } from "./update-restart-supervision";
 
-export interface UpdateRestartChild { pid?: number; exitCode: number | null; signalCode: string | null }
+interface UpdateRestartChild { pid?: number; exitCode: number | null; signalCode: string | null }
 export interface UpdateRestartIo {
   inspectSupervision?: typeof inspectDesktopSupervision;
   now(): number;
@@ -41,10 +42,10 @@ export interface UpdateRestartIo {
 }
 const ELIGIBILITY_REASONS = ["windows", "unsupported_platform", "foreground", "service", "shared_or_client",
   "package_tree_fenced", "unverifiable_ancestry", "target_changed", "configuration_changed", "desktop", "blank_runtime_hostname"] as const;
-export type UpdateRestartEligibilityReason = (typeof ELIGIBILITY_REASONS)[number];
+type UpdateRestartEligibilityReason = (typeof ELIGIBILITY_REASONS)[number];
 
 /** Carries only a closed reason code across the eligibility/transport boundary. */
-export class UpdateRestartEligibilityError extends Error {
+class UpdateRestartEligibilityError extends Error {
   constructor(readonly reason: UpdateRestartEligibilityReason) { super("Update restart eligibility refused"); }
 }
 export type UpdateRestartResult = { ok: true; live: LiveProxy }
@@ -159,7 +160,7 @@ export async function runUpdateRestart(candidate: UpdateRestartCandidate, deadli
 }
 
 /** Sanitized, actionable text for each terminal update-restart code; it claims only what that phase proved. */
-export function describeUpdateRestartFailure(code: string, reason?: UpdateRestartEligibilityReason): string {
+function describeUpdateRestartFailure(code: string, reason?: UpdateRestartEligibilityReason): string {
   if (reason && (code === "update_restart_eligibility_failed" || code === "update_restart_stop_failed")) {
     const action = (() => {
       switch (reason) {
@@ -235,10 +236,13 @@ export function standalone(target: UpdateRestartCandidate["target"], deadlineAt:
   }
   catch { throw new UpdateRestartEligibilityError("service"); }
   const supervision = { ...deps.supervision, platform };
-  const managerCommand = resolveUpdateRestartSupervisor(supervision);
-  if (!managerCommand) throw new UpdateRestartEligibilityError("service");
-  if (probeUpdateRestartSupervision(deadlineAt, supervision, managerCommand) !== "inactive") throw new UpdateRestartEligibilityError("service");
-  const manager = inspectGuardedManagerTarget(target.pid, target.port, {
+  // Without systemd as init (a container under tini or a shell) no unit can own the proxy: there is no
+  // manager to resolve, probe or bind, and the parent-is-init check below still proves it is detached.
+  const noManager = platform === "linux" && !linuxSystemdBooted({ ...supervision, platform: deps.supervision?.platform ?? deps.platform });
+  const managerCommand = noManager ? null : resolveUpdateRestartSupervisor(supervision);
+  if (!noManager && !managerCommand) throw new UpdateRestartEligibilityError("service");
+  if (managerCommand && probeUpdateRestartSupervision(deadlineAt, supervision, managerCommand) !== "inactive") throw new UpdateRestartEligibilityError("service");
+  const manager = !managerCommand ? { kind: "absent" as const } : inspectGuardedManagerTarget(target.pid, target.port, {
     ...deps.manager, platform,
     launchctl: args => {
       const result = runBoundedUpdateRestartSupervisor(managerCommand, args, deadlineAt, supervision);
@@ -267,12 +271,12 @@ export function standalone(target: UpdateRestartCandidate["target"], deadlineAt:
 
 /** Production composition keeps stop/start side effects out of cli/index.ts. */
 /** Verify the new runtime record, its own proof, and an exact reread after attestation. */
-export async function observeUpdateRestartReplacement(candidate: UpdateRestartCandidate, deadline: number, childPid: number,
+async function observeUpdateRestartReplacement(candidate: UpdateRestartCandidate, deadline: number, childPid: number,
   deps: { findLive: typeof findLiveProxy; readRuntime: typeof readRuntimePort; attest: typeof observeAttestedUpdateReplacement } =
     { findLive: findLiveProxy, readRuntime: readRuntimePort, attest: observeAttestedUpdateReplacement }): Promise<LiveProxy | null> {
   const live = await deps.findLive({ deadlineAt: deadline, attempts: 1 });
   if (!live) return null;
-  if (live.pid !== childPid) throw new Error("update_restart_replacement_changed");
+  if (live.pid !== childPid || live.port !== candidate.target.port) throw new Error("update_restart_replacement_changed");
   const runtime = deps.readRuntime(childPid);
   if (!runtime?.attestationSecret || runtime.pid !== childPid || runtime.port !== candidate.target.port
     || !runtime.hostname || normalizeBindHostname(runtime.hostname) !== normalizeBindHostname(candidate.runtime.hostname) || runtime.siblingOfPort !== undefined) {
@@ -280,7 +284,20 @@ export async function observeUpdateRestartReplacement(candidate: UpdateRestartCa
   }
   const attested = await deps.attest({ target: { ...live, pid: childPid },
     secret: runtime.attestationSecret, version: candidate.cliVersion, deadlineAt: deadline });
-  if (JSON.stringify(deps.readRuntime(childPid)) !== JSON.stringify(runtime)) throw new Error("update_restart_replacement_changed");
+  const checkedRuntime = () => {
+    if (JSON.stringify(deps.readRuntime(childPid)) !== JSON.stringify(runtime)) throw new Error("update_restart_replacement_changed");
+    return runtime;
+  };
+  if (live.engine !== undefined || runtime.engine !== undefined) {
+    try {
+      await discoverRuntimeCapabilities(live, { timeoutMs: Math.min(4000, deadline - Date.now()), readRuntime: checkedRuntime });
+    } catch (error) {
+      if (!(error instanceof RuntimeDiscoveryUnavailable)) throw error;
+      checkedRuntime(); // A dropped read is retryable only while the same attested child owns the record.
+      return null;
+    }
+  }
+  checkedRuntime();
   return attested;
 }
 

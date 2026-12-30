@@ -1,7 +1,7 @@
 import type { UpstreamConditionEvidence } from "../../lib/upstream-condition";
 import { ownedAnthropicErrorPayload, ownedAnthropicErrorResponse, messagesOverflowPresentation, messagesRelayedOverflowPresentation } from "../../lib/messages-error-body";
 import { proxyMessagePresentation, markProxyError, isProxyError, hasProxyErrorMessage } from "../../lib/client-error-body";
-import { admitMessagesFailure, type MessagesFailureVerdictSink } from "../../claude/failure-verdict";
+import { admitMessagesFailure, collectedMessagesErrorStatus, collectedMessagesHeaders, messagesTerminalErrorPayload, messagesTerminalReplay, type MessagesTerminalReplay, type MessagesFailureVerdictSink } from "../../claude/failure-verdict";
 /**
  * AdapterEvent -> Anthropic Messages, without the internal Responses SSE (PF-09).
  *
@@ -19,25 +19,16 @@ import {
   isTranslatorBudgetExceededError,
   type TranslatorBudget,
 } from "../../lib/translator-budget";
-import { isTransientUpstreamStatus } from "../../lib/upstream-retry";
+import { applyReplayRefusalClientHeaders, applyTerminalRefusalClientHeaders, isTransientUpstreamStatus, replayRefusedStatus } from "../../lib/upstream-retry";
 import { UNDECLARED_TOOL_CALL_ERROR_CODE } from "../../lib/errors";
 import { encodeReasoningEnvelope } from "../../responses/reasoning-envelope";
 import { responsesUsage, webSearchAction } from "../../bridge/internal";
+import { collectAnthropicMessage as collectCanonicalAnthropicMessage } from "./messages-collector";
+import { collectAnthropicMessageResponse as collectMessagesResponse } from "./messages-response";
 import {
-  anthropicErrorBody,
-  anthropicErrorType,
-  isThroughputLimitText,
-  anthropicFailedStatus,
-  anthropicIncompleteOutcome,
-  anthropicUsage,
-  boundedReasoningIdentity,
-  collectAnthropicMessage,
-  isClaudeWebSearchToolName,
-  isContextOverflowError,
-  messageSnapshot,
-  sanitizeWebSearchInput,
-  sseFrame,
-  webSearchPairFromItem,
+  anthropicErrorBody, anthropicErrorType, anthropicFailedStatus, anthropicIncompleteOutcome, isThroughputLimitText, anthropicUsage,
+  boundedReasoningIdentity, isClaudeWebSearchToolName, isContextOverflowError,
+  messageSnapshot, sanitizeWebSearchInput, sseFrame, webSearchPairFromItem,
 } from "../../claude/outbound";
 import {
   encodeAdapterEventStream,
@@ -195,18 +186,18 @@ function createAnthropicMessageWriter(
     terminalDelivered = true;
   };
   // Transient upstream statuses become overloaded_error so Anthropic SDK clients back off.
-  const fail = (status: number, message: string, upstreamDerived = false, code?: string, local = false, contract?: "stream_incomplete" | "transport_failed", evidence?: UpstreamConditionEvidence) => {
+  const fail = (status: number, message: string, upstreamDerived = false, code?: string, local = false, contract?: "stream_incomplete" | "transport_failed" | "replay_refused" | "structured_output_not_conforming", evidence?: UpstreamConditionEvidence, replay?: MessagesTerminalReplay) => {
     if (terminated && (code !== "translation_buffer_limit" || terminalDelivered)) return;
     terminated = true;
     const type = code === "translation_buffer_limit" ? "request_too_large"
       : upstreamDerived && isTransientUpstreamStatus(status) ? "overloaded_error" : anthropicErrorType(status);
     const legacy = anthropicErrorBody(status, message, type, code);
-    const payload = ownedAnthropicErrorPayload({ status, type, code, evidence: evidence ?? { status, message }, contract,
+    const payload = messagesTerminalErrorPayload({ status, type, code, evidence: evidence ?? { status, message }, contract,
       overflow: messagesOverflowPresentation((legacy.error as Rec).message),
       condition: code === "context_length_exceeded" && isThroughputLimitText(message) ? "rate_limited" : undefined,
       ...(local ? { localError: markProxyError({ message }, proxyMessagePresentation(options.proxyErrorContext, message, { type: evidence?.type, code: evidence?.code ?? code })) } : {}),
-    });
-    const admitted = () => admitMessagesFailure(options.failureVerdictSink, payload, legacy);
+    }, replay);
+    const admitted = () => admitMessagesFailure(options.failureVerdictSink, payload, legacy, replay?.refusalCode, replay?.vetoStatus);
     if (code === "translation_buffer_limit") {
       releaseThinkingBuffer(open);
       if (open?.callId) budget.closeCall(open.callId);
@@ -399,7 +390,24 @@ function createAnthropicMessageWriter(
       if (terminal.status === "incomplete") {
         const outcome = anthropicIncompleteOutcome(terminal.incomplete?.reason, terminal.incomplete?.message);
         if ("stopReason" in outcome) finish(outcome.stopReason, terminal.usageOnWire ? responsesUsage(terminal.usage) : null);
-        else fail(529, outcome.failMessage, true, undefined, isProxyError(terminal), "stream_incomplete");
+        else {
+          const local = isProxyError(terminal);
+          const explicitVeto = terminal.incomplete?.retryable === false || terminal.retryable === false;
+          const replay = explicitVeto
+            ? messagesTerminalReplay({ code: outcome.code, type: outcome.type, status: outcome.status },
+              outcome.failMessage, true, outcome.status ?? 529, local)
+            : undefined;
+          fail(
+            outcome.status ?? 529,
+            outcome.failMessage,
+            outcome.upstreamDerived ?? true,
+            outcome.code,
+            local,
+            outcome.contract ?? "stream_incomplete",
+            undefined,
+            replay,
+          );
+        }
         return;
       }
       const error = (terminal.error ?? {}) as unknown as Rec;
@@ -408,15 +416,21 @@ function createAnthropicMessageWriter(
         return;
       }
       const message = typeof error.message === "string" ? error.message : "upstream request failed";
-      const deterministic = error.code === UNDECLARED_TOOL_CALL_ERROR_CODE;
+      const code = typeof error.code === "string" ? error.code : undefined;
+      const deterministic = code === UNDECLARED_TOOL_CALL_ERROR_CODE || code === "structured_output_schema_invalid";
       const transportFailure = isEncoderTransportFailure(terminal);
       const classified = transportFailure ? { ...error, code: "upstream_stream_error", status: 502 } : error;
       const overflow = isContextOverflowError(classified, message);
       const original = encoderOriginalErrorEvidence(terminal);
-      fail(anthropicFailedStatus(classified, message), message, !deterministic,
-        deterministic ? error.code as string : overflow ? "context_length_exceeded" : undefined,
-        hasProxyErrorMessage(options.proxyErrorContext, message, { type: typeof error.type === "string" ? error.type : undefined, code: typeof error.code === "string" ? error.code : undefined }), transportFailure ? "transport_failed" : undefined,
-        { ...(original ?? { message, type: typeof error.type === "string" ? error.type : undefined, code: typeof error.code === "string" ? error.code : undefined }), status: original?.status ?? anthropicFailedStatus(classified, message) });
+      const status = anthropicFailedStatus(classified, message);
+      const fields = { type: typeof error.type === "string" ? error.type : undefined, code };
+      const replay = messagesTerminalReplay({ ...classified, status: original?.status ?? error.status }, message,
+        (original ? original.retryable : terminal.retryable) === false || error.retryable === false, status,
+        proxyMessagePresentation(options.proxyErrorContext, message, fields) !== undefined);
+      fail(replay.status, message, !replay.refusalCode && !deterministic && !replay.withhold,
+        replay.refusalCode ?? (deterministic ? code : overflow ? "context_length_exceeded" : undefined),
+        hasProxyErrorMessage(options.proxyErrorContext, message, fields), replay.refusalCode ? "replay_refused" : transportFailure ? "transport_failed" : undefined,
+        { ...(original ?? { message, ...fields }), status: original?.status ?? status }, replay);
     },
     overflow() {
       fail(413, "upstream translation buffer exceeded the safe limit", false, "translation_buffer_limit", true);
@@ -440,60 +454,14 @@ export function encodeAnthropicMessageSse(
   );
 }
 
-/**
- * Fold an encoded Messages stream into the non-streaming client response, with the status
- * mapping the Messages ingress applied to its collected message: a translator overflow is 413,
- * a classified context rejection is 400; other error frames/unexpected failures stay 502.
- */
+/** Fold the encoded Messages stream through the encoder-owned collector. */
 export async function collectAnthropicMessageResponse(
   stream: ReadableStream<Uint8Array>,
   model: string,
   translatorBudget: TranslatorBudget,
   failureVerdictSink?: MessagesFailureVerdictSink,
 ): Promise<Response> {
-  let message: Rec;
-  const collectorVerdictSink: MessagesFailureVerdictSink = failureVerdictSink ?? {};
-  try {
-    message = await collectAnthropicMessage(stream, model, translatorBudget, collectorVerdictSink);
-  } catch (error) {
-    if (isTranslatorBudgetExceededError(error)) {
-      const legacy = anthropicErrorBody(413, error.message, "request_too_large", "translation_buffer_limit");
-      return ownedAnthropicErrorResponse({ status: 413, type: "request_too_large", code: "translation_buffer_limit",
-        evidence: { status: 413, message: error.message }, overflow: messagesRelayedOverflowPresentation("", legacy) }, legacy);
-    }
-    const message = error instanceof Error ? error.message : String(error);
-    const legacy = anthropicErrorBody(502, message, "api_error");
-    return ownedAnthropicErrorResponse({ status: 502, type: "api_error", evidence: { status: 502, message },
-      contract: "transport_failed", overflow: messagesRelayedOverflowPresentation("", legacy) }, legacy);
-  }
-  const legacy = collectorVerdictSink.collected ?? message;
-  const isError = legacy.type === "error";
-  const translatedError = isError && typeof legacy.error === "object"
-    ? (legacy as { error: { code?: unknown; message?: unknown } }).error
-    : undefined;
-  if (translatedError?.code === "translation_buffer_limit") {
-    const originalMessage = typeof translatedError.message === "string" ? translatedError.message : "upstream translation buffer exceeded the safe limit";
-    const legacy = anthropicErrorBody(413, originalMessage, "request_too_large", "translation_buffer_limit");
-    return ownedAnthropicErrorResponse({ status: 413, type: "request_too_large", code: "translation_buffer_limit",
-      evidence: { status: 413, message: originalMessage }, overflow: messagesRelayedOverflowPresentation("", legacy) }, legacy);
-  }
-  const baselineOverflow = isError && translatedError?.code === "context_length_exceeded";
-  const status = isError ? (baselineOverflow ? 400 : 502) : 200;
-  if (collectorVerdictSink.collectedErrorEvent && !collectorVerdictSink.collectedProjection) {
-    const error = (message.error ?? {}) as Rec;
-    const originalMessage = typeof error.message === "string" ? error.message : "";
-    const throughput = isThroughputLimitText(originalMessage);
-    message = ownedAnthropicErrorPayload({ status, type: typeof error.type === "string" ? error.type : undefined,
-      code: typeof error.code === "string" ? error.code : undefined,
-      evidence: { status, message: originalMessage },
-      overflow: messagesRelayedOverflowPresentation(JSON.stringify(message), message),
-      ...(error.code === "context_length_exceeded" && throughput ? { condition: "rate_limited" as const } : {}),
-    });
-  }
-  return new Response(JSON.stringify(message), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
+  return collectMessagesResponse(stream, model, translatorBudget, failureVerdictSink);
 }
 
 /** Non-streaming client: the encoded stream folded exactly as the Messages collector folds it. */

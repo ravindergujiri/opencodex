@@ -3,7 +3,7 @@
  * contract; this line is what a person or an orchestrator log shows when apply does not succeed.
  */
 const REASONS = {
-  "desktop-app-owned": "OpenCodex Desktop owns this installation; update it from the Desktop app.",
+  "desktop-app-owned": "OpenCodex Desktop owns this installation; update it from the Desktop app, or headlessly with ocx update --desktop (ocx update --desktop --check --json reports whether this host can).",
   "source-checkout": "this is a source checkout; update it with git pull and bun install.",
   "mise-managed": "mise owns this installation; update it with mise.",
   "installer-unknown": "no supported package manager could be identified as the owner of this installation; update it the way it was installed.",
@@ -12,11 +12,13 @@ const REASONS = {
   "cli-not-serving-install": "the running proxy is served by a different installation than this ocx.",
   "runtime-ownership-refused": "the runtime's owner does not permit replacing the package now, or the owner could not be determined.",
   "target-unresolved": "the requested version could not be resolved (it is not published, or the registry or package manager is unavailable).",
+  "state-restore-unfinished": "an earlier update did not finish putting the previous settings back. Run 'ocx start' to see which folder to check.",
   "downgrade-refused": "the requested version is older than the installed version.",
   "plan-changed": "the installation or runtime changed since the plan; plan again.",
   "deadline-passed": "the --not-after deadline has passed.",
   "update-in-flight": "another update is in progress.",
   "sync-in-progress": "a sync is in progress; retry when it finishes.",
+  "install-dir-not-writable": "this user cannot write the OpenCodex install folder; update it as that folder's owner (or from an elevated terminal), or reinstall it in a folder this user owns.",
 };
 
 const OUTCOMES = {

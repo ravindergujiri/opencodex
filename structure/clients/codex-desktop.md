@@ -19,13 +19,37 @@ evidence, because injection rewrites identical bytes.
 `src/cli/capabilities.ts` and `src/cli/system-command.ts` warn that unsaved client state
 may be lost and report which outcome happened.
 The unconfirmed path sends no restart request; JSON output preserves refused outcomes.
-`tests/codex-integration/codex-app-server-restart-service.test.ts` and
-`tests/clients/desktop-app-restart.test.ts` cover the decision.
+
+On macOS the explicit dashboard restart handles the default SSH control socket separately.
+The listener PID, its start time and the socket are rechecked before every signal.
+The request gives Codex five seconds to drain, sends a second TERM for Codex's forced
+shutdown, and after another three seconds uses SIGKILL only if the same server still owns
+the socket. It waits up to another 1.5 seconds to confirm exit after SIGKILL. Pinned Link
+Child calls can run unattended: they require observed idle state and send at most one TERM,
+waiting up to five seconds for exit. The idle probe reads loaded threads within the local
+RPC concurrency limit. A failed idle probe sends no signal (`withheld`); the pinned sync then
+stays successful and prints `ocx-fanout:restart-withheld:codex-busy`, which the Home maps to a
+skipped restart (`restart-skipped:child-busy`). Lock contention, an owner change and every
+unverified outcome still fail the pinned sync. Only a process whose `--listen` is the default
+control socket can be selected as the SSH server.
+The request verifies the replacement listener before reporting success; it reuses an SSH
+reconnect or starts Codex through its own daemon manager after the old process exits. The
+daemon-start invocation uses the standard Codex execution trust check.
+The dashboard skips non-bundle stdio servers and code-mode workers while selecting the
+default SSH server by control socket ownership. Explicit CLI catalog restarts preserve
+the existing matching process set outside the separately managed SSH listener.
+An SSH refusal leaves the catalog sync and local desktop restart decision in place. When
+the CLI cannot verify the SSH step, Unix listeners are excluded from its generic signal path.
+The response retains the pre-signal classifier reading and reports the SSH and local
+outcomes independently.
+
+tests/codex-integration/codex-app-server-restart-service.test.ts and
+tests/clients/desktop-app-restart.test.ts cover the decision.
 
 Under the test preload's `OCX_TEST_HOME_GUARD=1`,
 `src/codex/desktop-app-restart.ts` skips real restart without an injected executor.
 `src/cli/restart-scope.ts` reports that skip. `NODE_ENV=test` alone does not control
-this boundary. `tests/clients/desktop-app-restart.test.ts` covers the contract.
+this boundary. tests/clients/desktop-app-restart.test.ts covers the contract.
 The same function refuses with the `selection_mutation_busy` skipped reason while a cli-update
 worker holds admission through installer termination and readback: refusal precedes the restart lock, discovery, any app
 quit and the handoff, and a lock-acquisition throw still releases the shared gate. See the
@@ -54,7 +78,8 @@ launch refuses an already running app; it never quits an app or installs a watch
 Activation reads the final non-empty JSON line after trimming a BOM or preceding warnings. Invalid output and executor failures remain unverified, without automatic relaunch retries.
 The process probe and activation each use a fixed PowerShell script. They decode package inputs
 from base64-encoded UTF-8 JSON in the child environment.
-`tests/clients/desktop-compatibility-launch.test.ts` covers restart integration and the
+The process probe resolves current-user ownership by limited-query process-token SID with creation-time PID binding and keeps `GetOwner` only as the unreadable-token fallback; its output format and probe budget are unchanged.
+tests/clients/desktop-compatibility-launch.test.ts covers restart integration and the
 real Windows parser/COM service without launching the user's app.
 
 ## Certificate persistence
@@ -82,7 +107,7 @@ cmdlet in a session pays module discovery, which a cold profile turns into the w
 Both write the same blob format; neither puts secrets on a command
 line or falls back to plaintext. CurrentUser protects against other OS identities, not
 another process using the same credentials.
-`tests/clients/desktop-compatibility-authority.test.ts` covers persistence, refusal,
+tests/clients/desktop-compatibility-authority.test.ts covers persistence, refusal,
 a real Windows DPAPI round trip with synthetic data, a PowerShell-written key opening
 in-process, and the helper's cmdlet-free script on every platform.
 
@@ -107,20 +132,16 @@ exchange through `authorizeDesktop` in `gui/src/desktop-compatibility-api.ts`: P
 grant on `/api/codex/desktop-compatibility/authorization`, then GET on that same endpoint verifies
 Desktop scope. The existing browser session and credentials are retained before refreshing status
 and enabling actions. Authorization never submits a certificate/runtime mutation or changes auto-start.
-Both dashboard editions mount that same component: the classic overlay in
-`gui/classic/src/pages/codex-desktop-compatibility.tsx` resolves the step-up from `gui/src` through the
-overlay plugin, so `/classic/` offers the Desktop grant rather than the ordinary pairing form, which
-cannot issue Desktop scope. Either edition treats a `desktop_authorization_required` refusal of a
-certificate, runtime or startup-setting write as lost scope: the open confirmation closes, the
-actions and the auto-start switch disable, and the step-up becomes available again.
+The modern dashboard mounts the same component. A `desktop_authorization_required` refusal of a
+certificate, runtime or startup-setting write is treated as lost scope: the open confirmation closes,
+the actions and the auto-start switch disable, and the step-up becomes available again.
 Machine-session changes discard pending consent and disable actions until fresh authority is read.
 The startup-setting child synchronously aborts its own in-flight operation on a machine-session
 change and rejects late completions by generation. An interrupted preference operation stays
 uncertain until a fresh settings GET, independently of refreshed certificate authorization.
-`gui/tests/desktop-compatibility-panel.test.tsx`, `gui/tests/classic-desktop-compatibility-authorization.test.tsx`
-(which resolves the page through the classic overlay, not either file directly) and
-`tests/server/management-desktop-compatibility-routes.test.ts` cover the UI and real
-Desktop grant boundary for both loopback-issued and locally paired sessions.
+gui/tests/desktop-compatibility-panel.test.tsx and
+tests/server/management-desktop-compatibility-routes.test.ts cover the UI and real Desktop grant
+boundary for both loopback-issued and locally paired sessions.
 
 `ocx gui pair --desktop --origin <dashboard-origin>` uses the attested runtime and private-home
 one-use intent through a separately signed pairing path. `/api/codex/desktop-compatibility/authorization`
@@ -205,7 +226,7 @@ clears its observation and outputs, and excludes that stream from refresh. A fai
 activation identity check also invalidates the current trial. A verification result from an
 older binding or generation cannot invalidate a newer trial. Resuming correction requires
 another matched exhaustion observation and explicit activation; native cache refresh remains unconfirmed.
-Native identity verification also binds an opaque reader-local credential generation from a stable file-stat/content snapshot. Replacement, token rotation and A-to-B-to-A restoration invalidate pending identity checks and response correction; they require a fresh observation runtime. Neither credential hashes nor tokens appear in public status. `tests/clients/desktop-compatibility-native-identity.test.ts` exercises delayed verification and build-check races with synthetic auth files.
+Native identity verification also binds an opaque reader-local credential generation from a stable file-stat/content snapshot. Replacement, token rotation and A-to-B-to-A restoration invalidate pending identity checks and response correction; they require a fresh observation runtime. Neither credential hashes nor tokens appear in public status. tests/clients/desktop-compatibility-native-identity.test.ts exercises delayed verification and build-check races with synthetic auth files.
 Fresh identity checks, generation changes, unknown schemas and elapsed deadlines refuse
 correction. `usage-sse-controller.ts` preserves event metadata and original sequence IDs;
 records over its default 256 KiB cap pass through unchanged until the record delimiter,
@@ -225,9 +246,11 @@ The `routed-provider-capacity` activation scope is a standing alternative to tha
 exhausted ChatGPT account whose user routes turns to other OpenCodex providers. It needs the same
 account-wide consent and identity check but no exhaustion observation, and it has no trial
 deadline. Each eligible record is corrected only while `routed-capacity.ts` finds a configured,
-enabled provider other than the native ChatGPT forward provider whose provider quota report is not
-exhausted; it reads the dashboard's provider quota reports, so a provider without quota evidence
-never counts. Otherwise the original record passes. The runtime rechecks capacity every 30 seconds
+enabled provider other than the native ChatGPT forward provider with a non-exhausted quota report,
+or a route with a resolvable active API key for which OpenCodex has no quota probe. If a report
+exists, its exhaustion result takes precedence. A failed supported quota probe does not count as
+capacity. API routes retain the limits enforced by their upstream provider. Otherwise the
+original record passes. The runtime rechecks capacity every 30 seconds
 and closes bound usage streams when it changes, so the app reads a matching snapshot. A failed
 capacity read is not a change. The watch is bound to the activation generation, so each routed
 activation starts from a fresh baseline even when observation and a new activation both happen
@@ -235,7 +258,7 @@ between two ticks, and a read that finishes under another generation is discarde
 protected observations and later exhaustion do not end the policy; observation, Stop, an identity,
 package or routing change, and the certificate deadline do. The correction remains account-wide:
 GPT turns submitted while it is active still reach the exhausted account and fail upstream.
-`tests/clients/desktop-compatibility-routed-capacity.test.ts` covers the policy.
+tests/clients/desktop-compatibility-routed-capacity.test.ts covers the policy.
 
 `routing-binding.ts` records the server's actual bound data/companion ports. Shutdown
 unregisters only its matching owner. `routing-preflight.ts` verifies bounded native root
@@ -331,6 +354,33 @@ The status CLI verb remains deferred to this integration owner.
 OpenCodex client mode does not offer these controls because its local listener deliberately
 does not admit durable machine mutations through a dashboard bootstrap session.
 
+**Set up everything** (`runCompatibilitySetup`) is one confirmed click that sends, in order and only
+when status shows the step is missing, the same single POSTs as the individual buttons: prepare,
+trust, start, a settings write turning on both `startOnProxyStart` and `routedProviderUnlock`, then
+`apply` with `scope: "routed-provider-capacity"` (after an Observe that ends a running trial). Trust of
+an existing prepared certificate is bound to the fingerprint the user confirmed and refuses with
+`certificate_changed` if it differs; a certificate prepared by the same run binds the fingerprint read
+right after preparation. Setup succeeds only when the final runtime is running routed, otherwise it
+fails with `setup_incomplete`. Nothing is retried: a failure needs a status refresh, then a new
+confirmed click, which resumes after the last completed step.
+A failure after the settings write throws `CompatibilitySetupError`, which carries the preferences
+the server confirmed and one certificate and runtime read (GETs only). The panel publishes both and
+shows them as separate results, saved for the next proxy start and the current service state, so a
+refused or unconfirmed routed activation does not hide that the preferences were saved.
+
+The startup setting row has a routed toggle whose enable path needs its own consent checkbox, discarded
+on a machine-session change. It saves the preference, then `syncRoutedRuntime` moves a running service
+into the routed policy (or back to observation when turned off). If the save succeeded but the runtime
+step did not, a refresh reads both settings and runtime and, while they disagree, offers a runtime-only
+retry; the settings POST is never replayed.
+
+The panel reports ready, and folds the pairing card into a collapsed section, only when the certificate
+is trusted, the service runs routed now, and both startup preferences are saved. That describes the
+current runtime plus the saved intent: the next proxy start resumes the routed policy without action
+only when startup observation starts (its prerequisites and readiness hold) and the routed activation
+is accepted; otherwise the proxy warns as described under "Proxy startup preference". Interactive
+panel actions, including Open Codex, still need a valid Desktop authorization.
+
 `gui/src/desktop-compatibility-api.ts` projects public status and issues one POST per action through
 `fetchDesktopSession` in `gui/src/api.ts`, bypassing automatic renewal, admin fallback and replay.
 `gui/src/pages/desktop-compatibility-authorization.tsx` exchanges a code once, validates Desktop scope,
@@ -367,12 +417,15 @@ off with a generic diagnostic; shutdown cancels this optional wait without delay
 observation starts, startup activates the `routed-provider-capacity` policy with account-wide
 consent; a refusal or activation error leaves observation running and warns that only the policy
 did not start, with the refusal reason or a generic `activation-failed` code. It changes
-nothing when observation does not start, and the dashboard startup toggle preserves it.
+nothing when observation does not start. The dashboard's auto-start switch omits the field and
+preserves it; the dashboard's routed switch saves it and then changes a running service's mode
+(see Dashboard controls).
 
 `service.ts` shares one runtime between startup and management. Server shutdown retains
 the asynchronous teardown, waits for in-flight startup, and prevents a late start after stop.
 The saved preference does not launch Codex, enroll or renew certificates, or resume a trial.
-The dashboard's startup toggle changes only this next-process preference. Its settings API
+A settings write changes only these next-process preferences; the auto-start switch does nothing
+else, and only the routed switch follows its write with a live mode change. The settings API
 requires local GUI provenance, explicit boolean intent and a revision of the displayed field.
 `startup-settings.ts` uses the existing config mutation lock/rebase writer, then reads back
 the real file. Unrelated concurrent fields survive. `adoptPersistedDesktopCompatibility`
@@ -380,3 +433,5 @@ updates only this field and its live comparison baseline, so a later unrelated s
 undo the committed preference or overwrite newer disk edits. Publication-side errors remain
 errors, with verified disk state adopted rather than speculative rollback or request replay.
 Invalid/missing configuration cannot be recreated by toggling this setting.
+
+The desktop usage compatibility identity accepts the personal plus, pro, prolite and promax plans. Workspace, free and unknown plans remain ineligible for usage rewriting.

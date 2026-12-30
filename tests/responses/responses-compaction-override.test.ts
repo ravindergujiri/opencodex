@@ -491,18 +491,20 @@ describe("manual compaction reuses existing handlers", () => {
     };
     settings.compactionRouting = { model: "openai-apikey/gpt-5.6-luna", reasoningEffort: "low" };
     settings.compactionAdditionalInstructions = "custom summary prompt";
+    settings.autoSpeed = { enabled: true };
     const calls: Array<{ url: string; body: Record<string, any> }> = [];
     globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
       calls.push({ url: String(input), body: JSON.parse(String(init?.body)) });
       return Response.json({ output: [{ type: "compaction", encrypted_content: "native-summary" }] });
     }) as typeof fetch;
-    const input = { ...body(false), model: "openai-apikey/gpt-6-astra" };
+    const input = { ...body(false), model: "openai-apikey/gpt-6-astra", service_tier: "auto" };
     const response = await handleResponsesCompact(request(input, "manual", "responses/compact"), settings, { model: "", provider: "" });
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ output: [{ type: "compaction", encrypted_content: "native-summary" }] });
     expect(calls).toHaveLength(1);
     expect(calls[0]!.url).toBe("https://api.openai.com/v1/responses/compact");
     expect(calls[0]!.body.model).toBe("gpt-5.6-luna");
+    expect(calls[0]!.body.service_tier).toBeUndefined();
     expect(calls[0]!.body.reasoning).toBeUndefined();
     expect(JSON.stringify(calls[0]!.body)).not.toContain(settings.compactionAdditionalInstructions);
     expect(JSON.stringify(calls[0]!.body)).not.toContain("CONTEXT CHECKPOINT COMPACTION");
@@ -811,8 +813,6 @@ describe("compaction routing triggers", () => {
 
   test.each(["v1", "v2"])("%s: a named auto trigger is what releases the canonical OpenAI compaction reservation", async version => {
     const settings = config();
-    // An enabled canonical provider is the condition #2901 left in place: a bare native
-    // compaction model stays reserved for it, and #5012 hit that while its quota was gone.
     settings.providers.openai = {
       adapter: "openai-responses", authMode: "forward", codexAccountMode: "direct",
       baseUrl: "https://chatgpt.com/backend-api/codex",
@@ -838,9 +838,6 @@ describe("compaction routing triggers", () => {
     expect(calls.every(call => call.url.startsWith("https://gateway.example"))).toBe(true);
     expect(calls[0]!.model).toBe("cheap");
 
-    // Without the opt-in the reservation still owns the bare native compaction model. Asserting
-    // the route directly, rather than only the absence of a gateway call, keeps this half from
-    // passing on a regression that fails before reaching any upstream at all.
     calls.length = 0;
     delete settings.compactionRouting;
     expect(routeCompactionModel(settings, "gpt-5.6-luna").providerName).toBe("openai");
@@ -912,7 +909,6 @@ describe("hosted search history at the compaction boundary", () => {
         globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
           const outbound = JSON.parse(String(init?.body));
           calls.push(outbound);
-          // Reproduce the observed rejection of hosted history without its tool declaration.
           if (!outbound.tools && outbound.input.some((item: any) => item.type === "web_search_call")) {
             return Response.json({ error: { type: "invalid_request_error", message: "Hosted history requires web_search tools" } }, { status: 400 });
           }

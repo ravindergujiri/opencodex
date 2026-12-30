@@ -17,12 +17,12 @@
  * a tool is not the same as being able to run it.
  */
 import type { OcxConfig } from "../types";
-import { AUTH_SLOT_MODELS, type SidecarAuthState } from "../sidecar/auth";
+import { AUTH_SLOT_MODELS, isCodexAuthSlotModel, type SidecarAuthState } from "../sidecar/auth";
 import type { SidecarCandidate } from "../sidecar/candidates";
 import { getAccountSet } from "../oauth/store";
 import type { WebSearchBackendId } from "./index";
 
-export interface WebSearchBackendDescriptor {
+interface WebSearchBackendDescriptor {
   backend: WebSearchBackendId;
   /** Liveness signal for this backend (auth presence for the shipped two). */
   isActive(auth: SidecarAuthState, config: OcxConfig): boolean;
@@ -104,5 +104,5 @@ export function webSearchSidecarCandidates(
 
 /** True when the id is one of the fixed auth-slot models (#2188 write-gate exception). */
 export function isWebSearchAuthSlotModel(id: string): boolean {
-  return id === AUTH_SLOT_MODELS.codex || id === AUTH_SLOT_MODELS.anthropic;
+  return isCodexAuthSlotModel(id) || id === AUTH_SLOT_MODELS.anthropic;
 }

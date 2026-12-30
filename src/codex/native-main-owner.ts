@@ -8,14 +8,15 @@ import {
   openStableLockFile,
   type StableLockFile,
 } from "./native-main-lock-file";
+import { openWithSecretRepair } from "../lib/windows-secret-repair";
 import type { NativeProfileContext } from "./native-profile-store";
 import { NativeProfileError } from "./native-profile-types";
 import { invalidateRetainedNativeMainLogin } from "./native-main-credentials";
 
-export const NATIVE_MAIN_OWNER_RETRY_MS = 250;
+const NATIVE_MAIN_OWNER_RETRY_MS = 250;
 export const NATIVE_MAIN_OWNER_DB = ".opencodex-native-main.owner.sqlite";
 
-export type NativeMainOwnerUnavailableReason = "lock-unavailable" | "unsupported-filesystem";
+type NativeMainOwnerUnavailableReason = "lock-unavailable" | "unsupported-filesystem";
 
 export type NativeMainOwnerSnapshot =
   | { status: "acquiring"; homeId: string }
@@ -146,7 +147,7 @@ async function prepareOwnerDatabase(entry: OwnerEntry): Promise<void> {
   let file: StableLockFile | undefined;
   let database: Database | undefined;
   try {
-    file = openStableLockFile(entry.lockPath, entry.options.platform);
+    file = await openWithSecretRepair(entry.lockPath, () => openStableLockFile(entry.lockPath, entry.options.platform));
     database = new Database(entry.lockPath, { create: true });
     // The resolved platform is threaded into the DEFAULT hardener for the same
     // reason the claim path does it: otherwise a test that forces `platform`
@@ -328,7 +329,7 @@ export function nativeMainOwnerHomesOpenAtOrBelow(root: string): string[] {
   return open;
 }
 
-export function assertNativeMainOwner(context: NativeProfileContext): void {
+function assertNativeMainOwner(context: NativeProfileContext): void {
   const entry = entries.get(context.homeId);
   if (entry?.snapshot.status === "held" && entry.database && !entry.closing) return;
   const unavailable = entry?.snapshot.status === "unavailable";

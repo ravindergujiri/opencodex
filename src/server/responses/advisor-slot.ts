@@ -1,4 +1,5 @@
 import { assistantReplayContent } from "../../responses/assistant-replay";
+import { messagesCarryThinkingReplay } from "../../responses/reasoning-envelope";
 /**
  * Core-owned registration slot for the optional advisor subsystem (src/advisor).
  *
@@ -40,6 +41,19 @@ import { clipAdvisorQuestion } from "./advisor-question";
 
 export const ADVISOR_TOOL_NAME = "advisor";
 
+export function removeAdvisorWorkerSystemNotice(
+  parsed: OcxParsedRequest,
+  messages: readonly OcxMessage[] = parsed.context.messages,
+): void {
+  const { systemPrompt = [], proxySystemPrompt = [] } = parsed.context;
+  const removed = new Set(proxySystemPrompt.filter(part => part.advisorToolName !== undefined
+    && systemPrompt[part.blockIndex] === part.suffix).map(part => part.blockIndex));
+  if (removed.size === 0 || messagesCarryThinkingReplay(messages)) return;
+  parsed.context.systemPrompt = systemPrompt.filter((_, index) => !removed.has(index));
+  parsed.context.proxySystemPrompt = proxySystemPrompt.filter(part => !removed.has(part.blockIndex))
+    .map(part => ({ ...part, blockIndex: part.blockIndex - [...removed].filter(index => index < part.blockIndex).length }));
+}
+
 export function advisorToolAllowed(
   parsed: OcxParsedRequest,
   advisorTool: Pick<OcxTool, "name" | "namespace"> = { name: ADVISOR_TOOL_NAME },
@@ -64,7 +78,6 @@ export function withoutAdvisorChoice(choice: OcxToolChoice | undefined, tools: r
 type AdvisorCallDisposition = "synthetic" | "stale" | "refused" | { clientWireName: string } | undefined;
 const ROOT_ADVISOR_ALIASES = toolChoiceAliases({ namespace: "functions", name: ADVISOR_TOOL_NAME });
 
-/** Resolve provider echoes before interpreting them as synthetic or caller-owned Advisor calls. */
 export function createAdvisorCallResolver(
   parsed: OcxParsedRequest,
   synthetic: boolean | "cooldown",
@@ -138,7 +151,6 @@ const MAX_LEG_THINKING_CHARS = 16 * 1_024;
 /** Outcome of one consultation, as the plan reports it to the guard. */
 export interface AdvisorConsultOutcome {
   ok: boolean;
-  /** Formatted, wrapper-marked advice text ready to hand to the worker. */
   content: string;
   isError: boolean;
   /** The consultation was cancelled by the caller (client abort) — not a provider failure. */
@@ -152,12 +164,9 @@ export interface AdvisorConsultOutcome {
 
 /** The structural plan the optional advisor subsystem registers per request. */
 export interface AdvisorPlan {
-  /** Synchronous admission: invalid question-only calls do not reserve a consultation. */
+  /** Live retry-window or task-budget state, including an allowance spent by a successful call. */
+  coolingDown?(parsed: OcxParsedRequest): boolean;
   shouldCountManualConsultation?(question: string | undefined): boolean;
-  /**
-   * Run one consultation for the current conversation state. Implementations own dedup,
-   * logging, and usage accounting; the guard only consumes the outcome.
-   */
   consult(
     parsed: OcxParsedRequest,
     reason: "manual",
@@ -228,7 +237,11 @@ export function createAdvisorSidecarStep(plan: AdvisorPlan, initiallyCoolingDown
           };
         }
       }
-      coolingDown ||= outcome.blocked === "cooldown";
+      // A successful call may spend the final allowance. Preserve its advice, but withdraw
+      // the tool before the worker continuation using the policy that is live after the await.
+      // A continuation replaying signed thinking keeps its declared catalog (see below).
+      const spent = outcome.blocked === "budget" || plan.coolingDown?.(parsed) === true;
+      coolingDown ||= (outcome.blocked === "cooldown" || spent) && !messagesCarryThinkingReplay(parsed.context.messages);
       return { outcome, message: advisorToolResult(call.id, outcome) };
     },
     unavailableCallResult(id: string): OcxToolResultMessage {
@@ -374,14 +387,11 @@ export interface AdvisorGuardOptions {
   translatorBudget?: TranslatorBudget;
   /** Override heartbeat cadence (ms) for slow-consult tests. */
   heartbeatIntervalMs?: number;
-  /** One bounded worker continuation re-dispatch (same machinery as the terminal guard). */
   continuation: (parsed: OcxParsedRequest) => AsyncIterable<AdapterEvent> | Promise<AsyncIterable<AdapterEvent>>;
+  /** Physical sends made by this request's continuations so far; see `GuardedEventStreamOptions`. */
+  continuationSends?: () => number;
 }
 
-/**
- * Wrap a worker event stream with advisor interception. Registered on the parsed request as
- * `_advisorGuard` by the sidecar planner; adapter delivery applies it when present.
- */
 export function createAdvisorStreamGuard(options: AdvisorGuardOptions): AsyncGenerator<AdapterEvent> {
   const guard = createAdvisorGuard(options.plan, options.heartbeatIntervalMs);
   return guard(options);
@@ -399,6 +409,9 @@ export function createAdvisorGuard(
     let accumulatedUsage: OcxUsage | undefined;
     let source: AsyncIterable<AdapterEvent> = options.firstEvents;
     const retention = new AdvisorRetention(options.translatorBudget);
+    let sendsBeforeLeg: number | undefined;
+    const legSent = (): boolean => sendsBeforeLeg === undefined || options.continuationSends === undefined
+      || options.continuationSends() > sendsBeforeLeg;
     try {
     while (true) {
       // A continuation or reused guard may have a narrower choice than the original turn.
@@ -425,7 +438,7 @@ export function createAdvisorGuard(
           // Non-streaming delivery has already parsed the response. Discard its suffix while
           // preserving the reported worker usage; never drain a live stream after a refusal.
           const terminal = event.type === "done" || event.type === "incomplete" || event.type === "error";
-          if (terminal) accumulatedUsage = retention.usage(accumulatedUsage, event.usage);
+          if (terminal) accumulatedUsage = retention.usage(accumulatedUsage, event.usage, legSent());
           if (options.translatorBudget) releaseTranslatedEvent(event, options.translatorBudget);
           if (terminal) {
             yield accumulatedUsage ? { ...bufferedRefusal, usage: accumulatedUsage } : bufferedRefusal;
@@ -493,7 +506,7 @@ export function createAdvisorGuard(
         } else if (event.type === "incomplete" || event.type === "error") {
           // A broken leg cannot safely anchor a continuation: surface the terminal as-is.
           if (pending) { pending = null; }
-          accumulatedUsage = retention.usage(accumulatedUsage, event.usage);
+          accumulatedUsage = retention.usage(accumulatedUsage, event.usage, legSent());
           yield accumulatedUsage ? { ...event, usage: accumulatedUsage } : event;
           return;
         } else {
@@ -526,14 +539,14 @@ export function createAdvisorGuard(
       if (!shouldIntercept) {
         // Plain leg: surface the terminal with merged usage from any earlier intercepted legs.
         if (terminalEvent) {
-          accumulatedUsage = retention.usage(accumulatedUsage, terminalEvent.usage);
+          accumulatedUsage = retention.usage(accumulatedUsage, terminalEvent.usage, legSent());
           yield accumulatedUsage ? { ...terminalEvent, usage: accumulatedUsage } : terminalEvent;
         }
         return;
       }
 
       // Consume this leg's done — the continuation replaces it.
-      accumulatedUsage = retention.usage(accumulatedUsage, terminalEvent?.usage);
+      accumulatedUsage = retention.usage(accumulatedUsage, terminalEvent?.usage, legSent());
       const continuationError = sidecar.beginLeg();
       if (continuationError) {
         yield accumulatedUsage ? { ...continuationError, usage: accumulatedUsage } : continuationError;
@@ -555,7 +568,9 @@ export function createAdvisorGuard(
         messages.push(retention.history(jsonUtf8Bytes(consulted.outcome) + jsonUtf8Bytes(call.id) + 256, () => consulted.message)!);
       }
 
-      const exhausted = sidecar.exhausted();
+      // Signed or redacted thinking binds the declared catalog: keep the tool, and let further
+      // calls receive refusals without a consultation; beginLeg still bounds the continuations.
+      const exhausted = sidecar.exhausted() && !messagesCarryThinkingReplay(messages);
       const tools = exhausted
         ? parsed.context.tools?.filter(tool => !tool.advisor && tool.name !== ADVISOR_TOOL_NAME)
         : parsed.context.tools;
@@ -565,13 +580,14 @@ export function createAdvisorGuard(
         context: { ...parsed.context, messages, tools },
         options: exhausted ? { ...parsed.options, toolChoice: withoutAdvisorChoice(choice, tools ?? [], sidecar.coolingDown()) } : parsed.options,
       };
+      if (exhausted) removeAdvisorWorkerSystemNotice(nextParsed);
       parsed = nextParsed;
-      // All replay owners were admitted while the raw leg was still live.
       held.length = legEvents.length = advisorCalls.length = 0;
       pending = null;
       terminalEvent = undefined;
       retention.releaseLeg();
       yield { type: "assistant_boundary" };
+      sendsBeforeLeg = options.continuationSends?.();
       try {
         source = await options.continuation(parsed);
       } catch (error) {

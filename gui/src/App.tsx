@@ -9,16 +9,16 @@ import { useSidebarUpdateBadge } from "./components/use-sidebar-update-badge";
 import { SidebarRailFoot } from "./components/sidebar-rail-foot";
 import { DesktopStarOnboarding } from "./components/desktop-star-onboarding";
 import { TelemetryConsentCard } from "./components/telemetry-consent-card";
-import { IconMenu, IconGlobe, IconPower, IconX, IconRefresh, IconHistory } from "./icons";
-import { switchDashboardEdition } from "./lib/dashboard-edition";
+import { IconMenu, IconGlobe, IconPower, IconX, IconRefresh } from "./icons";
 import { groupForPage, visibleGroupPages } from "./nav-groups";
 import { SidebarNav } from "./components/sidebar-nav";
 import { SectionSwitcher } from "./components/SectionSwitcher";
-import { useI18n, useT, LOCALES, localeDisplayName, type Locale, type TKey } from "./i18n/shared";
+import { useI18n, useT, LOCALES, localeDisplayName, type Locale, type TKey } from "./i18n/translation-context";
 import { Notice, Select, ToastNotice, type NoticeTone } from "./ui";
 import { bootstrapApiSession, configureApiTargets, DEVICE_PROOF_CHANGED_EVENT, hasApiSession, hasRememberedDashboardDevice, installApiAuthFetch, logoutApiSession, SESSION_CHANGED_EVENT, SESSION_UNAVAILABLE_EVENT, TARGET_CHANGED_EVENT } from "./api";
 import { apiBaseForPlane, apiTargetIdentity, ClientStateChangedError, discoverApiTargets, isConnectedRuntime, runtimeRoleFromDocument, standaloneApiTargets, type ApiTargets } from "./api-targets";
 import { createTargetDiscovery } from "./api-target-lifecycle";
+import { useRemoteWorkspaceAvailability } from "./use-remote-workspace-availability";
 import { ConnectPairingForm } from "./connect-pairing";
 import { validateRemoteLinkSession } from "./connect-pairing-transport";
 import { type Page } from "./app-routing";
@@ -37,7 +37,12 @@ import { ThemeSwitch, type ThemeMode } from "./components/theme-switch";
 import { ProxyControls } from "./components/ui-v2/proxy-controls";
 import { BrandMark } from "./components/ui-v2/brand-mark";
 import { MainTopStrip, SidebarTopStrip } from "./components/app-titlebar";
+import { RuntimeCompatibilityBanner } from "./components/runtime-compatibility-banner";
+import { installRuntimeWriteGuard } from "./runtime-compatibility";
+import { runtimeVersionLabel } from "./runtime-version-label";
+import { useRuntimeCompatibility } from "./use-runtime-compatibility";
 import { watchMacTitlebarMetrics, windowChromeHandlers } from "./lib/window-chrome";
+import { installHostVisibilityAttribute } from "./host-visibility";
 
 type Theme = ThemeMode;
 
@@ -53,6 +58,7 @@ const PAGE_TKEY: Record<Page, TKey> = {
   subagents: "nav.subagents",
   advisor: "nav.advisor",
   logs: "nav.logs",
+  sessions: "nav.sessions",
   usage: "nav.usage",
   storage: "nav.storage",
   remote: "nav.remote",
@@ -66,6 +72,7 @@ const API_BASE = import.meta.env.VITE_API_BASE || "";
 const INITIAL_TARGETS = standaloneApiTargets(API_BASE);
 configureApiTargets(INITIAL_TARGETS);
 installApiAuthFetch();
+installRuntimeWriteGuard();
 const THEME_KEY = "ocx-theme";
 
 const Dashboard = retryableLazy(() => import("./pages/Dashboard"));
@@ -76,6 +83,7 @@ const Models = retryableLazy(() => import("./pages/Models"));
 const Advisor = retryableLazy(() => import("./pages/Advisor"));
 const Subagents = retryableLazy(() => import("./pages/Subagents"));
 const Logs = retryableLazy(() => import("./pages/Logs"));
+const Sessions = retryableLazy(() => import("./pages/Sessions"));
 const Usage = retryableLazy(() => import("./pages/Usage"));
 const Storage = retryableLazy(() => import("./pages/Storage"));
 const CodexSet = retryableLazy(() => import("./pages/CodexSet"));
@@ -89,8 +97,7 @@ function RouteLoadingFallback(): ReactElement {
   return <div className="alert" role="status">{t("common.loading")}</div>;
 }
 
-
-export interface RemoteWorkspaceRouteProps {
+interface RemoteWorkspaceRouteProps {
   available: boolean;
   apiBase: string;
   hubOrigin: string;
@@ -114,11 +121,6 @@ function readStoredTheme(): Theme {
   return t === "light" || t === "dark" ? t : "system";
 }
 
-/*
- * The section switcher hides once only one member is left (Remote Workspace becoming
- * unavailable). If a switcher button had focus, hand it to this page's sidebar row when that
- * row is on screen, else to the main region, so keyboard focus never drops to <body>.
- */
 function focusAfterSwitcher(): void {
   const row = document.querySelector<HTMLElement>(".sidebar .nav-item.active");
   const box = row?.getBoundingClientRect();
@@ -137,10 +139,6 @@ function focusAfterSwitcher(): void {
 
 export default function App() {
   const { page, navigateToPage } = useAppRouteState();
-  /*
-   * App needs the Models tab for one reason only: the full-bleed combos modifier lives
-   * on `.main-inner`, which is App's element. Models owns every other tab concern.
-   */
   const [modelsTab, setModelsTab] = useState<ModelsTab>(readModelsTab);
   useEffect(() => {
     const syncModelsTab = () => setModelsTab(readModelsTab());
@@ -163,15 +161,9 @@ export default function App() {
   const [sharedSessionReady, setSharedSessionReady] = useState(() => hasApiSession("shared"));
   const [sharedSessionEpoch, setSharedSessionEpoch] = useState(0);
   const [hubPairingOpen, setHubPairingOpen] = useState(false);
-  const [remoteWorkspaceAvailableState, setRemoteWorkspaceAvailable] = useState(false);
   const [sessionLoggingOut, setSessionLoggingOut] = useState(false);
   const [starOnboardingSettled, setStarOnboardingSettled] = useState(false);
   const handleStarOnboardingSettled = useCallback(() => setStarOnboardingSettled(true), []);
-  /*
-   * Results from the two sidebar orbs used to be `alert()`, which the app's webview draws
-   * nowhere, so a refused stop and a completed one looked identical: nothing happened.
-   * The toast is portaled, so reporting from the shell costs the page no layout.
-   */
   const [actionFeedback, setActionFeedback] = useState<{ tone: NoticeTone; text: string } | null>(null);
   /** Bumped on every report so a repeated identical message restarts the dismiss timer. */
   const [feedbackRevision, setFeedbackRevision] = useState(0);
@@ -236,26 +228,13 @@ export default function App() {
   const sharedBase = apiBaseForPlane("shared", targets);
   const sharedTarget = apiTargetIdentity(targets);
 
-  useEffect(() => {
-    if (!sharedSessionReady) return;
-    const controller = new AbortController();
-    void fetch(`${sharedBase}/api/remote-workspace`, { signal: controller.signal, cache: "no-store" })
-      .then(response => response.ok ? response.json() as Promise<{ available?: unknown }> : Promise.reject(new Error("unavailable")))
-      .then(value => { if (!controller.signal.aborted) setRemoteWorkspaceAvailable(value.available === true); })
-      .catch(() => { if (!controller.signal.aborted) setRemoteWorkspaceAvailable(false); });
-    return () => controller.abort();
-  }, [page, sharedSessionReady, sharedBase]);
-  const remoteWorkspaceAvailable = sharedSessionReady && remoteWorkspaceAvailableState;
+  const remoteWorkspaceAvailable = useRemoteWorkspaceAvailability(sharedBase, sharedTarget.key, sharedSessionReady, page);
   // The sidebar row that owns this page, and the members its switcher may offer.
   const activeGroup = groupForPage(page);
   const sectionPages = activeGroup ? visibleGroupPages(activeGroup, { remoteWorkspaceAvailable }) : [];
   // Claude is a tab inside Connect: both pages render one Integrations shell under one
   // boundary, so moving between Claude and another Connect tab keeps drafts and focus.
   const shellPage: Page = page === "claude" ? "integrations" : page;
-  // A Hub can serve the dashboard on a public HTTPS origin without requiring an admin token.
-  // Such a request cannot mint the ordinary loopback session; only an operator-paired session
-  // can manage Remote Link. Pairing recovery therefore follows the actual runtime role and the
-  // RemoteLink authorization result, not the unrelated admin-token prompt policy.
   const hubPairingAvailable = page === "remote" && runtimeRoleFromDocument() === "hub";
   const remotePairingFormOpen = hubPairingAvailable && hubPairingOpen;
 
@@ -277,6 +256,7 @@ export default function App() {
   useEffect(() => {
     if (desktopMac && appRef.current) return watchMacTitlebarMetrics(appRef.current);
   }, [desktopMac]);
+  useEffect(() => installHostVisibilityAttribute(), []);
   const menuBtnRef = useRef<HTMLButtonElement>(null);
   // Menu search and row shortcuts live in SidebarNav; App only says how to show the rail
   // (expand the collapsed rail, open the phone drawer) and how to navigate.
@@ -351,7 +331,14 @@ export default function App() {
   const updateBadgeLabel = updateBadge.updateAvailable && updateBadge.latestVersion
     ? t("sidebar.updateAvailable", { version: updateBadge.latestVersion })
     : undefined;
-  const displayedVersion: string = healthPoll.data?.version ?? __APP_VERSION__;
+  const healthVersion = healthPoll.data?.version ?? null;
+  const compatibility = useRuntimeCompatibility({
+    enabled: targetsSettled,
+    hubKey: targets.connected && targets.shared.transport === "direct" ? sharedTarget.key : null,
+    hubReady: sharedSessionReady,
+    healthVersion,
+  });
+  const version = runtimeVersionLabel(compatibility, healthVersion, t);
   // The sidebar status follows the health check: a failed or missing health route is "Offline",
   // never a default "Online". Before the first answer it stays Online, as the page itself
   // loaded from this proxy.
@@ -398,10 +385,6 @@ export default function App() {
     return () => mq.removeEventListener("change", onChange);
   }, []);
 
-  // The sidebar control is on every page, including Models. Bumping an epoch on a
-  // settled restart lets the models tab re-read staleness without the two surfaces
-  // sharing a controller — the backend is already single-flight, so what is missing
-  // is invalidation, not mutual exclusion.
   const [codexRestartEpoch, setCodexRestartEpoch] = useState(0);
   const { restarting: codexRestarting, restart: handleCodexRestart } = useCodexRestart(sharedBase, {
     onSettled: () => setCodexRestartEpoch(epoch => epoch + 1),
@@ -422,15 +405,6 @@ export default function App() {
       formatUnknown: () => t("dash.stopUnknown"),
       mode: targets.connected ? "client" : "standalone",
     });
-    /*
-     * Only an accepted stop leaves the control pending, because the page is about to go
-     * away with the server. A refusal and an unknown both mean the user is still here and
-     * still looking at a running dashboard, so the control comes back either way.
-     *
-     * They are not reported the same, though. A refusal is the server's own answer and
-     * reads as a failure; an unknown is the absence of an answer, and claiming either
-     * success or failure there is the thing this lane exists to stop.
-     */
     if (outcome.status !== "accepted") {
       setStopping(false);
       report(outcome.message, outcome.status === "rejected" ? "err" : "warn");
@@ -448,17 +422,6 @@ export default function App() {
   const deviceForgetAvailable = hasRememberedDashboardDevice("shared");
   const endSessionLabel = t(deviceForgetAvailable ? "connection.forgetDevice" : "connection.sessionLogout");
 
-  /*
-   * The brand is the control users reach for first when they want out of a deep page,
-   * and it used to be an inert <div>: clicking the logo did nothing, so a user on
-   * #providers had no obvious way back to the first screen. It is a button now.
-   *
-   * One node, two mount points (mobile topbar and drawer head), so both become
-   * interactive from this single definition. `navigateToPage` is the deliberate-
-   * navigation helper the nav rows use — it pushes a history entry, so Back still
-   * returns to where the user came from — and closing the drawer is required because
-   * the second mount lives inside it.
-   */
   const brand = (
     <button
       type="button"
@@ -470,7 +433,7 @@ export default function App() {
     >
       <BrandMark className="ui-v2 brand-logo-v2 h-[24px] w-[27px]" label={t("app.logoAria")} />
       <span className="name">opencodex</span>
-      <span className="ver" title={displayedVersion}>v{displayedVersion}</span>
+      <span className={version.mismatch ? "ver ver--mismatch" : "ver"} title={version.title}>{version.text}</span>
     </button>
   );
   // The wide-screen strip carries the wordmark beside the collapse toggle; the version moves
@@ -550,14 +513,11 @@ export default function App() {
             style={{ flex: 1, minWidth: 0, width: "100%" }}
           />
         </div>
-        <button type="button" className="sidebar-orb" onClick={() => switchDashboardEdition("classic")}
-          aria-label={t("shellV2.uiClassic")} title={t("shellV2.uiClassicHint")}>
-          <IconHistory />
-        </button>
         {themeSwitch}
       </div>
       <SidebarGithubRow
         apiBase={sharedBase}
+        updateBadge={updateBadge}
         onOpenUpdate={() => {
           setNavOpen(false);
           if (openDesktopUpdatePage()) return;
@@ -567,8 +527,9 @@ export default function App() {
           setNavOpen(false);
           openDesktopCliPage();
         }}
-        version={<span className="sidebar-version" title={displayedVersion}>v{displayedVersion}</span>}
+        version={!version.mismatch && <span className="sidebar-version" title={version.title}>{version.text}</span>}
       />
+      {version.mismatch && <div className="sidebar-version-pair" title={version.title}>{version.text}</div>}
       {zoomManaged && (
         <div className="sidebar-meta-row">
           <DesktopZoomControl percent={desktopZoom.percent} canZoomIn={desktopZoom.canZoomIn}
@@ -692,6 +653,8 @@ export default function App() {
             exists even while the bar inside it does not. The browser dashboard keeps the
             bar as it was: no strip, no reserved row. */}
         {desktopShell ? <MainTopStrip>{quotaSummary}</MainTopStrip> : quotaSummary}
+        {/* Outside .main-inner, so a page change never remounts it. */}
+        <RuntimeCompatibilityBanner compatibility={compatibility} />
         {/*
           Combos is full-bleed, unlike every other surface, and it is reachable only as
           a Models tab. `.main-inner` is App's element, so App is the only place that
@@ -765,7 +728,8 @@ export default function App() {
                   {page === "subagents" && <Subagents key={sharedBase} apiBase={sharedBase} />}
                   {page === "advisor" && <Advisor key={sharedBase} apiBase={sharedBase} />}
                   {page === "logs" && <Logs apiBase={sharedBase} />}
-                  {page === "usage" && <Usage apiBase={sharedBase} connected={targets.connected || isConnectedRuntime()} apiKeyId={targets.apiKeyId} topology={targetError || (isConnectedRuntime() && !targets.connected) ? "unknown" : targets.usageTopology} />}
+                  {page === "sessions" && <Sessions key={sharedBase} apiBase={sharedBase} />}
+                  {page === "usage" && <Usage apiBase={sharedBase} transport={targets.shared.transport} connected={targets.connected || isConnectedRuntime()} apiKeyId={targets.apiKeyId} topology={targetError || (isConnectedRuntime() && !targets.connected) ? "unknown" : targets.usageTopology} />}
                   {page === "storage" && <Storage apiBase={sharedBase} />}
                   {page === "remote" && !remotePairingFormOpen && <RemoteLink key={`${sharedBase}:${sharedSessionEpoch}`} apiBase={sharedBase} diagnosticsApiBase={targets.link ? machineBase : sharedBase} sessionReady={sharedSessionReady}
                     statusApiBase={targets.link ? machineBase : sharedBase} statusSessionReady={targets.link ? hasApiSession("machine") : sharedSessionReady} childLink={targets.link}

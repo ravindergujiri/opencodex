@@ -1,11 +1,17 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { startConnectProxy } from "../../src/claude/intercept/connect-proxy";
 import { createLocalInterceptCa, ensureLocalInterceptCa } from "../../src/claude/intercept/local-ca";
-import { ensureClaudeInterceptProxyToken } from "../../src/claude/intercept/proxy-auth";
+import { claudeInterceptProxyTokenPath, ensureClaudeInterceptProxyToken } from "../../src/claude/intercept/proxy-auth";
+import {
+  ensureClaudeRemoteProxy,
+  getClaudeRemoteProxyPort,
+  startClaudeIntercept,
+} from "../../src/claude/intercept/runtime";
 import {
   assertPublicCaPemOnly,
   buildRemoteSshExecArgv,
@@ -18,14 +24,11 @@ import {
   buildClaudeRemoteTunnelArgv,
   createClaudeRemoteTunnelSupervisor,
   isValidRemoteSshHost,
-  readRemoteTunnelPids,
-  reapOrphanRemoteTunnels,
-  remoteTunnelsPidFilePath,
   setClaudeRemoteTunnelSupervisor,
   type TunnelChildProcess,
 } from "../../src/claude/remote-tunnel";
 import { handleClaudeRemoteCommand } from "../../src/cli/claude-remote";
-import { loadConfig, saveConfig } from "../../src/config";
+import { getConfigPath, loadConfig, saveConfig } from "../../src/config";
 import { flushConfigDirHardeningAndReaps } from "../../src/config/paths";
 import { handleManagementAPI } from "../../src/server/management-api";
 import type { OcxConfig } from "../../src/types";
@@ -34,13 +37,16 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 let root = "";
 let remoteHome = "";
 let previousHome: string | undefined;
+let previousClaudeConfigDir: string | undefined;
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "ocx-claude-remote-"));
   remoteHome = join(root, "remote-home");
   mkdirSync(remoteHome, { recursive: true });
   previousHome = process.env.OPENCODEX_HOME;
+  previousClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
   process.env.OPENCODEX_HOME = root;
+  process.env.CLAUDE_CONFIG_DIR = join(root, "claude-home");
   const base: OcxConfig = {
     port: 10100,
     defaultProvider: "openai",
@@ -57,6 +63,8 @@ afterEach(async () => {
   await flushConfigDirHardeningAndReaps(root);
   if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
   else process.env.OPENCODEX_HOME = previousHome;
+  if (previousClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+  else process.env.CLAUDE_CONFIG_DIR = previousClaudeConfigDir;
   removeTreeWithRetry(root);
 });
 
@@ -122,28 +130,128 @@ test("assertPublicCaPemOnly rejects any private key material", () => {
   expect(() => assertPublicCaPemOnly("not-a-cert")).toThrow();
 });
 
-test("tunnel supervisor tracks PIDs, reaps orphans safely, reconnects with bounded backoff, and tears down cleanly", async () => {
-  // Seed an orphan PID record and verify reapOrphanRemoteTunnels kills only verified tunnel PIDs.
-  mkdirSync(join(root, "claude-intercept"), { recursive: true });
-  writeFileSync(remoteTunnelsPidFilePath(root), JSON.stringify([
-    { host: "old-box", pid: 44444, remotePort: 10200, localProxyPort: 10200, startedAt: "2026-12-07T00:00:00Z" },
-    { host: "reused-pid", pid: 55555, remotePort: 10201, localProxyPort: 10200, startedAt: "2026-12-07T00:00:00Z" },
-  ]));
-  const killed: Array<{ pid: number; signal: NodeJS.Signals }> = [];
-  const reaped = reapOrphanRemoteTunnels(root, {
-    isPidAlive: pid => pid === 44444 || pid === 55555,
-    isOurTunnelPid: pid => pid === 44444,
-    kill: (pid, signal) => { killed.push({ pid, signal }); },
+test("remote tunnels get a separate exact-target proxy while local Claude keeps blind relay", async () => {
+  const policies: Array<readonly string[] | undefined> = [];
+  const closed: number[] = [];
+  let nextPort = 41000;
+  const handle = await startClaudeIntercept({
+    config: loadConfig(),
+    configDir: root,
+    publicPort: 10100,
+    pickerPlatform: "linux",
+    dispatch: async () => new Response("ok"),
+    startProxy: async (_port, options) => {
+      policies.push(options.allowedTargets);
+      const port = nextPort++;
+      return { port, close: async () => { closed.push(port); } };
+    },
   });
-  expect(reaped).toBe(1);
-  expect(killed).toEqual([{ pid: 44444, signal: "SIGTERM" }]);
-  expect(readRemoteTunnelPids(root)).toEqual([]);
+  expect(handle).not.toBeNull();
+  try {
+    expect(policies).toEqual([undefined]);
+    expect(getClaudeRemoteProxyPort()).toBeNull();
+    expect(await ensureClaudeRemoteProxy()).toBe(41001);
+    expect(policies).toEqual([undefined, ["api.anthropic.com:443"]]);
+    expect(await ensureClaudeRemoteProxy()).toBe(41001);
+    expect(policies).toHaveLength(2);
+    expect(getClaudeRemoteProxyPort()).toBe(41001);
+  } finally {
+    await handle?.stop();
+  }
+  expect(getClaudeRemoteProxyPort()).toBeNull();
+  expect(closed).toEqual([41001, 41000]);
+});
 
-  // Now exercise live supervisor lifecycle with mock child processes.
+/** First response line of one CONNECT exchange; the socket is closed as soon as it answers. */
+function connectStatus(port: number, payload: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket = connect({ host: "127.0.0.1", port }, () => socket.write(payload));
+    let out = "";
+    socket.on("data", chunk => {
+      out += chunk.toString("latin1");
+      if (out.includes("\r\n")) {
+        resolve(out.slice(0, out.indexOf("\r\n")));
+        socket.destroy();
+      }
+    });
+    socket.on("close", () => resolve(out));
+    socket.on("error", reject);
+  });
+}
+
+test("the restricted remote listener refuses loopback, link-local, metadata, private and off-target CONNECTs", async () => {
+  let blindDials = 0;
+  const handle = await startClaudeIntercept({
+    config: loadConfig(),
+    configDir: root,
+    publicPort: 10100,
+    pickerPlatform: "linux",
+    dispatch: async () => new Response("ok"),
+    // The ordinary proxy is stubbed; the remote listener is the real primitive with the
+    // exact options the runtime builds, plus a dial counter that must never fire.
+    startProxy: async (port, options) => options.allowedTargets
+      ? startConnectProxy(port, { ...options, dialUpstream: (host, targetPort) => { blindDials++; return connect({ host, port: targetPort }); } })
+      : { port: 1, close: async () => {} },
+  });
+  expect(handle).not.toBeNull();
+  try {
+    const port = await ensureClaudeRemoteProxy();
+    expect(port).not.toBeNull();
+    const auth = `Proxy-Authorization: Basic ${Buffer.from(`opencodex:${ensureClaudeInterceptProxyToken(root)}`).toString("base64")}\r\n`;
+    for (const authority of [
+      "127.0.0.1:443", "localhost:443", "[::1]:443", "0.0.0.0:443", "127.1:443",
+      "169.254.169.254:80", "169.254.169.254:443", "[fd00:ec2::254]:80", "metadata.google.internal:80",
+      "[fe80::1]:443", "10.0.0.1:443", "172.16.0.1:443", "192.168.1.1:443", "[fc00::1]:443",
+      "api.anthropic.com:80", "api.anthropic.com:8443", "console.anthropic.com:443",
+      "api.anthropic.com.evil.example:443", "example.com:443",
+      // Forms the loopback refusal alone does not catch: IPv4-mapped IPv6, userinfo, percent-encoding.
+      "[::ffff:169.254.169.254]:80", "[::ffff:10.0.0.1]:443", "[::ffff:a9fe:a9fe]:80",
+      // Userinfo authorities are joined at runtime so they do not read as e-mail addresses.
+      ["user", "api.anthropic.com:443"].join("@"), ["api.anthropic.com", "169.254.169.254:80"].join("@"), "api%2eanthropic.com:443",
+    ]) {
+      expect(await connectStatus(port!, `CONNECT ${authority} HTTP/1.1\r\n${auth}\r\n`)).toBe("HTTP/1.1 403 Forbidden");
+    }
+    expect(await connectStatus(port!, `CONNECT https://api.anthropic.com:443 HTTP/1.1\r\n${auth}\r\n`)).toBe("HTTP/1.1 405 Method Not Allowed");
+    expect(await connectStatus(port!, "CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n")).toBe("HTTP/1.1 407 Proxy Authentication Required");
+    // The one admitted authority is spliced onto the local TLS intercept, never dialed upstream.
+    expect(await connectStatus(port!, `CONNECT API.Anthropic.com.:443 HTTP/1.1\r\n${auth}\r\n`)).toBe("HTTP/1.1 200 Connection Established");
+    // A credential that can no longer be read fails closed, even for the admitted authority.
+    rmSync(claudeInterceptProxyTokenPath(root));
+    expect(await connectStatus(port!, `CONNECT api.anthropic.com:443 HTTP/1.1\r\n${auth}\r\n`)).toBe("HTTP/1.1 407 Proxy Authentication Required");
+    expect(blindDials).toBe(0);
+  } finally {
+    await handle?.stop();
+  }
+});
+
+test("a failed restricted remote bind degrades to unavailable instead of throwing", async () => {
+  let nextPort = 42000;
+  const handle = await startClaudeIntercept({
+    config: loadConfig(),
+    configDir: root,
+    publicPort: 10100,
+    pickerPlatform: "linux",
+    dispatch: async () => new Response("ok"),
+    startProxy: async (_port, options) => {
+      if (options.allowedTargets) throw new Error("EADDRINUSE");
+      const port = nextPort++;
+      return { port, close: async () => {} };
+    },
+  });
+  expect(handle).not.toBeNull();
+  try {
+    expect(await ensureClaudeRemoteProxy()).toBeNull();
+    expect(getClaudeRemoteProxyPort()).toBeNull();
+  } finally {
+    await handle?.stop();
+  }
+  expect(await ensureClaudeRemoteProxy()).toBeNull();
+});
+
+test("tunnel supervisor tracks PIDs, reaps orphans safely, reconnects with bounded backoff, and tears down cleanly", async () => {
   const spawned: Array<{ argv: string[]; proc: TunnelChildProcess; emitExit: (code: number | null) => void; signals: string[] }> = [];
   let nextPid = 9001;
   const supervisor = createClaudeRemoteTunnelSupervisor({
-    configDir: root,
     baseBackoffMs: 15,
     maxBackoffMs: 40,
     stableAfterMs: 25,
@@ -169,25 +277,23 @@ test("tunnel supervisor tracks PIDs, reaps orphans safely, reconnects with bound
 
   supervisor.syncHosts([{ host: "gpu-box", remotePort: 10200, enabled: true }], 10200);
   expect(spawned).toHaveLength(1);
-  expect(readRemoteTunnelPids(root)).toHaveLength(1);
-  expect(readRemoteTunnelPids(root)[0]!.pid).toBe(9001);
+  expect(supervisor.status()).toMatchObject([{ host: "gpu-box", pid: 9001, state: "starting" }]);
 
   // Wait for stability window -> connected.
   await Bun.sleep(45);
   expect(supervisor.hostStatus("gpu-box")?.state).toBe("connected");
 
-  // Simulate unexpected tunnel drop -> transitions to reconnecting and respawns after backoff.
   spawned[0]!.emitExit(255);
-  expect(supervisor.hostStatus("gpu-box")?.state).toBe("reconnecting");
+  expect(supervisor.hostStatus("gpu-box")).toMatchObject({ state: "reconnecting", pid: null });
   await Bun.sleep(50);
   expect(spawned).toHaveLength(2);
-  expect(readRemoteTunnelPids(root)[0]!.pid).toBe(9002);
+  expect(supervisor.hostStatus("gpu-box")).toMatchObject({ pid: 9002, attempts: 2 });
 
-  // Stop tears down cleanly and removes PID file entries.
+  // Only the current child needs a shutdown signal.
   await supervisor.stop();
-  expect(spawned[1]!.signals).toContain("SIGTERM");
-  expect(supervisor.hostStatus("gpu-box")?.state).toBe("stopped");
-  expect(readRemoteTunnelPids(root)).toEqual([]);
+  expect(spawned[0]!.signals).toEqual([]);
+  expect(spawned[1]!.signals).toEqual(["SIGTERM"]);
+  expect(supervisor.hostStatus("gpu-box")).toMatchObject({ state: "stopped", pid: null });
 });
 
 test("provision, inspect, foreign-proxy guard, drift detection, and deprovision work end-to-end via POSIX sh", async () => {
@@ -301,11 +407,84 @@ test("provision, inspect, foreign-proxy guard, drift detection, and deprovision 
   expect(readFileSync(join(remoteHome, ".claude", "settings.json"), "utf8")).toBe("{broken-json");
 });
 
+test("an unavailable default intercept port stops remote add before provisioning", async () => {
+  const live = { ...loadConfig(), port: 65475 };
+  const url = new URL("http://127.0.0.1:65475/api/claude-remote");
+  let starts = 0;
+  const add = (remotePort?: number) => handleManagementAPI(
+    new Request(url, { method: "POST", headers: { Host: url.host, "Content-Type": "application/json" },
+      body: JSON.stringify({ host: "gpu-box", remotePort }) }),
+    url, live, { ensureClaudeRemoteProxy: async () => { starts++; return null; } },
+    "admin-token", undefined, { trustedLoopback: true },
+  );
+  const missing = await add();
+  expect(missing?.status).toBe(400);
+  expect(await missing!.json()).toMatchObject({ error: expect.stringContaining("claudeCode.intercept.port") });
+  expect(starts).toBe(0);
+  expect(loadConfig().claudeCode?.remoteHosts).toBeUndefined();
+  const listed = await handleManagementAPI(new Request(url, { headers: { Host: url.host } }),
+    url, live, {}, "admin-token", undefined, { trustedLoopback: true });
+  const status = await listed!.json();
+  expect(status).toMatchObject({ interceptPort: null, interceptLive: false, hosts: [] });
+  const logs: string[] = [];
+  const original = console.log;
+  try {
+    console.log = line => { logs.push(String(line)); };
+    expect(await handleClaudeRemoteCommand(["list"], {
+      baseUrl: url.origin, fetchImpl: (async () => Response.json(status)) as typeof fetch,
+    })).toBe(0);
+  } finally {
+    console.log = original;
+  }
+  expect(logs.join("\n")).toContain("port unavailable");
+  expect(logs.join("\n")).toContain("claudeCode.intercept.port");
+  expect((await add(10250))?.status).toBe(503);
+  expect(starts).toBe(1);
+  live.claudeCode!.intercept = { port: 10200 };
+  expect((await add())?.status).toBe(503);
+  expect(starts).toBe(2);
+});
+
+test("a config file from a later build is refused before the remote host changes, and again at the save", async () => {
+  const live = loadConfig();
+  const url = new URL("http://127.0.0.1:10100/api/claude-remote");
+  const older = readFileSync(getConfigPath(), "utf8");
+  const newer = JSON.stringify({ ...JSON.parse(older), openaiProviderTierVersion: 3 });
+  const synced: unknown[] = [];
+  setClaudeRemoteTunnelSupervisor({ syncHosts: (...values: unknown[]) => { synced.push(values); } } as never);
+  let provisioned = 0;
+  let message = "";
+  const add = async (duringProvision: () => void) => {
+    const response = await handleManagementAPI(
+      new Request(url, { method: "POST", headers: { Host: url.host, "Content-Type": "application/json" }, body: JSON.stringify({ host: "gpu-box", remotePort: 10200 }) }),
+      url, live, {
+        ensureClaudeRemoteProxy: async () => 12001,
+        provisionRemoteHost: async ({ host }) => { provisioned++; duringProvision(); return { ok: true, host, caPath: "ca", settingsPath: "settings" } as never; },
+      }, "admin-token", undefined, { trustedLoopback: true },
+    );
+    const answer = (await response!.json()) as { code?: string; provisioned?: boolean; error?: string };
+    message = answer.error ?? "";
+    return [response?.status, answer.code, answer.provisioned];
+  };
+  writeFileSync(getConfigPath(), newer);
+  expect(await add(() => {})).toEqual([409, "CONFIG_NEWER_VERSION", undefined]);
+  expect(provisioned).toBe(0);
+  writeFileSync(getConfigPath(), older);
+  // Too late to undo the remote host, so the answer says that it was set up.
+  expect(await add(() => writeFileSync(getConfigPath(), newer))).toEqual([409, "CONFIG_NEWER_VERSION", true]);
+  expect(message).toContain("no new tunnel was started");
+  expect(message).not.toContain("has no tunnel");
+  expect(provisioned).toBe(1);
+  expect(readFileSync(getConfigPath(), "utf8")).toBe(newer);
+  expect(synced).toEqual([]);
+  expect(live.claudeCode?.remoteHosts).toBeUndefined();
+});
+
 test("management API /api/claude-remote and CLI add/list/status/remove enforce auth and manage lifecycle", async () => {
   const live = loadConfig();
+  const managementDeps = { ensureClaudeRemoteProxy: async () => 12001 };
   const spawned: string[][] = [];
   const supervisor = createClaudeRemoteTunnelSupervisor({
-    configDir: root,
     spawnImpl: argv => {
       spawned.push([...argv]);
       let exitCb: ((code: number | null, signal: NodeJS.Signals | null) => void) | null = null;
@@ -326,16 +505,24 @@ test("management API /api/claude-remote and CLI add/list/status/remove enforce a
   );
   expect(denied?.status).toBe(403);
 
+  const unavailable = await handleManagementAPI(
+    new Request(deniedUrl, { method: "POST", headers: { Host: deniedUrl.host, "Content-Type": "application/json" }, body: JSON.stringify({ host: "gpu-box", provision: false }) }),
+    deniedUrl, live, { ensureClaudeRemoteProxy: async () => null }, "admin-token", undefined, { trustedLoopback: true },
+  );
+  expect(unavailable?.status).toBe(503);
+  expect(loadConfig().claudeCode?.remoteHosts).toBeUndefined();
+
   // POST adds host (provision: false for pure API test) and starts live tunnel.
   const added = await handleManagementAPI(
     new Request(deniedUrl, { method: "POST", headers: { Host: deniedUrl.host, "Content-Type": "application/json" }, body: JSON.stringify({ host: "gpu-box", remotePort: 10250, provision: false }) }),
-    deniedUrl, live, {}, "admin-token", undefined, { trustedLoopback: true },
+    deniedUrl, live, managementDeps, "admin-token", undefined, { trustedLoopback: true },
   );
   expect(added?.status).toBe(200);
   expect(loadConfig().claudeCode?.remoteHosts).toEqual([
     expect.objectContaining({ host: "gpu-box", remotePort: 10250, enabled: true }),
   ]);
   expect(spawned).toHaveLength(1);
+  expect(spawned[0]).toContain("127.0.0.1:10250:127.0.0.1:12001");
 
   // GET lists configured host + tunnel state.
   const listed = await handleManagementAPI(
@@ -369,6 +556,12 @@ test("management API /api/claude-remote and CLI add/list/status/remove enforce a
     console.log = origLog;
   }
 
+  // A second configured host whose tunnel runs on the same restricted listener.
+  live.claudeCode!.remoteHosts = [...live.claudeCode!.remoteHosts!, { host: "gpu-box-2", remotePort: 10251, enabled: true }];
+  supervisor.syncHosts(live.claudeCode!.remoteHosts, 12001);
+  expect(spawned).toHaveLength(2);
+  expect(spawned[1]).toContain("127.0.0.1:10251:127.0.0.1:12001");
+
   // DELETE removes host and stops tunnel.
   const delUrl = new URL("http://127.0.0.1:10100/api/claude-remote/gpu-box?deprovision=0");
   const deleted = await handleManagementAPI(
@@ -377,5 +570,9 @@ test("management API /api/claude-remote and CLI add/list/status/remove enforce a
   );
   expect(deleted?.status).toBe(200);
   expect(loadConfig().claudeCode?.remoteHosts).toEqual([]);
+  // No restricted listener is bound in this process: the removed host's tunnel stops, and the
+  // survivor is stopped too instead of being relaunched toward a port nothing here owns.
+  expect(supervisor.status()).toEqual([]);
+  expect(spawned).toHaveLength(2);
   await supervisor.stop();
 });

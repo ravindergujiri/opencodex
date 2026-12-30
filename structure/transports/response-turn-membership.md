@@ -12,6 +12,9 @@ Request preparation also carries the admitted caller's process-local identity to
 StepCode's [session pool](../providers/step-cli-transport.md) for capacity accounting,
 including on requests with no thread identity. This field does not grant replay membership.
 
+For a [compaction recovery child](responses-failover.md), request preparation refuses combo
+dispatch and checks the resolved provider against the parent attempt's admitted target.
+
 `src/responses/turn-membership.ts` verifies versioned item IDs bound to that caller,
 thread, turn nonce, item kind and ordinal. IDs prove structural grouping only:
 they do not authenticate payload bytes, completion, execution permission or vendor
@@ -42,15 +45,15 @@ recovery, and continuation send reporters claim the workflow slot at the executo
 credential validation. A post-rewrite refusal consumes zero slots for that attempt, and an optional
 rebuild consumes one slot when its executor runs. A destination with Advisor forwarding disabled
 uses its ordinary reporter even when the inbound catalog declares Advisor.
-`tests/responses/explicit-empty-tool-catalog-history.test.ts` covers these continuation boundaries
+tests/responses/explicit-empty-tool-catalog-history.test.ts covers these continuation boundaries
 and normalization across adapter/run-turn JSON/SSE. The real direct Messages planner and delivery
-share one signed-history translation budget in `tests/responses/current-turn-tool-catalog-direct.test.ts`.
+share one signed-history translation budget in tests/responses/current-turn-tool-catalog-direct.test.ts.
 Namespace restoration must also name a current canonical identity; an ambiguous historical bare
 alias is refused while the current canonical spelling stays callable. The two identity directions
-are covered by `tests/responses/current-turn-tool-catalog-namespace.test.ts` on both delivery lanes.
+are covered by tests/responses/current-turn-tool-catalog-namespace.test.ts on both delivery lanes.
 
-`tests/responses/turn-membership.test.ts` covers token and scope controls;
-`tests/responses/turn-membership-ingress.test.ts` proves actual ingress-to-supplier
+tests/responses/turn-membership.test.ts covers token and scope controls;
+tests/responses/turn-membership-ingress.test.ts proves actual ingress-to-supplier
 request equality against the buffered reference and refusal of keyless ownership.
 `src/server/responses/adapter-delivery.ts` passes a per-response item-ID factory into
 `src/bridge/sse.ts` only for the negotiated canonical Chat streaming path. Each message,
@@ -67,6 +70,10 @@ retry and queued rebuilds through `src/server/responses/adapter-dispatch.ts` and
 `src/server/responses/request-transport.ts` also records eligible key rate-limit headers through the process-local passive observation owner, without changing routing. This structural mechanism does not alter supplier bodies, reasoning effort, retry policy,
 settlement or provider-opaque replay scope.
 
+An authorized reset replacement's HTTP no-retry verdict stops translated dispatch recovery.
+The translated client boundary uses the shared [error projection](../data-planes/error-detail.md#client-error-bodies-chat)
+after transport observation.
+
 The route-independent Claude bridge pool key agrees with final Codex selection; see [Claude affinity](../data-planes/inbound-compat.md#claude-affinity-at-final-go-dispatch).
 
 Right after continuation expansion, and only for a request that carries a Remote Link turn observer (a link WebSocket turn, or a relayed request with the link relay's internal token header), `request-prepare.ts` reports the expanded input to `src/server/link-turn.ts`; an expansion miss reports a failure. A request without an observer runs no code there, and the header is removed before anything is forwarded (`structure/remote-link.md`). The same seam receives the chain outcome (expanded, unexpanded or none) and, at the two refusals of an unexpanded continuation, marks the row's link continuation as a miss with reason missing.
@@ -78,4 +85,4 @@ Translated union Combo admission and final child preparation share the hosted Ad
 A combo bridge child inherits the intersection of the ingress scope and the current
 configured-key scope at dispatch.
 
-A strict replay miss ends preparation before recovery or upstream dispatch. For a direct canonical ChatGPT route, request preparation records the requested model and effort, provider, and route trace using request metadata and a route preview. `tests/codex-integration/issue-702-expired-replay-state.test.ts` covers the resulting zero-send log row.
+A strict replay miss ends preparation before recovery or upstream dispatch. For a direct canonical ChatGPT route, request preparation records the requested model and effort, provider, and route trace using request metadata and a route preview. tests/codex-integration/issue-702-expired-replay-state.test.ts covers the resulting zero-send log row.

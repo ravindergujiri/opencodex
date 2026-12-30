@@ -10,6 +10,7 @@ then Azure metadata, then this estimate, then an enabled context cap as the wind
 128k parser fallback. The provider cap still clamps the chosen window. Native and built-in rows
 retain their existing policies; OpenAI API metadata used for a custom relay is not Codex subscription
 capacity. The lookup changes no configuration, credentials, pricing, or request model identity.
+The hosted search hint uses the captured model policy independently of the context estimate. Trusted rows and complete custom combo members keep their own limits.
 
 `src/codex/catalog/gather-capture.ts` fills registry numeric capability maps on the detached
 provider before enrichment. `applyRegistryCapabilitySeedFill` bounds registry context seeds by
@@ -17,7 +18,7 @@ an explicitly configured positive provider-wide window, then overlays explicit p
 using the static resolver's case-aware map merge for both context and output limits.
 Thus enrichment cannot promote a registry default above the operator's limit; explicit per-model
 settings still win and smaller observed windows remain authoritative. Capture, hints and Codex
-serialization are covered by `tests/codex-integration/catalog-context-window-ladder.test.ts`,
+serialization are covered by tests/codex-integration/catalog-context-window-ladder.test.ts,
 including OAuth xAI's 500k ladder with a 300k provider limit and smaller key-auth limits.
 
 Management reads, strict boolean/null PATCH updates, and same-name overwrite preservation of the
@@ -33,12 +34,15 @@ class accompany every inferred value. These are bundled estimates, not live gate
 `src/codex/catalog/routed-gather.ts` preserves it through custom-row gap filling and cache projection; explicit
 custom windows clear it. Re-hinting recomputes inferred windows and cap annotations rather than
 promoting the old estimate to an observation. Custom-only rows fill only missing context fields,
-leaving explicit modalities and reasoning unchanged. `src/codex/catalog/effort.ts` writes the
-estimate under `inferred_context_window` / `context_window_inference` in capability provenance,
-not `context_window`, so routing requirements still see unknown capacity. Existing asserted
-modality/tool evidence remains usable. Shared client catalogs, Claude context markers and exports
-consume the estimated window; operators must configure a lower window or Context cap when a relay
-serves less. Tests: `tests/codex-integration/vendor-context.test.ts`.
+leaving explicit modalities and reasoning unchanged. Custom replacements also carry the provider-derived
+`webSearchToolType`; when no discovery row exists, the gather resolves that field from the current
+provider policy and projects only the search hint. Context, modalities, reasoning and Vision-sidecar
+input keep their existing projection paths. `src/codex/catalog/effort.ts` writes the estimate under
+`inferred_context_window` / `context_window_inference` in capability provenance, not `context_window`,
+so routing requirements still see unknown capacity. Existing asserted modality/tool evidence remains
+usable. Shared client catalogs, Claude context markers and exports consume the estimated window;
+operators must configure a lower window or Context cap when a relay serves less. Tests:
+tests/codex-integration/vendor-context.test.ts.
 
 ## Native maximum windows
 
@@ -48,12 +52,21 @@ window overrides the provider window, then the provider context cap bounds eithe
 share validation and precedence through `nativeOpenAiConfiguredContextLimit` in
 `src/codex/catalog/metadata.ts`. Strict normalization preserves the maximum for trusted
 account-selector native rows too; ordinary routed rows remain bounded by their effective window.
-Compaction and max input still follow the effective default
-window, including retained lower soft budgets. Native capacity remains defined by the
+Compaction and max input still follow the effective default window. When a per-model setting
+lowers a native threshold, `src/codex/catalog/native-compaction.ts` records the original and
+applied values with the slug and window. On sync the parser and `src/codex/catalog/access-programs.ts`
+restore that original only for a matching, unedited threshold, then apply the current ceilings
+and soft budget. Unmarked lower thresholds survive. `src/codex/catalog/derive-entry.ts`
+discards the record when cloning a template. `src/codex/catalog/build-entries.ts` binds each
+native selector clone's record to its qualified slug. `src/codex/catalog/reserve.ts` removes
+the source model's record from Reserve. Native capacity remains defined by the
 [native passthrough contract](catalog.md#native-passthrough). Covered by
-`tests/codex-integration/catalog-native-max-context.test.ts`.
+tests/codex-integration/catalog-native-max-context.test.ts.
 
-The first-party DeepSeek catalog retains `deepseek-v4-pro`: its retirement plan was withdrawn, and the official models endpoint still advertises it. `src/codex/catalog/parsing.ts` does not exclude that first-party row; third-party exclusions remain provider-specific. `src/providers/registry/entries-core.ts` restores its text-only capability, context window, reasoning controls and inbound-scoped Responses route while retaining Flash as the default. Evidence: [official service continuation notice](https://api-docs.deepseek.com/updates/), checked 2026-10-23.
+Restoring [Persistent on native and account-bound rows](catalog-effort-clamp.md) preserves these context limits
+and leaves custom provider reasoning settings untouched.
+
+The first-party DeepSeek catalog retains `deepseek-v4-pro`: its retirement plan was withdrawn, and the official models endpoint still advertises it. `src/codex/catalog/parsing.ts` does not exclude that first-party row; third-party exclusions remain provider-specific. `data/providers/registry.v1.json` restores its text-only capability, context window, reasoning controls and inbound-scoped Responses route while retaining Flash as the default. Evidence: [official service continuation notice](https://api-docs.deepseek.com/updates/), checked 2026-10-23.
 
 ## OpenCode Go discovery
 
@@ -64,7 +77,26 @@ capability from output formats or override already recognized input evidence.
 The exact `opencode-go` provider reads `limit.context` and `limit.output`
 only after already recognized model fields. The normal config projection
 continues to honor lower limits. Covered by
-`tests/codex-integration/catalog-opencode-go-model-input.test.ts`.
+tests/codex-integration/catalog-opencode-go-model-input.test.ts.
+
+For the dashboard’s Free filter, `src/codex/catalog/model-hints.ts` checks
+`pricing`, `metadata.pricing` and `cost.text` together. Any recognized positive
+rate, including cache reads and writes, makes the row paid. Otherwise every
+published source must contain a complete zero pair with valid zero rates for
+any additional charges. Extra fields on the text price, either side or its cache
+prevent a free label. Only `opencode-go` can qualify on `cost.text` alone.
+The catalog omits `pricingStatus` when the evidence is insufficient. Covered by
+tests/codex-integration/catalog-free-pricing-status.test.ts.
+
+OpenCode Go also retains `opencode-go/deepseek-v4-pro`: `src/codex/catalog/parsing.ts`
+does not exclude it while unverified third-party V4 Pro gateway slugs remain in
+`ROUTED_MODEL_COMPATIBILITY_EXCLUSIONS`. `data/providers/registry.v1.json`
+carries its published 1,000,000-token window, text-only modality (`noVisionModels`),
+`high`/`max` effort ladder (clamping `low`/`medium`/`xhigh` to `high`), reasoning
+summaries, `reasoning_content` replay, and `json_schema` downgrade (`opencode-zen`
+stays untouched). Evidence: [OpenCode Go docs](https://opencode.ai/docs/console/go.md)
+and live `GET https://opencode.ai/inference/go/v1/models`, checked 2026-12-14.
+Covered by tests/providers/opencode-go-deepseek-v4-pro.test.ts.
 
 ## Published context ladders
 
@@ -82,7 +114,7 @@ beside it, while every other recognized field keeps the precedence it already ha
 publishes no ladder is unaffected. Inspection is bounded to eight rungs. A ladder is the model's
 capacity, not evidence that the configured tier serves it; the same rule as above applies, and an
 operator who is entitled to only the short rung sets a lower window or an enabled Context cap.
-Covered by `tests/codex-integration/catalog-context-window-ladder.test.ts`.
+Covered by tests/codex-integration/catalog-context-window-ladder.test.ts.
 
 Independent subscription overflow probes recorded a 500000-token rejection ceiling for 4.7 and
 build-fast (`devlog/_fin/260930_grok47_build_unify/010_probe-evidence.md`); this is not a successful
@@ -92,3 +124,10 @@ No equivalent 4.5/4.6 boundary probe is recorded here. Effort and Fast/Flex poli
 independent of context parsing; xAI rows retain `supportsFlexTier: false` unless explicitly eligible.
 
 The ACP model selector supplies an exact per-model reasoning ladder and selected level. Provider-wide seeds do not widen it. Model-specific settings and custom rows can narrow it. A retained Codex row keeps its exact ladder across rebuilds.
+
+## NanoGPT reasoning headroom
+
+NanoGPT reasoning models reserve their known output limit from effective context when it is
+positive and at most half the known window. Discovery caches raw evidence so repeated
+projection does not subtract the reservation again. Both NanoGPT hosts and Chat/Responses
+adapters share this policy. Covered by tests/providers/resolved-model-policy.test.ts.

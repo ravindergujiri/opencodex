@@ -4,8 +4,8 @@ import { buildExecArgv, REMOTE_SERVED_RUNTIME, remoteServedRuntimeAttempt } from
 import type { ExplicitRoute } from "./explicit-route";
 import { sshFailureHint, sshRunnerErrorHint, type SshRunner } from "./ssh-runner";
 
-export type RemoteRuntimeKind = "full" | "ephemeral" | "missing";
-export type ChildAttachConflictCode = "child_port_busy" | "child_external_provider_conflict";
+type RemoteRuntimeKind = "full" | "ephemeral" | "missing";
+type ChildAttachConflictCode = "child_port_busy" | "child_external_provider_conflict";
 
 export interface ParsedRemoteRuntimeInspection {
   readonly runtimeKind: RemoteRuntimeKind;
@@ -38,7 +38,7 @@ export function parseTargetTriple(platform: "posix" | "windows", rawArch: string
   return null;
 }
 
-export const POSIX_INSPECT_SCRIPT = [
+const POSIX_INSPECT_SCRIPT = [
   "export PATH=\"$PATH:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin\"",
   "case \"$(uname -s 2>/dev/null)\" in Windows*|MSYS*|MINGW*|CYGWIN*) exit 125;; esac",
   "printf 'ocx-inspect:uname:%s:%s\\n' \"$(uname -s 2>/dev/null)\" \"$(uname -m 2>/dev/null)\"",
@@ -128,8 +128,16 @@ export async function inspectRemoteChildRuntime(
 
 /** Printed on stderr by the POSIX plant script when no tool can verify the binary's SHA-256. */
 export const PLANT_HASH_TOOL_UNAVAILABLE_MARKER = "ocx-plant-error:hash_tool_unavailable";
+/** Printed on stderr when an existing plant could not be replaced under its transaction lock (install-plant). */
+export const PLANT_INSTALL_REFUSED_MARKER = "ocx-plant-error:install_plant_refused";
 
-export const POSIX_PLANT_SCRIPT = [
+/**
+ * Shared by the plant and replant scripts: read exactly the expected bytes from stdin into an exclusively created
+ * staged file beside the managed plant and verify size and SHA-256 before anything runs it. Every managed directory
+ * must be a real directory owned by this user that chmod 0700 succeeds on (fail closed). Sets $dest and $staged; the
+ * EXIT trap removes the staged file unless a later step moved it into place.
+ */
+export const POSIX_STAGE_VERIFIED_BUILD = [
   "case \"$(uname -s 2>/dev/null)\" in Windows*|MSYS*|MINGW*|CYGWIN*) exit 125;; esac",
   "umask 077",
   "expected_bytes=$1",
@@ -137,35 +145,69 @@ export const POSIX_PLANT_SCRIPT = [
   "for p in \"$HOME/.cache\" \"$HOME/.cache/opencodex\" \"$HOME/.cache/opencodex/bin\" \"$HOME/.cache/opencodex/bin/ocx-child\"; do",
   "  if [ -L \"$p\" ]; then printf 'Refusing symlink in managed plant path: %s\\n' \"$p\" >&2; exit 1; fi",
   "done",
+  // Nobody else may rename or replace anything on the way to the staged file: every directory above it must be owned
+  // by this user or root and writable by nobody else unless sticky (the cache fill's ancestor rule).
+  "private_dir() {",
+  "  set -- $(ls -ldn \"$1\" 2>/dev/null)",
+  "  case \"$1\" in d*) ;; *) return 1;; esac",
+  "  [ \"$3\" = \"$(id -u)\" ] || [ \"$3\" = 0 ] || return 1",
+  "  case \"$1\" in ?????????[tT]*) return 0;; ?????w*|????????w*) return 1;; esac",
+  "  return 0",
+  "}",
+  // Every directory from / down to $HOME (its physical path; $HOME itself never a symlink), then ~/.cache.
+  "refuse_path() { printf 'Refusing managed plant path not private to this user: %s\\n' \"$1\" >&2; exit 1; }",
+  "[ -L \"$HOME\" ] && refuse_path \"$HOME\"",
+  "home_real=$(cd \"$HOME\" 2>/dev/null && pwd -P) || refuse_path \"$HOME\"",
+  "d=$home_real",
+  "while :; do",
+  "  private_dir \"$d\" || refuse_path \"$d\"",
+  "  [ \"$d\" = / ] && break",
+  "  d=$(dirname \"$d\")",
+  "done",
+  "if [ -e \"$HOME/.cache\" ] && ! private_dir \"$HOME/.cache\"; then refuse_path \"$HOME/.cache\"; fi",
   "mkdir -p \"$HOME/.cache/opencodex/bin\" || exit 1",
-  "chmod 0700 \"$HOME/.cache/opencodex\" \"$HOME/.cache/opencodex/bin\" 2>/dev/null || true",
+  "for d in \"$HOME/.cache/opencodex\" \"$HOME/.cache/opencodex/bin\"; do",
+  "  if [ -L \"$d\" ] || [ ! -d \"$d\" ] || [ ! -O \"$d\" ] || ! chmod 0700 \"$d\"; then",
+  "    printf 'Refusing managed plant directory not private to this user: %s\\n' \"$d\" >&2; exit 1",
+  "  fi",
+  "done",
   "dest=\"$HOME/.cache/opencodex/bin/ocx-child\"",
-  "tmp=\"$HOME/.cache/opencodex/bin/.ocx-child.tmp.$$\"",
-  "trap 'rm -f \"$tmp\"' EXIT HUP INT TERM",
-  "cat > \"$tmp\" || exit 1",
-  "actual_bytes=$(wc -c < \"$tmp\" | awk '{print $1}') || exit 1",
+  "staged=\"$HOME/.cache/opencodex/bin/.ocx-child.staged-$$\"",
+  "trap 'rm -f \"$staged\"' EXIT HUP INT TERM",
+  // Exclusive creation: an existing name (a link planted by someone else) fails instead of being followed.
+  "( set -C; : > \"$staged\" ) 2>/dev/null || { printf 'Refusing an existing staged ocx-child file\\n' >&2; trap - EXIT HUP INT TERM; exit 1; }",
+  "cat >> \"$staged\" || exit 1",
+  "actual_bytes=$(wc -c < \"$staged\" | awk '{print $1}') || exit 1",
   "if [ \"$actual_bytes\" != \"$expected_bytes\" ]; then",
   "  printf 'Planted binary size mismatch: expected %s got %s\\n' \"$expected_bytes\" \"$actual_bytes\" >&2",
   "  exit 1",
   "fi",
   // The digest must be checked before the binary is ever executed; with no tool to check it the
-  // plant fails closed and the temporary file is removed by the EXIT trap.
+  // plant fails closed and the staged file is removed by the EXIT trap.
   "if command -v sha256sum >/dev/null 2>&1; then",
-  "  actual_sha=$(sha256sum \"$tmp\" | awk '{print tolower($1)}')",
+  "  actual_sha=$(sha256sum \"$staged\" | awk '{print tolower($1)}')",
   "elif command -v shasum >/dev/null 2>&1; then",
-  "  actual_sha=$(shasum -a 256 \"$tmp\" | awk '{print tolower($1)}')",
+  "  actual_sha=$(shasum -a 256 \"$staged\" | awk '{print tolower($1)}')",
   "elif command -v openssl >/dev/null 2>&1; then",
-  "  actual_sha=$(openssl dgst -sha256 \"$tmp\" | awk '{print tolower($NF)}')",
+  "  actual_sha=$(openssl dgst -sha256 \"$staged\" | awk '{print tolower($NF)}')",
   "else",
   `  printf '${PLANT_HASH_TOOL_UNAVAILABLE_MARKER}\\nNo sha256sum, shasum, or openssl on this host to verify the ocx-child binary.\\n' >&2`,
   "  exit 3",
   "fi",
   "if [ \"$actual_sha\" != \"$expected_sha\" ]; then printf 'Planted binary SHA-256 mismatch\\n' >&2; exit 1; fi",
-  "chmod 0700 \"$tmp\" || exit 1",
-  "mv -f \"$tmp\" \"$dest\" || exit 1",
+  "chmod 0700 \"$staged\" || exit 1",
+];
+
+const POSIX_PLANT_SCRIPT = [
+  ...POSIX_STAGE_VERIFIED_BUILD,
+  // Every plant, fresh or not, is put in place by the verified build itself under the plant-wide transaction lock
+  // (install-plant), so it never lands mid-replant or mid-purge; a build without install-plant plants nothing.
+  "if ! \"$staged\" install-plant --sha256 \"$expected_sha\" --json >/dev/null 2>&1 || [ -e \"$staged\" ] || [ ! -f \"$dest\" ]; then",
+  `  printf '${PLANT_INSTALL_REFUSED_MARKER}\\nThe ocx-child build could not be put in place under its transaction lock.\\n' >&2`,
+  "  exit 1",
+  "fi",
   "trap - EXIT HUP INT TERM",
   "if ! \"$dest\" --version >/dev/null 2>&1; then",
-  "  rm -f \"$dest\"",
   "  printf 'Planted ocx-child failed --version verification\\n' >&2",
   "  exit 1",
   "fi",
@@ -188,7 +230,7 @@ export function remotePlantChildArgv(
 
 function expectedSha56Safe(v: string): string { return v; }
 
-export const POSIX_PURGE_PLANTED_SCRIPT = [
+const POSIX_PURGE_PLANTED_SCRIPT = [
   "case \"$(uname -s 2>/dev/null)\" in Windows*|MSYS*|MINGW*|CYGWIN*) exit 125;; esac",
   "for p in \"$HOME/.cache\" \"$HOME/.cache/opencodex\" \"$HOME/.cache/opencodex/bin\" \"$HOME/.cache/opencodex/bin/ocx-child\"; do",
   "  if [ -L \"$p\" ]; then exit 1; fi",
@@ -208,13 +250,18 @@ export const POSIX_PURGE_PLANTED_SCRIPT = [
   "  if [ -x \"$dest\" ]; then",
   "    out=$(\"$dest\" detach --purge --json) || exit $?",
   // purged:false from the managed binary means it kept itself on purpose: a relay of another
-  // ocx-child home runs from it. Any other answer keeps the old belt-and-braces removal.
-  "    case \"$out\" in *'\"purged\":false'*) printf 'ocx-child kept the planted binary: another ocx-child relay runs from it.\\n' >&2; exit 0;; esac",
-  "    rm -f \"$dest\" 2>/dev/null || true",
+  // ocx-child home runs from it. purged:true means it removed itself under the plant transaction
+  // lock, so nothing is removed here (a replant may already have put a new plant in place). An older
+  // build that reports no purged field is left in place: only a locked install or purge may change the plant.
+  "    case \"$out\" in",
+  "      *'\"purged\":false'*) printf 'ocx-child kept the planted binary: another ocx-child relay runs from it.\\n' >&2; exit 0;;",
+  "      *'\"purged\":true'*) ;;",
+  "      *) printf 'ocx-child kept the planted binary: this build cannot purge under the plant transaction lock.\\n' >&2;;",
+  "    esac",
   "  elif recovery_pending; then",
   "    exit 1",
   "  else",
-  "    rm -f \"$dest\" 2>/dev/null || true",
+  "    printf 'Kept the planted ocx-child that cannot run; the next plant replaces it under its transaction lock.\\n' >&2",
   "  fi",
   "elif recovery_pending; then",
   "  exit 1",
@@ -233,7 +280,7 @@ export function remotePurgePlantedChildArgv(platform: "posix" | "windows" = "pos
  * Runs disconnect through the managed planted binary only. A PATH or ~/.local/bin candidate cannot
  * purge itself (it lives outside the managed directory), so the generic resolver is never used here.
  */
-export const POSIX_MANAGED_PURGE_DISCONNECT_SCRIPT = [
+const POSIX_MANAGED_PURGE_DISCONNECT_SCRIPT = [
   "case \"$(uname -s 2>/dev/null)\" in Windows*|MSYS*|MINGW*|CYGWIN*) exit 125;; esac",
   "for p in \"$HOME/.cache\" \"$HOME/.cache/opencodex\" \"$HOME/.cache/opencodex/bin\" \"$HOME/.cache/opencodex/bin/ocx-child\"; do",
   "  if [ -L \"$p\" ]; then printf 'Refusing symlink in managed plant path: %s\\n' \"$p\" >&2; exit 1; fi",
@@ -300,7 +347,7 @@ export function parsePurgeDisconnectReport(stdout: string): boolean | null {
 /** Printed by ocx-child on stderr when --purge kept the binary because another relay runs from it. */
 export const PURGE_KEPT_IN_USE_MARKER = "ocx-purge-kept:binary_in_use";
 
-export type PurgeDisconnectOutcome =
+type PurgeDisconnectOutcome =
   | { readonly ok: true }
   /** notAttempted: the Child's disconnect never ran (inspection failed, a full install, or no planted binary to run). */
   | { readonly ok: false; readonly status: number; readonly code: string; readonly message: string; readonly hint?: string; readonly notAttempted?: true };
@@ -364,8 +411,8 @@ export async function purgeDisconnectRemote(
 
 /** Exit codes of a Child refusing a link-bound command (ocx-child detach, ocx disconnect --expect-link). */
 export const CHILD_USAGE_EXIT = 2;
-export const CHILD_EXPECT_CONFLICT_EXIT = 5;
-export const CHILD_EXPECT_RESIDUAL_EXIT = 6;
+const CHILD_EXPECT_CONFLICT_EXIT = 5;
+const CHILD_EXPECT_RESIDUAL_EXIT = 6;
 
 /** Reasons full ocx gives for a link-bound refusal that changed nothing (ClientSyncMismatchReason without disconnect_pending). */
 const NO_WRITE_MISMATCH_REASONS = new Set(["disconnected", "invalid_state", "pending_operation", "hub_client", "link_client", "other_link", "other_key", "client_initiated_link"]);
@@ -411,7 +458,7 @@ export function classifyChildAttachConflict(stderr: string): ChildAttachConflict
  * --version. Unlike runtime inspection it never stops at an ocx-child, so a Child holding both reports the full one.
  * Prints ocx-census:full per runnable full ocx, then ocx-census:done.
  */
-export const POSIX_FULL_INSTALL_CENSUS_SCRIPT = [
+const POSIX_FULL_INSTALL_CENSUS_SCRIPT = [
   "export PATH=\"$PATH:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin\"",
   "case \"$(uname -s 2>/dev/null)\" in Windows*|MSYS*|MINGW*|CYGWIN*) exit 125;; esac",
   "ocx_entry=",

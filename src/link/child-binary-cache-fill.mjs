@@ -45,7 +45,7 @@ import { detectInstallFromPath } from "../update/install-detection.mjs";
 
 /** Digests of the release's ocx-child builds, relative to the package root ("<sha256>  ocx-child-<triple>[.exe]"). */
 export const CHILD_RELEASE_DIGESTS_PATH = "native/ocx-child/SHA256SUMS";
-export const CHILD_RELEASE_REPOSITORY = "lidge-jun/opencodex";
+const CHILD_RELEASE_REPOSITORY = "lidge-jun/opencodex";
 /** The build file names child-binary-source.ts plants from (childArtifactFilename of every target). */
 export const CHILD_CACHE_ARTIFACT_FILES = Object.freeze([
   "ocx-child-darwin-arm64", "ocx-child-darwin-x64", "ocx-child-linux-x64", "ocx-child-linux-arm64", "ocx-child-windows-x64.exe",
@@ -68,16 +68,16 @@ export function childBinaryCacheDir(opencodexHome, version) {
   return join(opencodexHome, CHILD_FILL_DIR, version);
 }
 
-function parseVersion(value) {
-  if (typeof value !== "string" || value.length > 96) return null;
+function parseVersion(value, maxLength) {
+  if (typeof value !== "string" || value.length > maxLength) return null;
   const match = SEMVER.exec(value);
   if (!match) return null;
   return { core: [BigInt(match[1]), BigInt(match[2]), BigInt(match[3])], pre: match[4] === undefined ? [] : match[4].split(".") };
 }
 
-/** SemVer precedence (build metadata ignored): -1 older, 0 equal, 1 newer. */
-export function compareReleaseVersions(left, right) {
-  const a = parseVersion(left), b = parseVersion(right);
+/** SemVer precedence (build metadata ignored): -1 older, 0 equal, 1 newer, null when one is no version of at most maxLength characters. */
+export function compareReleaseVersions(left, right, maxLength = 96) {
+  const a = parseVersion(left, maxLength), b = parseVersion(right, maxLength);
   if (!a || !b) return null;
   for (let i = 0; i < 3; i++) if (a.core[i] !== b.core[i]) return a.core[i] > b.core[i] ? 1 : -1;
   if (a.pre.length === 0 || b.pre.length === 0) return a.pre.length === b.pre.length ? 0 : a.pre.length === 0 ? 1 : -1;
@@ -541,4 +541,54 @@ export async function fillChildBinaryCacheOnStart(options = {}, out = { log: con
   }
   if (outcome.kind === "skipped" && outcome.reason === "invalid_digests") out.warn("[link] this package's ocx-child digest file could not be read; no ocx-child build was cached.");
   return outcome;
+}
+
+/**
+ * On demand (ocx link update of an ocx-child): fetch exactly one build of the running version when no verified
+ * copy is cached, for a fresh install or a same-version Home the startup fill does not fetch for. Trust is the
+ * fill's own: the digest comes from the running package's CHILD_RELEASE_DIGESTS_PATH, the bytes from the GitHub
+ * release of exactly that version, and they are cached only when they match, under the fill lock and the same
+ * directory checks. No version marker is written, so the startup fill's upgrade record is unchanged.
+ */
+export async function fetchChildBuildForTarget(options) {
+  const home = options.opencodexHome;
+  if (typeof home !== "string" || home.length === 0) throw new Error("fetchChildBuildForTarget: opencodexHome is required");
+  if ((options.platform ?? process.platform) === "win32") return { kind: "skipped", reason: "unsupported_platform" };
+  if (!CHILD_CACHE_ARTIFACT_FILES.includes(options.file)) return { kind: "skipped", reason: "invalid_target" };
+  if (compareReleaseVersions(options.version, options.version) === null) return { kind: "skipped", reason: "invalid_version" };
+  const digests = readDigests(options.packageRoot);
+  if (digests === null) return { kind: "skipped", reason: "no_digests" };
+  if (digests === "invalid") return { kind: "skipped", reason: "invalid_digests" };
+  const expected = digests.get(options.file);
+  if (!expected) return { kind: "skipped", reason: "not_listed" };
+  const root = join(home, CHILD_FILL_DIR);
+  const dir = childBinaryCacheDir(home, options.version);
+  let lock = null;
+  try {
+    assertTrustedAncestors(home);
+    const refused = options.claimCache?.() ?? null;
+    if (refused) return { kind: "skipped", reason: refused };
+    const rootIdentity = realDirectory(root);
+    lock = acquireFillLock(root, rootIdentity, options.now ?? Date.now);
+    if (!lock) return { kind: "skipped", reason: "busy" };
+    const identity = realDirectory(dir);
+    const present = readCachedBuild(join(dir, options.file));
+    const fetched = [];
+    if (!(present && sha256Hex(present) === expected)) {
+      const bytes = await download(childReleaseAssetUrl(options.version, options.file), options.fetchImpl ?? fetch, options.timeoutMs ?? 60_000);
+      if (!bytes || sha256Hex(bytes) !== expected) return { kind: "filled", cached: [], fetched: [], failed: [options.file] };
+      assertFillLockHeld(lock);
+      publish(dir, identity, options.file, bytes);
+      fetched.push(options.file);
+    }
+    assertFillLockHeld(lock);
+    // As the fill does: the manifest lists what is verified on disk now, plus lines for targets the release does not name.
+    const verified = verifiedOnDisk(dir, digests);
+    const manifest = new Map([...readCacheManifest(dir)].filter(([file]) => !digests.has(file)));
+    for (const [file, sha] of verified) manifest.set(file, sha);
+    publish(dir, identity, "SHA256SUMS", Buffer.from([...manifest].map(([file, sha]) => sha + "  " + file + "\n").join("")));
+    return { kind: "filled", cached: [...verified.keys()].sort(), fetched, failed: verified.has(options.file) ? [] : [options.file] };
+  } finally {
+    releaseFillLock(lock);
+  }
 }

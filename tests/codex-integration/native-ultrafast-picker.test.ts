@@ -1,12 +1,3 @@
-/**
- * Native Ultrafast in the Codex speed picker.
- *
- * Users reported that Ultrafast never appeared in the Codex Desktop speed menu for
- * gpt-6-astra or gpt-6.1-sol, even with the Ultra Fast switch on. Codex builds that menu from
- * the model's service_tiers in model_catalog_json, and our generated catalog only ever
- * carried the bundled priority tier. These tests pin the catalog projection on both real
- * writers and the request path that carries the chosen tier to the ChatGPT backend.
- */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -54,6 +45,26 @@ describe("native Ultrafast catalog projection", () => {
   const catalog = () => [...ULTRAFAST_MODELS.map(slug => nativeRow(slug)), nativeRow("gpt-6-sol", {
     service_tiers: [fastTier("1.5x speed")], default_service_tier: "priority",
   })];
+
+  test("account roster evidence withdraws and restores only generated account-bound tiers", () => {
+    const slug = "gpt-6.2-sol";
+    const account = nativeRow(`personal/${slug}`, { opencodex_catalog_kind: CODEX_ACCOUNT_BOUND_CATALOG_KIND });
+    const bare = nativeRow(slug);
+    const options = (models: readonly string[] | undefined): Partial<ObservedCatalogMergeInput> => ({
+      accountSelectors: ["personal"], accountBoundEntries: [account],
+      observedUltraFastModelsBySelector: models === undefined ? new Map() : new Map([["personal", models]]),
+    });
+    const unknown = merge([bare], true, options(undefined));
+    expect(row(unknown, `personal/${slug}`).service_tiers).toContainEqual(ULTRAFAST);
+    const withdrawn = merge(unknown, true, options([]));
+    expect(row(withdrawn, `personal/${slug}`).service_tiers).not.toContainEqual(ULTRAFAST);
+    expect(row(withdrawn, slug).service_tiers).toContainEqual(ULTRAFAST);
+    expect(row(merge(withdrawn, true, options([slug])), `personal/${slug}`).service_tiers).toContainEqual(ULTRAFAST);
+    expect(row(merge(withdrawn, true, options(undefined)), `personal/${slug}`).service_tiers).toContainEqual(ULTRAFAST);
+    const operator = { id: "ultrafast", name: "operator" };
+    const hand = nativeRow(slug, { service_tiers: [operator], additional_speed_tiers: ["ultrafast"] });
+    expect(row(merge([hand], true, options([])), `personal/${slug}`).service_tiers).toContainEqual(operator);
+  });
 
   test("the descriptor is the exact picker copy", () => {
     expect(NATIVE_ULTRAFAST_SERVICE_TIER).toEqual(ULTRAFAST);
@@ -143,7 +154,6 @@ describe("native Ultrafast catalog projection", () => {
   });
 
   test.each(ULTRAFAST_MODELS)("%s ownership comes from provenance, never from matching text", slug => {
-    // An operator may have written the generated descriptor verbatim before this switch existed.
     const handWritten = nativeRow(slug, {
       service_tiers: [fastTier("2x speed, increased usage"), { ...ULTRAFAST }], additional_speed_tiers: ["fast", "ultrafast"],
     });
@@ -154,7 +164,6 @@ describe("native Ultrafast catalog projection", () => {
     const on = row(merge([handWritten], true), slug);
     expect(on.opencodex_generated_service_tiers).toBeUndefined();
     expect(row(merge([on], false), slug).service_tiers).toEqual(off.service_tiers);
-    // Only the field the switch filled is withdrawn when the operator supplied the other.
     const speedsOnly = nativeRow(slug, { additional_speed_tiers: ["fast", "ultrafast"] });
     const claimed = row(merge([speedsOnly], true), slug);
     expect(claimed.opencodex_generated_service_tiers).toEqual(["service_tiers"]);
@@ -260,10 +269,6 @@ for (const writer of ["retained-sync", "convergence"] as const) {
   }, SPAWN_BUDGET_MS);
 }
 
-/**
- * The picker choice is only useful if the request carries it. Drive the real Responses
- * handler to the canonical ChatGPT backend and read the outbound body.
- */
 describe("an Ultrafast request on the native route", () => {
   const originalFetch = globalThis.fetch;
   const previousHomes = { ocx: process.env.OPENCODEX_HOME, codex: process.env.CODEX_HOME };

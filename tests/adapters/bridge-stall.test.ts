@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { createOpenAIChatAdapter } from "../../src/adapters/openai-chat";
+import { createTestTranslatorBudget } from "../helpers/translator-budget";
 import { bridgeToResponsesSSE } from "../../src/bridge";
+import { createClaudeStructuredOutputEmitter, type ClaudeStructuredOutputSpec } from "../../src/adapters/claude-cli/structured-output";
 import type { AdapterEvent } from "../../src/types";
 import { decodeReasoningEnvelope } from "../../src/responses/reasoning-envelope";
 
@@ -145,10 +148,6 @@ describe("bridge stall watchdog budget", () => {
   }
 
   test("a disabled budget (stallTimeoutSec: 0) does not kill a silent upstream on the first beat", async () => {
-    // Regression: resolveStallTimeoutSec(0) used to floor to 1s, and maxStallTicks then rounded to
-    // 0, so `++stallTicks >= 0` tripped the watchdog on the very first silent beat — killing a
-    // healthy but silent turn after ~one heartbeat interval (~2s in production). A disabled budget
-    // must leave the stream open; only wire keepalives flow until the upstream actually emits.
     const heartbeatMs = 50;
     const { timers, tick } = beatSeam();
 
@@ -233,32 +232,87 @@ describe("bridge stall watchdog budget", () => {
   });
 
   test("an armed budget still kills a silent upstream (watchdog intact for public)", async () => {
-    // Guard against over-correction: a positive budget on a public upstream must still terminate a
-    // silent stream. stallTimeoutSec 1 → maxStallTicks = ceil(1000/50) = 20 silent beats.
-    const heartbeatMs = 50;
-    const stallTimeoutSec = 1;
-    const maxStallTicks = Math.ceil((stallTimeoutSec * 1000) / heartbeatMs);
-    const { timers, tick } = beatSeam();
-
-    async function* silent(): AsyncGenerator<AdapterEvent> {
-      await new Promise<void>(() => {}); // never emits
+    const adapter = createOpenAIChatAdapter({ adapter: "openai-chat", baseUrl: "https://example.test/v1", apiKey: "key" });
+    for (const finish of [false, true]) {
+      const { timers, tick } = beatSeam();
+      let source!: ReadableStreamDefaultController<Uint8Array>;
+      const stream = new ReadableStream<Uint8Array>({ start(controller) { source = controller; } });
+      const events = adapter.parseStream(new Response(stream), createTestTranslatorBudget());
+      const result = collectSse(bridgeToResponsesSSE(
+        events, "model", undefined, undefined, undefined, () => source.close(), 500,
+        { stallTimeoutSec: 1, localUpstream: false, timers },
+      ));
+      const send = (line: string) => source.enqueue(new TextEncoder().encode(line + "\n\n"));
+      for (let i = 0; i < 3; i++) {
+        send(": prefill");
+        await flush();
+        tick();
+      }
+      if (finish) {
+        send('data: {"choices":[{"delta":{"content":"ok"}}]}');
+        send("data: [DONE]");
+        source.close();
+      } else {
+        tick(); tick();
+      }
+      const frames = await result;
+      expect(frames.some(f => stallReason(f) === "upstream_stall_timeout")).toBe(!finish);
+      expect(frames.some(f => f.event === "response.completed")).toBe(finish);
     }
+  });
 
+  test("buffered structured text heartbeats keep the stall watchdog alive while a silent CLI still times out", async () => {
+    const spec: ClaudeStructuredOutputSpec = {
+      kind: "json_schema",
+      strict: false,
+      promptGuidance: "",
+      validateFinalText: text => text === '{"answer":"ok"}' ? { ok: true } : { ok: false, message: "invalid fixture" },
+    };
+    const { timers, tick } = beatSeam();
+    const pending: AdapterEvent[] = [];
+    let wake: (() => void) | undefined;
+    let closed = false;
+    const emitter = createClaudeStructuredOutputEmitter(spec, event => {
+      pending.push(event);
+      wake?.();
+      wake = undefined;
+    });
+    async function* active(): AsyncGenerator<AdapterEvent> {
+      for (;;) {
+        if (pending.length > 0) { yield pending.shift()!; continue; }
+        if (closed) return;
+        await new Promise<void>(resolve => { wake = resolve; });
+      }
+    }
     const framesPromise = collectSse(bridgeToResponsesSSE(
-      silent(),
-      "model",
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      heartbeatMs,
-      { stallTimeoutSec, localUpstream: false, timers },
+      active(), "model", undefined, undefined, undefined, undefined, 50,
+      { stallTimeoutSec: 1, localUpstream: false, timers },
     ));
-
     await flush();
-    for (let i = 0; i < maxStallTicks + 2; i++) tick();
-
+    for (const piece of ['{"answer":"', 'ok"}']) {
+      emitter.emit({ type: "text_delta", text: piece });
+      await flush();
+      for (let i = 0; i < 15; i++) tick();
+      await flush();
+    }
+    emitter.emit({ type: "done", stopReason: "stop", usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 } });
+    closed = true;
+    wake?.();
     const frames = await framesPromise;
-    expect(frames.some(f => stallReason(f) === "upstream_stall_timeout")).toBe(true);
+    expect(frames.some(frame => stallReason(frame) === "upstream_stall_timeout")).toBe(false);
+    expect(frames.some(frame => frame.event === "response.completed")).toBe(true);
+
+    const silentSeam = beatSeam();
+    async function* silent(): AsyncGenerator<AdapterEvent> {
+      await new Promise<void>(() => {});
+    }
+    const silentPromise = collectSse(bridgeToResponsesSSE(
+      silent(), "model", undefined, undefined, undefined, undefined, 50,
+      { stallTimeoutSec: 1, localUpstream: false, timers: silentSeam.timers },
+    ));
+    await flush();
+    for (let i = 0; i < 22; i++) silentSeam.tick();
+    const silentFrames = await silentPromise;
+    expect(silentFrames.some(frame => stallReason(frame) === "upstream_stall_timeout")).toBe(true);
   });
 });

@@ -88,7 +88,7 @@ Les implémentations OAuth se trouvent dans `oauth/`. Les jetons d’accès sont
 
 Par défaut, `server/index/serve-options.ts` sert HTTP/SSE sur `/v1/responses`. Si Codex tente une mise à niveau WebSocket de Responses alors que `websockets` vaut `false`, opencodex renvoie `426 upgrade_required` ; Codex revient alors à HTTP pour cette session. Lorsque `"websockets": true` est défini, le même point de terminaison accepte la mise à niveau et utilise le pont WebSocket.
 
-Indépendamment de ce réglage côté client, les requêtes canoniques transmises à ChatGPT avec `stream: true` à la racine peuvent utiliser le transport WebSocket en amont de Codex avec une version stable de Bun 1.4.0 ou ultérieure. Le package actuel inclut Bun **1.4.4**. Les anciennes versions intégrées, comme Bun 1.3.14, les préversions et les identités de runtime impossibles à vérifier utilisent HTTP/SSE. Les réponses WS en amont qui réussissent conservent le contrat SSE en aval et contournent `tee()` au moyen d’un relais borné à lecteur unique et avide (4 MiB par trame brute/enveloppée et une file de production de 8 MiB). Le dépassement de la file ferme la connexion en amont et émet en aval un événement terminal `response.failed`, suivi de `[DONE]`.
+Indépendamment de ce réglage côté client, les requêtes canoniques transmises à ChatGPT avec `stream: true` à la racine peuvent utiliser le transport WebSocket en amont de Codex avec une version stable de Bun 1.4.0 ou ultérieure. Le package actuel inclut Bun **1.5.0**. Les anciennes versions intégrées, comme Bun 1.3.14, les préversions et les identités de runtime impossibles à vérifier utilisent HTTP/SSE. Les réponses WS en amont qui réussissent conservent le contrat SSE en aval et contournent `tee()` au moyen d’un relais borné à lecteur unique et avide (4 MiB par trame brute/enveloppée et une file de production de 8 MiB). Le dépassement de la file ferme la connexion en amont et émet en aval un événement terminal `response.failed`, suivi de `[DONE]`.
 
 Pour le modèle sortant final `gpt-5.3-codex-spark`, la transmission canonique à ChatGPT
 désactive explicitement Responses Lite dans l’en-tête HTTP et les métadonnées natives des
@@ -104,7 +104,7 @@ Le compactage du contexte Codex fonctionne avec les modèles routés. `server/re
 ## Mise en cache et catalogue
 
 - `codex/model-cache.ts` conserve en mémoire, par fournisseur, un cache TTL des résultats actifs de `/models` (5 min par défaut, comme le propre cache de Codex), avec repli sur une version périmée en cas d’échec de récupération.
-- `codex/catalog/sync.ts`, exporté par la façade `codex/catalog.ts`, fusionne les modèles routés dans le catalogue de Codex sous forme d’entrées avec espace de noms, place en premier les [modèles de sous-agents](/fr/guides/codex-integration/#le-sélecteur-de-sous-agents) mis en avant, filtre `disabledModels` et peut restaurer intégralement le catalogue d’origine à partir d’une sauvegarde créée une seule fois.
+- `codex/catalog/retained-sync.ts`, exporté par la façade `codex/catalog.ts`, fusionne les modèles routés dans le catalogue de Codex sous forme d’entrées avec espace de noms, place en premier les [modèles de sous-agents](/fr/guides/codex-integration/#le-sélecteur-de-sous-agents) mis en avant, filtre `disabledModels` et peut restaurer intégralement le catalogue d’origine à partir d’une sauvegarde créée une seule fois.
 
 ## Effort de raisonnement
 

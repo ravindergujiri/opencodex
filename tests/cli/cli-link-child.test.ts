@@ -1,8 +1,3 @@
-/**
- * #6957: management commands on a Remote Link Child either read the Home over the link or are
- * refused with one message that names the Home and the link. Nothing is sent for a refusal, and
- * no refusal points at a relay transport a link Child never has.
- */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -141,6 +136,30 @@ describe("management CLI on a Remote Link Child", () => {
     const write = await apiJson({ fetchImpl: homeServing({}, seen) }, LINK_HOME_BASE, "PUT", "/api/codex-auth/active");
     expect(write.status).toBe(403);
     expect(String(write.json.error)).toContain("PUT /api/codex-auth/active runs on the Home");
+    expect(seen).toHaveLength(1);
+  });
+
+  test("the pool-window diagnostic reaches the Home as a read and keeps refresh queries refused", async () => {
+    writeChild();
+    const seen: Request[] = [];
+    const logs: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: unknown[]) => { logs.push(args.map(String).join(" ")); };
+    let code: number;
+    try {
+      const { cmdAccountHistory } = await import("../../src/cli/account-history");
+      code = await cmdAccountHistory(["openai", "--pool-windows", "--json"], {
+        baseUrl: LINK_HOME_BASE,
+        fetchImpl: homeServing({ rows: [], coverage: {} }, seen),
+      });
+    } finally { console.log = originalLog; }
+    expect(code).toBe(0);
+    expect(JSON.parse(logs.join("\n"))).toEqual({ rows: [], coverage: {} });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.url).toBe(`http://127.0.0.1:${TUNNEL}/v1/link-management/api/codex-auth/quota/pool-windows`);
+    const refresh = await apiJson({ fetchImpl: homeServing({}, seen) }, LINK_HOME_BASE, "GET", "/api/codex-auth/quota/pool-windows?refresh=1");
+    expect(refresh.status).toBe(403);
+    expect(String(refresh.json.error)).toContain("GET /api/codex-auth/quota/pool-windows runs on the Home");
     expect(seen).toHaveLength(1);
   });
 

@@ -11,7 +11,7 @@ import { normalizeProxyAddress, parseDashboardTrustedProxy } from "../config/das
  * Antigravity ACP provider, plan 080). A turn with no recorded scope is not local: internal or
  * context-free calls fail closed.
  */
-export interface RequestPeerSnapshot { readonly local: boolean }
+interface RequestPeerSnapshot { readonly local: boolean }
 
 const scope = new AsyncLocalStorage<RequestPeerSnapshot>();
 
@@ -30,6 +30,11 @@ const FORWARDING_HEADERS = [
   "tailscale-user-login", "tailscale-user-name", "via",
 ] as const;
 
+export function hasProxyEvidence(ingress: string, peerAddress: string, declaredProxy?: unknown, headers?: Headers): boolean {
+  return (headers !== undefined && FORWARDING_HEADERS.some(name => headers.has(name)))
+    || (ingress === "public" && isDeclaredProxyPeer(peerAddress, declaredProxy));
+}
+
 /**
  * Local only for a loopback peer on a listener a local client uses. `declaredProxy` is the configured
  * `dashboardTrustedProxy`: a peer the operator declared as a reverse proxy forwards other clients, so
@@ -42,8 +47,7 @@ export function classifyRequestPeer(
   headers?: Headers,
 ): RequestPeerSnapshot {
   const loopback = LOCAL_INGRESSES.has(ingress) && typeof peerAddress === "string" && LOOPBACK_ADDRESSES.has(peerAddress);
-  const relayed = headers !== undefined && FORWARDING_HEADERS.some(name => headers.has(name));
-  return Object.freeze({ local: loopback && !relayed && !(ingress === "public" && isDeclaredProxyPeer(peerAddress, declaredProxy)) });
+  return Object.freeze({ local: loopback && !hasProxyEvidence(ingress, peerAddress, declaredProxy, headers) });
 }
 
 function isDeclaredProxyPeer(peerAddress: string, declaredProxy: unknown): boolean {
@@ -53,7 +57,6 @@ function isDeclaredProxyPeer(peerAddress: string, declaredProxy: unknown): boole
   return typeof settings !== "string" && peer !== null && settings.addresses.has(peer);
 }
 
-/** Run one request, or one WebSocket frame, inside its fixed peer snapshot. */
 export function runWithRequestPeer<T>(snapshot: RequestPeerSnapshot | undefined, run: () => T): T {
   return snapshot ? scope.run(snapshot, run) : scope.exit(run);
 }

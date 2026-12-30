@@ -42,7 +42,8 @@ default = true
 
 - **Additive:** your own config outside the fence is never touched. Before the first
   injection into a pre-existing file, a one-time backup is written to
-  `~/.grok/config.toml.bak-opencodex`.
+  `~/.grok/config.toml.bak-opencodex`. A file that is not UTF-8 text is left as it is, because
+  writing it back would damage the characters in it.
 - **Idempotent:** every `ocx start` (and `ocx ensure` while autostart is enabled) replaces
   the fenced block with the current catalog.
 - **Removed on teardown:** `ocx stop`, `ocx eject`, `ocx uninstall`, and graceful
@@ -89,6 +90,10 @@ traces reach Grok natively as Responses reasoning items. Set `reasoning.summary:
 a client wants the model to think without returning the trace. An explicit `reasoning.summary`
 wins over the route default.
 
+To keep Grok Build's strict stream decoder working with routed models, opencodex removes
+unsupported metadata and named keepalive events from Grok Build's Responses stream. Ordinary
+Responses requests still receive these upstream events.
+
 ## Authentication note
 
 Grok Build requires a non-empty API key for custom models even on loopback. The injected
@@ -130,6 +135,8 @@ If `ocx provider test xai` or a Grok turn tells you the account uses **Legacy (n
 the xAI/Grok privacy settings and switch the account to **Privacy Mode**. Then run
 `ocx provider test xai` again. This setting also blocks model discovery and quota checks, which
 report the same guidance in the OpenCodex service log. You can keep your existing OAuth login.
+If a Grok Responses stream has already started when a replacement request hits this 403,
+the stream ends with `permission_denied` and the same Privacy Mode guidance.
 If the Grok model is part of a Responses combo, the combo can try another eligible model.
 If the combo exhausts its eligible models, a confirmed context-window error or applicable quota
 response takes precedence over the Privacy Mode guidance.

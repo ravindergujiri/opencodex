@@ -56,7 +56,6 @@ describe("Vertex routed compaction summary delivery", () => {
     const upstreamOrigin = vertex ? "https://aiplatform.googleapis.com" : "https://generativelanguage.googleapis.com";
     const config = {
       defaultProvider: "fixture",
-      // #6881's regular-turn option must not replay a routed compaction.
       emptyCompletionRetry: true,
       ...(emergency ? { compactionRecovery: { enabled: true, model: "emergency/fixture-fallback" } } : {}),
       providers: {
@@ -106,11 +105,11 @@ describe("Vertex routed compaction summary delivery", () => {
     if (vertex) expect(sent?.url.pathname).toContain("/projects/fixture-project/locations/global/");
     expect(sent?.body.tools === undefined).toBe(compact);
     if (vertex) expect(sent?.body.generationConfig).toHaveProperty("thinkingConfig");
-    if (!response.ok || !stream) return { http: response.status, body, json: JSON.parse(body) };
+    if (!response.ok || !stream) return { http: response.status, headers: response.headers, body, json: JSON.parse(body) };
     const frames = body.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
     const terminals = frames.filter(event => /^response\.(completed|failed|incomplete)$/.test(event.type));
     expect(terminals).toHaveLength(1);
-    return { http: response.status, body, json: terminals[0].response };
+    return { http: response.status, headers: response.headers, body, json: terminals[0].response };
   }
 
   for (const format of ["sse", "json"] as const) {
@@ -150,8 +149,16 @@ describe("Vertex routed compaction summary delivery", () => {
     });
 
     test(`V2 ${format}: an empty STOP does not dispatch the configured emergency model`, async () => {
-      const { body } = await send({ parts: [], finishReason: "STOP" }, format, { emergency: true });
-      expect(body).toContain("compaction_invalid_summary");
+      const { http, headers, body, json } = await send({ parts: [], finishReason: "STOP" }, format, { emergency: true });
+      expect(json.error.code).toBe("compaction_invalid_summary");
+      if (format === "json") {
+        expect(http).toBe(502);
+        expect(headers.get("x-should-retry")).toBe("false");
+        expect(headers.has("retry-after")).toBe(false);
+      } else {
+        expect(json.status).toBe("failed");
+        expect(json.retryable).toBe(false);
+      }
       expect(body).not.toContain('"type":"compaction"');
     });
 

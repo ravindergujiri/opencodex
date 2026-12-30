@@ -38,7 +38,7 @@ default = true
 # <<< opencodex managed block <<<
 ```
 
-- **Aditivo:** tu configuración fuera de los delimitadores nunca se modifica. Antes de la primera inserción en un archivo existente, se guarda una única copia de seguridad en `~/.grok/config.toml.bak-opencodex`.
+- **Aditivo:** tu configuración fuera de los delimitadores nunca se modifica. Antes de la primera inserción en un archivo existente, se guarda una única copia de seguridad en `~/.grok/config.toml.bak-opencodex`. Un archivo que no es texto UTF-8 se deja como está, porque volver a escribirlo dañaría sus caracteres.
 - **Idempotente:** cada `ocx start` (y `ocx ensure` mientras el inicio automático esté habilitado) sustituye el bloque delimitado por el catálogo actual.
 - **Eliminación al detener:** `ocx stop`, `ocx eject`, `ocx uninstall` y el apagado ordenado del daemon sin servicio eliminan el bloque delimitado y restauran tu archivo byte por byte. Con un administrador de servicios, la eliminación se realiza mediante `ocx stop`/`ocx uninstall` (los procesos en modo servicio conservan intencionalmente el bloque entre reinicios).
 - **Protección frente a conflictos:** se respetan los alias que ya hayas definido en tus tablas `[model.*]` (opencodex añade sufijos a sus propias entradas). Si los delimitadores están dañados (hay un marcador de inicio sin marcador de fin), se rechaza cualquier cambio automático y se solicita una reparación manual.
@@ -58,6 +58,8 @@ grok -m ocx-anthropic-claude-opus-4-8 -p "hello"
 Los controles `/effort` y `--effort` de Grok Build solo funcionan con modelos cuya entrada del catálogo anuncia una escala de niveles: al obtener la lista de modelos, Grok lee la respuesta sin procesar de `GET /v1/models`, cuyas entradas deben incluir `supports_reasoning_effort` y las opciones de menú `reasoning_efforts`. En cada tabla `[model.*]` administrada se escribe una representación de esa escala compatible con Grok (`supports_reasoning_effort`, el valor predeterminado `reasoning_effort` y las filas del selector `[[model.<alias>.reasoning_efforts]]`), para que el menú esté disponible cuando Grok lea el modelo de `config.toml`. Para los modelos enrutados, opencodex refleja los niveles configurados del proveedor (`reasoningEfforts` / `modelReasoningEfforts` y el valor predeterminado de `modelDefaultReasoningEfforts`). Estos metadatos describen la escala de la ruta configurada en el proxy. Los adaptadores pueden emular el razonamiento o convertir los niveles en campos específicos del proveedor. Los modelos enrutados con una escala configurada muestran el control de esfuerzo en Grok Build igual que en Codex. Los modelos con una lista de niveles vacía no muestran ese control, en consonancia con Codex. Las entradas nativas de GPT-5.6 son independientes: conservan y exponen las escalas de razonamiento fijadas de origen, en lugar de los metadatos de enrutamiento configurados por el proveedor. Se conservan los niveles válidos de Grok, incluidos `none` y `minimal`, cuando se anuncian. Los niveles no admitidos o duplicados, incluido `ultra`, exclusivo de Codex, se omiten del archivo para que todas las opciones del selector puedan seleccionarse.
 
 Grok Build se comunica con opencodex mediante la API Responses. Cuando la ruta anuncia una escala de razonamiento, el paso directo de Responses reenvía `reasoning.summary` según la configuración, de modo que las trazas de razonamiento llegan a Grok de forma nativa como elementos de razonamiento de Responses. Establece `reasoning.summary: "none"` si el cliente quiere que el modelo razone sin devolver la traza. Un valor explícito de `reasoning.summary` tiene prioridad sobre el valor predeterminado de la ruta.
+
+Para que el decodificador estricto de flujos de Grok Build siga funcionando con modelos enrutados, opencodex elimina los eventos de metadatos no admitidos y los eventos keepalive con nombre del flujo Responses de Grok Build. Las solicitudes Responses normales siguen recibiendo estos eventos del upstream.
 
 <a id="authentication-note"></a>
 
@@ -80,6 +82,8 @@ abre los ajustes de privacidad de xAI/Grok y selecciona **Privacy Mode**. Despu�
 ejecutar `ocx provider test xai`. Este ajuste también bloquea la detección de modelos y las
 consultas de cuota. El registro del servicio OpenCodex muestra las mismas indicaciones. Puedes
 seguir usando la sesión OAuth actual.
+Si una solicitud de reemplazo recibe este error 403 después de iniciarse un flujo de Grok
+Responses, el flujo termina con `permission_denied` y la misma indicación sobre Privacy Mode.
 Si el modelo Grok forma parte de un combo de Responses, el combo puede probar otro modelo
 elegible. Si se agotan los modelos elegibles, un error confirmado de ventana de contexto o
 una respuesta de cuota aplicable tiene prioridad sobre la indicación de Privacy Mode.

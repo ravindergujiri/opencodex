@@ -34,6 +34,7 @@ import {
   buildAdvisorUserPrompt,
   type AdvisorContextInput,
 } from "./context";
+import { cutHead } from "./text-cut";
 import {
   ADVISOR_ADMISSION_SCOPE_HEADER,
   AdvisorAdmissionScopeEncodedBoundExceeded,
@@ -44,6 +45,7 @@ import {
 import type { AdmissionModelScope } from "../server/admission-model-scope";
 import type { CapturedAdmissionPolicy } from "../types/admission-policy";
 import { captureAdmissionPolicy } from "../server/capture-admission-policy";
+import { runOutsideTurnReplay } from "../lib/turn-replay-gate";
 
 /**
  * The header the advisor presents on its own loopback request. Its VALUE is this process's
@@ -238,7 +240,7 @@ function isTerminalStreamChunk(chunk: unknown): boolean {
     !!choice && typeof choice === "object" && typeof (choice as { finish_reason?: unknown }).finish_reason === "string");
 }
 
-export async function consultAdvisor(
+async function consultAdvisorInHelperScope(
   input: AdvisorContextInput,
   config: Pick<OcxConfig, "port" | "hostname" | "apiKeys" | "unauthenticatedLoopbackListener">,
   effort: string,
@@ -499,7 +501,7 @@ export async function consultAdvisor(
       }
       return {
         ok: true,
-        advice: content.length > MAX_ADVICE_CHARS ? `${content.slice(0, MAX_ADVICE_CHARS)}… [truncated]` : content,
+        advice: content.length > MAX_ADVICE_CHARS ? `${cutHead(content, MAX_ADVICE_CHARS)}… [truncated]` : content,
         advisorModel: input.advisorModel,
         durationMs,
         effectiveEffort: readAdvisorReasoning(res.headers),
@@ -526,4 +528,9 @@ export async function consultAdvisor(
     sidecarExit();
     linkedSignal.cleanup();
   }
+}
+
+/** A helper request, not the caller's turn: its refusals never seal that turn (src/lib/turn-replay-gate.ts). */
+export function consultAdvisor(...args: Parameters<typeof consultAdvisorInHelperScope>): ReturnType<typeof consultAdvisorInHelperScope> {
+  return runOutsideTurnReplay(() => consultAdvisorInHelperScope(...args));
 }

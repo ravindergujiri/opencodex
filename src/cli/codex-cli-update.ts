@@ -15,6 +15,7 @@ import {
   type CodexCliUpdateChannel,
   type CodexCliUpdatePlan,
   type CodexCliUpdatePlanDeps,
+  type CodexCliUpdateRefusal,
 } from "../codex/cli-update-plan";
 import { runCodexCliUpdateApplyInWorker, runCodexCliUpdatePlanInWorker } from "../codex/cli-update-job-worker";
 import {
@@ -23,14 +24,13 @@ import {
 } from "../codex/runtime";
 import { CliUsageError, isJsonOption, printData, runCliAction } from "./runtime-api";
 import { codexCliUpdateInspectionDeps } from "../codex/cli-update-inspection-context";
-export { codexCliUpdateInspectionDeps } from "../codex/cli-update-inspection-context";
 import { trustedNodeLauncherContext } from "./launcher-context";
 import type { CodexCliApplyDeps, CodexCliApplyResult } from "../codex/cli-update-apply";
 import { randomUUID } from "node:crypto";
 import { admitCodexCliUpdateJob, readCodexCliUpdateJob, runCodexCliUpdateJob } from "../codex/cli-update-job";
 import { CodexCliJobResultPersistenceError, normalizeCodexCliJobResult } from "../codex/cli-update-job-execution";
 
-export const CODEX_CLI_UPDATE_USAGE = `Usage:
+const CODEX_CLI_UPDATE_USAGE = `Usage:
   ocx system codex-cli-update check [--json]
   ocx system codex-cli-update attest [--json]
   ocx system codex-cli-update attest --candidate <absolute-path> --npm-prefix <absolute-path> --npm-cli <absolute-path> --node <absolute-path> [--json]
@@ -38,14 +38,14 @@ export const CODEX_CLI_UPDATE_USAGE = `Usage:
   ocx system codex-cli-update apply --plan-id <32-hex> --yes [--request-id <key>] [--json]
   ocx system codex-cli-update status <job-id> [--json]`;
 
-export type ParsedCodexCliUpdateArgs =
+type ParsedCodexCliUpdateArgs =
   | Readonly<{ action: "check"; json: boolean }>
   | Readonly<{ action: "plan"; json: boolean; channel: CodexCliUpdateChannel }>
   | Readonly<{ action: "apply"; json: boolean; planId: string; requestId: string }>
   | Readonly<{ action: "status"; json: boolean; jobId: string }>
   | Readonly<{ json: boolean; attest: CodexCliInstallationIdentityInput | "selected" }>;
 
-export interface CodexCliUpdateCommandDeps {
+interface CodexCliUpdateCommandDeps {
   readonly readJob?: typeof readCodexCliUpdateJob;
   readonly inspectInstall?: (deps: CodexCliInstallProvenanceDeps) => Promise<CodexCliInstallReport>;
   readonly inspectIdentity?: (input: CodexCliInstallationIdentityInput) => Promise<CodexCliInstallationIdentityReport>;
@@ -91,6 +91,15 @@ function installSummary(report: CodexCliInstallReport): string[] {
   ];
 }
 
+const REFUSAL_HELP: Partial<Record<CodexCliUpdateRefusal, string>> = {
+  node_unsupported: "this Node.js is too old for the update. Update it to 22.15, 23.5 or newer.",
+  node_not_trusted: "OpenCodex does not start this Node.js, because it cannot rule out that another account changes its files. Codex was not updated. Use a Node.js in a folder that only you and administrators can change, then check again.",
+  target_unresolved: "the latest version could not be read. Try again. If it stays like this, check your network and proxy.",
+  target_unverified: "the registry entry of the latest version could not be verified. Do not install it by hand. If it stays like this, please report it.",
+};
+
+const BY_HAND = "To update by hand, make sure that no update is running, close Codex, then run the command below. It updates the Codex of the npm in your terminal. If you have several, 'npm prefix -g' shows the folder that it updates.";
+
 function planSummary(plan: CodexCliUpdatePlan): string[] {
   const lines = [
     `applicable: ${plan.applicable ? "yes" : "no"}`,
@@ -104,7 +113,12 @@ function planSummary(plan: CodexCliUpdatePlan): string[] {
     `session: ${plan.session.state}${plan.session.matches === null ? "" : ` (${plan.session.matches})`}`,
   ];
   if (plan.planId) lines.push(`plan: ${plan.planId}`);
-  if (plan.command) lines.push(`command: ${plan.command.join(" ")} (indicative — apply verifies both packed archives and installs their local files)`);
+  if (plan.node) lines.push(`node: ${plan.node.version ? plan.node.version + " at " : ""}${plan.node.path}`);
+  if (plan.node?.refusedPath) lines.push(`not-accepted: ${plan.node.refusedPath}`);
+  const help = plan.refusal ? REFUSAL_HELP[plan.refusal] : undefined;
+  if (help) lines.push(`help: ${help}${plan.command ? " " + BY_HAND : ""}`);
+  if (plan.openUpdate) lines.push("open-update: an earlier update may still be open, or there are too many update records, so no command is shown. Run 'ocx doctor' to see what to do.");
+  if (plan.command) lines.push(`command: ${plan.command.join(" ")}${plan.refusal ? "" : " (indicative — apply verifies both packed archives and installs their local files)"}`);
   return lines;
 }
 
@@ -329,7 +343,12 @@ export async function handleCodexCliUpdateCommand(
       return;
     }
     if (parsed.action === "apply") {
-      const admitted = await admitCodexCliUpdateJob({ requestId: parsed.requestId, planId: parsed.planId, confirmed: true });
+      const admitted = await admitCodexCliUpdateJob({ requestId: parsed.requestId, planId: parsed.planId, confirmed: true })
+        .catch((error: unknown) => {
+          if ((error as Error).message !== "store_full") throw error;
+          throw new Error("store_full: The list of Codex CLI updates is full, so this update was not started. Finished ones make room a day after they ended. "
+            + "Run 'ocx doctor': it shows the details and what to do.");
+        });
       const apply = deps.applyUpdate
         ?? ((planId: string) => runCodexCliUpdateApplyInWorker(planId, { jobId: admitted.job.jobId }));
       let job: Awaited<ReturnType<typeof runCodexCliUpdateJob>>;

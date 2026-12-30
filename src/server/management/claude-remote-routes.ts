@@ -1,6 +1,13 @@
 import { adoptPersistedClaudeCode, mutatePersistedConfig } from "../../config";
 import { getConfigDir } from "../../config/paths";
-import { claudeInterceptProxyPort, getClaudeInterceptState } from "../../claude/intercept/runtime";
+import { assertPersistedConfigNotNewer, throwNewerVersionRefusal } from "../../config/persisted-mutation";
+import { isConfigWriteRefusal } from "../../config/write-refusal";
+import {
+  claudeInterceptProxyPort,
+  ensureClaudeRemoteProxy,
+  getClaudeInterceptState,
+  getClaudeRemoteProxyPort,
+} from "../../claude/intercept/runtime";
 import {
   deprovisionRemoteHost,
   inspectRemoteHost,
@@ -48,12 +55,16 @@ function configuredRemoteHosts(ctx: ManagementContext): OcxClaudeRemoteHostConfi
   return Array.isArray(raw) ? raw : [];
 }
 
-function localInterceptPort(ctx: ManagementContext): number {
+function localInterceptPort(ctx: ManagementContext): number | null {
   return getClaudeInterceptState()?.proxyPort ?? claudeInterceptProxyPort(ctx.config, ctx.config.port ?? 10100);
 }
 
+function remoteProxyPort(): number {
+  return getClaudeRemoteProxyPort() ?? 0;
+}
+
 function buildHostView(ctx: ManagementContext, entry: OcxClaudeRemoteHostConfig): ClaudeRemoteHostView {
-  const localPort = localInterceptPort(ctx);
+  const localPort = remoteProxyPort();
   const supervisor = getClaudeRemoteTunnelSupervisor();
   const liveTunnel = supervisor?.hostStatus(entry.host) ?? defaultStoppedTunnel(entry.host, entry.remotePort, localPort);
   return {
@@ -71,7 +82,6 @@ export async function handleClaudeRemoteRoutes(ctx: ManagementContext): Promise<
     return null;
   }
 
-  // GET /api/claude-remote — list configured remote hosts + live tunnel status.
   if (pathname === CLAUDE_REMOTE_PREFIX && ctx.req.method === "GET") {
     const hosts = configuredRemoteHosts(ctx).map(entry => buildHostView(ctx, entry));
     return jsonResponse({
@@ -82,7 +92,6 @@ export async function handleClaudeRemoteRoutes(ctx: ManagementContext): Promise<
     }, 200, ctx.req, ctx.config);
   }
 
-  // GET /api/claude-remote/status — detailed status, with optional `?probe=1` & `?host=<alias>`.
   if (pathname === `${CLAUDE_REMOTE_PREFIX}/status` && ctx.req.method === "GET") {
     const filterHost = ctx.url.searchParams.get("host")?.trim() || null;
     if (filterHost !== null && !isValidRemoteSshHost(filterHost)) {
@@ -113,7 +122,6 @@ export async function handleClaudeRemoteRoutes(ctx: ManagementContext): Promise<
     }, 200, ctx.req, ctx.config);
   }
 
-  // POST /api/claude-remote — add & optionally provision a remote host, persist config, start reverse tunnel.
   if (pathname === CLAUDE_REMOTE_PREFIX && ctx.req.method === "POST") {
     const refusal = interceptStartRefusal(ctx);
     if (refusal) return refusal;
@@ -125,15 +133,22 @@ export async function handleClaudeRemoteRoutes(ctx: ManagementContext): Promise<
     if (!isValidRemoteSshHost(body.host)) {
       return jsonResponse({ ok: false, error: "host must be a valid SSH host alias without leading '-'." }, 400, ctx.req, ctx.config);
     }
-    const defaultPort = localInterceptPort(ctx);
-    const remotePort = body.remotePort === undefined ? defaultPort : body.remotePort;
+    const remotePort = body.remotePort === undefined ? localInterceptPort(ctx) : body.remotePort;
+    if (body.remotePort === undefined && remotePort === null) {
+      return jsonResponse({ ok: false, error: "No local intercept port is available. Set claudeCode.intercept.port and restart OpenCodex." }, 400, ctx.req, ctx.config);
+    }
     if (typeof remotePort !== "number" || !Number.isInteger(remotePort) || remotePort < 1 || remotePort > 65535) {
       return jsonResponse({ ok: false, error: "remotePort must be an integer between 1 and 65535." }, 400, ctx.req, ctx.config);
     }
     const shouldProvision = body.provision !== false;
+    assertPersistedConfigNotNewer();
+    const localPort = await (ctx.deps.ensureClaudeRemoteProxy ?? ensureClaudeRemoteProxy)().catch(() => null);
+    if (localPort === null) {
+      return jsonResponse({ ok: false, error: "Restricted remote Claude proxy is unavailable." }, 503, ctx.req, ctx.config);
+    }
     let provisionResult: Awaited<ReturnType<typeof provisionRemoteHost>> | null = null;
     if (shouldProvision) {
-      provisionResult = await provisionRemoteHost({
+      provisionResult = await (ctx.deps.provisionRemoteHost ?? provisionRemoteHost)({
         host: body.host,
         remotePort,
         configDir: getConfigDir(),
@@ -158,11 +173,16 @@ export async function handleClaudeRemoteRoutes(ctx: ManagementContext): Promise<
       persisted.claudeCode = { ...currentClaude, remoteHosts: next };
       return { changed: true, value: structuredClone(persisted.claudeCode) };
     });
+    try { throwNewerVersionRefusal(outcome); }
+    catch (error) {
+      if (!shouldProvision || !isConfigWriteRefusal(error)) throw error;
+      return jsonResponse({ ok: false, code: error.code, provisioned: true,
+        error: `${error.message} The remote host ${body.host} was already set up, but it was not saved here and no new tunnel was started.` }, 409, ctx.req, ctx.config);
+    }
     if (outcome.status === "unavailable") {
       return jsonResponse({ ok: false, error: "Could not persist remote host configuration." }, 500, ctx.req, ctx.config);
     }
     adoptPersistedClaudeCode(ctx.config, outcome.value);
-    const localPort = localInterceptPort(ctx);
     getClaudeRemoteTunnelSupervisor()?.syncHosts(configuredRemoteHosts(ctx), localPort);
 
     return jsonResponse({
@@ -173,7 +193,6 @@ export async function handleClaudeRemoteRoutes(ctx: ManagementContext): Promise<
     }, 200, ctx.req, ctx.config);
   }
 
-  // DELETE /api/claude-remote/{host} — stop tunnel, remove from config, optionally deprovision remote host.
   if (pathname.startsWith(`${CLAUDE_REMOTE_PREFIX}/`) && ctx.req.method === "DELETE") {
     const refusal = interceptStartRefusal(ctx);
     if (refusal) return refusal;
@@ -198,11 +217,19 @@ export async function handleClaudeRemoteRoutes(ctx: ManagementContext): Promise<
       persisted.claudeCode = { ...currentClaude, remoteHosts: next };
       return { changed: true, value: structuredClone(persisted.claudeCode) };
     });
+    throwNewerVersionRefusal(outcome);
     if (outcome.status === "unavailable") {
       return jsonResponse({ ok: false, error: "Could not persist remote host removal." }, 500, ctx.req, ctx.config);
     }
     adoptPersistedClaudeCode(ctx.config, outcome.value);
-    getClaudeRemoteTunnelSupervisor()?.syncHosts(configuredRemoteHosts(ctx), localInterceptPort(ctx));
+    const remaining = configuredRemoteHosts(ctx);
+    const supervisor = getClaudeRemoteTunnelSupervisor();
+    const restrictedPort = getClaudeRemoteProxyPort();
+    if (restrictedPort !== null) supervisor?.syncHosts(remaining, restrictedPort);
+    // No restricted listener is bound, so no running tunnel targets a port this process still
+    // owns. Stop them all (an empty desired set launches nothing) rather than relaunching a
+    // survivor toward another entry's or an unbound port; the next add or startup resyncs.
+    else supervisor?.syncHosts([], 0);
 
     let deprovisioned: Awaited<ReturnType<typeof deprovisionRemoteHost>> | null = null;
     if (deprovision) {

@@ -2,10 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { forwardLinkRequestHeaders, forwardLinkUpgradeHeaders } from "../../src/client/link-relay";
 import { classifyUsageClient, normalizeRecordedClient, usageClientLogContext, usageClientName } from "../../src/usage/client";
-import { MAX_PARTITION_APP_KEYS, MAX_USAGE_APP_NAMES, usageAppIdentity } from "../../src/usage/app-breakdown";
+import { MAX_PARTITION_APP_KEYS, MAX_USAGE_APP_NAMES, usageApp, projectUsageApps, usageAppIdentity } from "../../src/usage/app-breakdown";
 import { normalizePersistedUsageRow, readUsageEntries, resetUsageReadCacheForTests, usageLogPath } from "../../src/usage/log";
-import { createUsageSummaryAccumulator, projectUsageSummary, summarizeUsage } from "../../src/usage/summary";
+import { createUsageSummaryAccumulator, projectUsageSummary } from "../../src/usage/summary";
+import { summarizeUsage } from "../helpers/usage-summary";
 import { parseUsageSource } from "../../src/usage/source-filter";
 import { createSourceFacetAccumulator } from "../../src/usage/source-facets";
 import { addFinalRequestLog, addRequestLog, aggregateAttemptUsage, clearRequestLogsForTests, getRequestLogEntries, requestLogEntryFromPersistedUsage, type RequestLogEntry } from "../../src/server/request-log";
@@ -14,6 +16,105 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { repoPath, repoRoot } from "../helpers/repo-root";
 
 describe("usage client attribution", () => {
+  test.each([
+    ["T3 Code", "T3 Code/0.178.0 (Mac OS 27.0.0; arm64) dumb (T3 Code; 2.0.0)", "t3code"],
+    ["T3 Code", "T3 Code/0.178.0 (Mac OS 27.0.0; arm64) dumb (codex_exec; 0.178.0)", "t3code"],
+    ["T3 Code", "T3 Code/0.178.0 (Mac OS 27.0.0; arm64) dumb (GOAT; 0.1.0)", "goat"],
+    ["codex_exec", "codex_exec/0.178.0 (Mac OS 27.0.0; arm64) dumb (codex_exec; 0.178.0)", "codex_cli"],
+    ["t3 code", "", "unknown"],
+    ["codex_cli_rs", "codex_cli_rs/0.178.0 dumb (GOAT; 0.1.0)", "codex_cli"],
+    ["T3 Code", "T3 Code/0.178.0 dumb (GOAT; )", "t3code"],
+    ["T3 Code", "T3 Code/0.178.0 dumb (GOAT; 0.1.0) trailing", "t3code"],
+    ["T3 Code", "claude-code/1.0", "unknown"],
+    ["goat2", "goat2/0.179.0 (Mac OS 27.2.0; arm64) dumb (GOAT; 0.1.0)", "goat"],
+    ["goat2", "", "goat"],
+    ["orca_desktop", "orca_desktop/0.179.0 (Windows 11; x86_64) (orca_desktop; 0.0.0)", "orca"],
+    ["orca_desktop", "", "orca"],
+    ["", "orca_desktop/0.179.0 (Windows 11; x86_64)", "orca"],
+    ["orca_desktop", "codex_cli_rs/0.179.0", "unknown"],
+    ["orca_desktop", "claude-code/1.0", "unknown"],
+    ["Codex Desktop", "orca_desktop/0.179.0", "unknown"],
+    ["orca_desktop_extra", "orca_desktop_extra/0.179.0", "unknown"],
+    ["orca", "orca/1.0", "unknown"],
+    ["", "orca_desktop/", "unknown"],
+    ["", "curl/8 (orca_desktop; 0.0.0)", "unknown"],
+    ["", "goat2/0.178.0 (Mac OS 27.0.0; arm64) dumb (GOAT; 0.1.0)", "goat"],
+    ["goat2", "claude-code/1.0", "unknown"],
+    ["goat2", "codex_cli_rs/0.178.0 dumb (GOAT; 0.1.0)", "unknown"],
+    ["goat2", "T3 Code/0.178.0 dumb (T3 Code; 2.0.0)", "unknown"],
+    ["T3 Code", "goat2/0.178.0 dumb (GOAT; 0.1.0)", "unknown"],
+    ["GOAT2", "", "unknown"],
+    ["goat20", "goat20/0.178.0 dumb", "unknown"],
+    ["", "", "unknown"],
+  ])("classifies captured client headers %s %s", (originator, userAgent, expected) => {
+    expect(classifyUsageClient(new Headers({ originator, "user-agent": userAgent }))).toBe(expected);
+  });
+
+  test("bounds headers at 1024 characters", () => {
+    const prefix = "T3 Code/1 ";
+    expect(classifyUsageClient(new Headers({ "user-agent": prefix + "x".repeat(1024 - prefix.length) }))).toBe("t3code");
+    expect(classifyUsageClient(new Headers({ "user-agent": prefix + "x".repeat(1025 - prefix.length) }))).toBe("unknown");
+  });
+
+  const relayForwarders = [
+    ["HTTP", (h: Headers) => forwardLinkRequestHeaders(h, "link-key", "/v1/responses")],
+    ["WebSocket upgrade", (h: Headers) => forwardLinkUpgradeHeaders(h, "link-key")!],
+  ] as const;
+  const goatHeaders = (originator = "T3 Code") => new Headers({ originator, "user-agent": `${originator}/0.178.0 (Mac OS 27.0.0; arm64) dumb (GOAT; 0.1.0)` });
+
+  test.each(relayForwarders)("a Remote Link %s relay keeps the identity the Home classifies as GOAT", (_name, forward) => {
+    for (const source of [goatHeaders(), goatHeaders("goat2")]) {
+      const result = forward(source);
+      expect(result.get("originator")).toBe(source.get("originator"));
+      expect(result.get("user-agent")).toBe(source.get("user-agent"));
+      expect(classifyUsageClient(result)).toBe("goat");
+    }
+  });
+
+  test.each(relayForwarders)("a Remote Link %s relay drops identity headers the caller nominated in Connection", (_name, forward) => {
+    const nominated = goatHeaders();
+    nominated.set("connection", "originator, user-agent");
+    const dropped = forward(nominated);
+    expect(dropped.get("originator")).toBeNull();
+    expect(dropped.get("user-agent")).toBeNull();
+    expect(classifyUsageClient(dropped)).toBe("unknown");
+  });
+
+  test.each(["goat", "t3code", "orca"])("preserves and filters %s attribution", (client) => {
+    expect(normalizeRecordedClient(client)).toBe(client);
+    expect(usageApp(client)).toBe(client);
+    expect(parseUsageSource(new URLSearchParams({ client, device: "all" }))).toEqual({
+      kind: "filtered", filter: { client, device: { kind: "all" } },
+    });
+    const report = { apps: [{ client, requests: 1, measuredRequests: 1, totalTokens: 1, pricedRequests: 0, unpricedRequests: 1, shareRatio: 1 }] } as Parameters<typeof projectUsageApps>[0];
+    expect(projectUsageApps(report, "application/json")).not.toHaveProperty("apps");
+  });
+
+  test("Orca stays separate from native Codex and historical unknown requests", () => {
+    const context = usageClientLogContext(new Headers({ originator: "orca_desktop" }));
+    expect(context).toEqual({ client: "orca" });
+    const now = Date.now();
+    const base = { timestamp: now, provider: "openai", model: "gpt-test", status: 200, durationMs: 1,
+      usageStatus: "reported" as const, usage: { inputTokens: 10, outputTokens: 5 } };
+    const filter = { client: "orca", device: { kind: "all" } } as const;
+    const facets = createSourceFacetAccumulator(filter, [], { since: now - 1, until: now });
+    const accumulator = createUsageSummaryAccumulator({ filter: { sourceFilter: filter } });
+    for (const row of [
+      { ...base, requestId: "orca", ...context },
+      { ...base, requestId: "native", client: "codex_desktop" },
+      { ...base, requestId: "old", client: "unknown", clientName: "orca_desktop" },
+    ] as const) {
+      const entry = normalizePersistedUsageRow(row)!;
+      facets.add(entry);
+      accumulator.add(entry);
+    }
+    expect(facets.snapshot().apps).toMatchObject({ all: 3, orca: 1, codex: 1, unknown: 1 });
+    const report = accumulator.summarize("30d", now);
+    expect(report.apps).toMatchObject([{ client: "orca", requests: 1, totalTokens: 15 }]);
+    expect(projectUsageApps(report, "application/json; ocx-apps=orca")).toHaveProperty("apps", report.apps);
+    expect(projectUsageApps(report, "application/json; ocx-apps=goat|t3code")).not.toHaveProperty("apps");
+  });
+
   test("report groups accepted usage by bounded app and preserves legacy absence", () => {
     const now = Date.now();
     const base = { timestamp: now, provider: "openai", model: "gpt-test", status: 200,
@@ -200,8 +301,9 @@ describe("usage client attribution", () => {
       const measured = expected === "reported" || expected === "estimated" ? 1 : 0;
       expect(result.summary[`${expected}Requests`]).toBe(1);
       expect(result.apps[0]?.measuredRequests).toBe(measured);
-      expect(result.models[0]?.measuredRequests).toBe(measured);
-      expect(result.providers[0]?.measuredRequests).toBe(measured);
+      const attemptMeasured = attempts.some(attempt => attempt.usageStatus === "reported" || attempt.usageStatus === "estimated") ? 1 : 0;
+      expect(result.models[0]?.measuredRequests).toBe(attemptMeasured);
+      expect(result.providers[0]?.measuredRequests).toBe(attemptMeasured);
     }
   });
 
@@ -282,7 +384,6 @@ describe("usage client attribution", () => {
     expect(usageClientLogContext(new Headers({ "user-agent": "antigravity-tools/4.1" }))).toEqual({ client: "unknown", clientName: "antigravity-tools" });
     expect(classifyUsageClient(new Headers({ "user-agent": "antigravity/hub/" }))).toBe("unknown");
     expect(classifyUsageClient(new Headers({ originator: "codex_cli_rs", "user-agent": "google-genai-sdk/1.30.0" }))).toBe("unknown");
-    // The GenAI SDK prefix alone does not make a self-named caller agy.
     expect(usageClientLogContext(new Headers({ originator: "my-agent", "user-agent": "google-genai-sdk/1.30.0 gl-node/v22.11.0" })))
       .toEqual({ client: "unknown", clientName: "my-agent" });
   });
